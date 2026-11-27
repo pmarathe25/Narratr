@@ -76,7 +76,7 @@ jobs:
       - name: Install APK signing tools
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
-      - name: Sign and verify APKs
+      - name: Prepare signed APKs
         env:
           KEYSTORE_BASE64: ${{ secrets.NARRATR_KEYSTORE_BASE64 }}
           KEY_ALIAS: ${{ secrets.NARRATR_KEY_ALIAS }}
@@ -84,14 +84,25 @@ jobs:
           KEY_PASSWORD: ${{ secrets.NARRATR_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          : "${KEYSTORE_BASE64:?Configure the NARRATR_KEYSTORE_BASE64 repository secret.}"
-          umask 077
-          export KEYSTORE_PATH
-          KEYSTORE_PATH=$(mktemp "$RUNNER_TEMP/narratr-key.XXXXXXXX")
-          trap 'rm -f "$KEYSTORE_PATH"' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          unset KEYSTORE_BASE64
-          scripts/sign-apks.sh "$GITHUB_REF_NAME" unsigned dist
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            umask 077
+            export KEYSTORE_PATH
+            KEYSTORE_PATH=$(mktemp "$RUNNER_TEMP/narratr-key.XXXXXXXX")
+            trap 'rm -f "$KEYSTORE_PATH"' EXIT
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            unset KEYSTORE_BASE64
+            scripts/sign-apks.sh "$GITHUB_REF_NAME" unsigned dist
+          else
+            # Maintainers can also sign locally and stage the five public APKs.
+            git fetch --depth=1 --no-tags origin "refs/heads/signed/$GITHUB_REF_NAME"
+            mkdir -p dist
+            for abi in universal arm64-v8a armeabi-v7a x86 x86_64; do
+              name="Narratr-$GITHUB_REF_NAME-$abi.apk"
+              git show "FETCH_HEAD:$name" > "dist/$name"
+            done
+          fi
+      - name: Verify release identity and generate checksums
+        run: scripts/verify-release.sh "$GITHUB_REF_NAME" dist
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ github.token }}
