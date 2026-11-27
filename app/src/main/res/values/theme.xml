@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Narratr</string>
+    <style name="Theme.Narratr" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#141618</item>
+        <item name="android:navigationBarColor">#141618</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#141618</item>
+    </style>
+</resources>

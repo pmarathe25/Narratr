@@ -1,0 +1,416 @@
+package dev.narratr.ui
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import dev.narratr.backup.DriveBackupDialog
+import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.TakeKind
+import dev.narratr.recording.CaptureCommand
+import dev.narratr.recording.CaptureMode
+import dev.narratr.recording.CapturePhase
+import dev.narratr.recording.CaptureState
+import dev.narratr.recording.RecordingService
+
+private val CaptureRequestSaver = Saver<CaptureMode?, String>(
+    save = { mode ->
+        when (mode) {
+            CaptureMode.Append -> "append"
+            CaptureMode.Retake -> "retake"
+            is CaptureMode.RoomTone -> "tone:${mode.recordingTakeId}"
+            null -> null
+        }
+    },
+    restore = { token ->
+        when (token) {
+            "append" -> CaptureMode.Append
+            "retake" -> CaptureMode.Retake
+            else -> CaptureMode.RoomTone(token.substringAfter(':'))
+        }
+    },
+)
+
+@Composable
+internal fun NarratrApp(model: StudioModel) {
+    val selected by model.projectId.collectAsStateWithLifecycle()
+    val books by model.library.collectAsStateWithLifecycle(initialValue = emptyList())
+    val notice by model.notice.collectAsStateWithLifecycle()
+    val capture by RecordingService.state.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    var driveOpen by rememberSaveable { mutableStateOf(false) }
+    var newProject by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(notice) {
+        val message = notice ?: return@LaunchedEffect
+        snackbar.showSnackbar(message)
+        if (model.notice.value == message) model.report(null)
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        contentWindowInsets = WindowInsets.safeDrawing,
+        containerColor = Background,
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
+            val id = selected
+            if (id == null) {
+                Library(
+                    books,
+                    capture,
+                    onOpen = model::open,
+                    onCreate = { newProject = true },
+                    onDrive = { driveOpen = true },
+                )
+            } else {
+                key(id) {
+                    val selectedFlow = remember(id) { model.repository.observeProject(id) }
+                    val book by selectedFlow.collectAsStateWithLifecycle(initialValue = books.firstOrNull { it.id == id })
+                    val current = book
+                    BackHandler { model.open(null) }
+                    if (current == null) {
+                        Text("Opening project…", Modifier.padding(24.dp), color = Muted)
+                    } else {
+                        Editor(current, capture, model, { model.open(null) }, { driveOpen = true })
+                    }
+                }
+            }
+        }
+    }
+
+    if (newProject) {
+        TextEntryDialog(
+            title = "New audiobook",
+            label = "Project title",
+            confirmLabel = "Create",
+            onDismiss = { newProject = false },
+        ) { title ->
+            newProject = false
+            model.create(title)
+        }
+    }
+    if (driveOpen) {
+        DriveBackupDialog(
+            projectId = selected,
+            onDismiss = { driveOpen = false },
+            onRestored = { id ->
+                driveOpen = false
+                model.open(id)
+            },
+        )
+    }
+}
+
+@Composable
+private fun Library(
+    books: List<ProjectSnapshot>,
+    capture: CaptureState,
+    onOpen: (String) -> Unit,
+    onCreate: () -> Unit,
+    onDrive: () -> Unit,
+) {
+    LazyColumn(
+        Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 30.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Narratr",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Accent,
+                )
+                TextButton(onClick = onDrive) { Text("Drive backups") }
+            }
+            Text(
+                "Audiobooks",
+                style = MaterialTheme.typography.displaySmall,
+                fontFamily = FontFamily.Serif,
+            )
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 10.dp)) {
+                Button(onClick = onCreate) { Text("New audiobook") }
+            }
+        }
+        if (books.isEmpty()) {
+            item {
+                Surface(shape = RoundedCornerShape(18.dp), color = Panel) {
+                    Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Your library is empty", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Create an audiobook to start recording, or restore one from Google Drive.",
+                            color = Muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        }
+        items(books, key = { it.id }) { book ->
+            Surface(onClick = { onOpen(book.id) }, shape = RoundedCornerShape(16.dp), color = Panel) {
+                Row(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(book.title, style = MaterialTheme.typography.titleLarge)
+                        val sections = book.timeline.sections.size
+                        Text(
+                            if (capture.isActive && capture.projectId == book.id) "Recording session active"
+                            else "${clock(book.durationFrames)}  ·  $sections ${if (sections == 1) "section" else "sections"}",
+                            color = Muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    Text("Open", color = Accent, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberCaptureLauncher(
+    projectId: String,
+    model: StudioModel,
+): (CaptureMode) -> Unit {
+    val context = LocalContext.current
+    var pending by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
+    var askedForNotifications by rememberSaveable { mutableStateOf(false) }
+
+    fun launch(mode: CaptureMode) {
+        try {
+            model.stopPlayback()
+            RecordingService.start(context, projectId, mode)
+        } catch (failure: Exception) {
+            model.report(failure.message ?: "Recording could not start.")
+        }
+    }
+
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val mode = pending
+        pending = null
+        if (mode != null) {
+            if (!granted && !Settings.canDrawOverlays(context)) {
+                model.report("Enable notifications or the floating controls to manage recording outside Narratr.")
+            }
+            launch(mode)
+        }
+    }
+    fun withMicrophone(mode: CaptureMode) {
+        if (
+            mode == CaptureMode.Append && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !Settings.canDrawOverlays(context) &&
+            !askedForNotifications
+        ) {
+            askedForNotifications = true
+            pending = mode
+            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            pending = null
+            launch(mode)
+        }
+    }
+
+    val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val mode = pending
+        if (granted && mode != null) withMicrophone(mode)
+        else {
+            pending = null
+            model.report("Allow microphone access to record in Narratr.")
+        }
+    }
+
+    return { mode ->
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            withMicrophone(mode)
+        } else {
+            pending = mode
+            microphone.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+}
+
+@Composable
+internal fun RecordingTools(
+    book: ProjectSnapshot,
+    capture: CaptureState,
+    model: StudioModel,
+    onStart: (CaptureMode) -> Unit,
+) {
+    val context = LocalContext.current
+    var floatingEnabled by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        floatingEnabled = Settings.canDrawOverlays(context)
+    }
+    val pdf = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            try {
+                context.startActivity(
+                    Intent.createChooser(
+                        Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf")
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                        "Read PDF with",
+                    ),
+                )
+            } catch (_: ActivityNotFoundException) {
+                model.report("Install a PDF reader to open this document.")
+            }
+        }
+    }
+    val recoveredAt = remember(book.takes, book.timeline.spans) {
+        val lastSession = book.takes.lastOrNull { it.kind == TakeKind.RECORDING && it.finished }
+            ?.takeIf { it.interrupted && it.frameCount > 0 }
+        var cursor = 0L
+        var lastFrame: Long? = null
+        if (lastSession != null) {
+            for (span in book.timeline.spans) {
+                cursor += span.frameCount
+                if (span.takeId == lastSession.id) lastFrame = cursor
+            }
+        }
+        lastFrame
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (capture.projectId == book.id && capture.isActive) {
+            CaptureControls(capture)
+        } else {
+            Button(onClick = { onStart(CaptureMode.Append) }, enabled = !capture.isActive) {
+                Text(if (book.durationFrames == 0L) "Start recording" else "Continue recording")
+            }
+            if (capture.isActive) Text("Another project has an active recording session.", color = Muted)
+        }
+        if (
+            capture.projectId == book.id &&
+            capture.mode == CaptureMode.Append &&
+            (capture.phase == CapturePhase.Interrupted || capture.phase == CapturePhase.Failed)
+        ) {
+            Text(
+                if (capture.capturedFrames > 0)
+                    "Recording stopped at ${clock(capture.positionFrames, true)}. ${capture.message.orEmpty()}".trim()
+                else capture.message ?: "Recording stopped.",
+                color = RecordingRed,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else if (recoveredAt != null && !capture.isActive) {
+            Text(
+                "Last recording was interrupted. Recovered audio ends at ${clock(recoveredAt, true)}.",
+                color = RecordingRed,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        if (capture.projectId == book.id && capture.isActive && capture.mode == CaptureMode.Append) {
+            OutlinedButton(onClick = { pdf.launch("application/pdf") }) { Text("Open PDF") }
+        }
+        if (!floatingEnabled && (!capture.isActive || capture.mode == CaptureMode.Append)) {
+            TextButton(onClick = {
+                try {
+                    context.startActivity(
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    model.report("This phone manages floating controls in Settings.")
+                }
+            }) { Text("Enable floating recording controls") }
+        }
+    }
+}
+
+@Composable
+internal fun CaptureControls(capture: CaptureState) {
+    val context = LocalContext.current
+    val phase = capture.phase
+    val status = when (phase) {
+        CapturePhase.Starting -> "Starting microphone"
+        CapturePhase.Paused -> "Paused"
+        CapturePhase.Saving -> "Saving recording"
+        else -> when (capture.mode) {
+            CaptureMode.Append -> "Recording"
+            CaptureMode.Retake -> "Recording replacement"
+            is CaptureMode.RoomTone -> "Recording room tone"
+            null -> "Recording"
+        }
+    }
+    val recordable = phase == CapturePhase.Recording || phase == CapturePhase.Paused
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "$status  ·  ${clock(capture.positionFrames)}",
+            color = RecordingRed,
+            fontFamily = FontFamily.Monospace,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = recordable,
+                onClick = { RecordingService.command(context, CaptureCommand.PauseResume) },
+            ) { Text(if (phase == CapturePhase.Paused) "Resume" else "Pause") }
+            Button(
+                enabled = recordable,
+                onClick = { RecordingService.command(context, CaptureCommand.Finish) },
+            ) { Text("Finish") }
+        }
+        if (capture.mode == CaptureMode.Append) {
+            TextButton(
+                enabled = recordable,
+                onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
+            ) { Text("New section") }
+        }
+        if (capture.mode is CaptureMode.RoomTone && recordable) {
+            TextButton(onClick = { RecordingService.command(context, CaptureCommand.Cancel) }) {
+                Text("Discard sample")
+            }
+        }
+    }
+}

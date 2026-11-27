@@ -1,0 +1,34 @@
+# Narratr
+
+Narratr is an offline audiobook recorder and editor for Android 10 and later. Each project has a single timeline shared by its waveform, sections, review flags, previews and MP3 exports. A tempo edit keeps the original take. For example, 12 seconds at 0.8× plays for 15 seconds and moves subsequent sections three seconds later.
+
+## Build and run
+
+Open the project in Android Studio or use the Gradle wrapper with JDK 17, Android SDK Platform 35, NDK 27.0.12077973 and CMake 3.22.1. Set `ANDROID_HOME` or use the SDK location selected by Android Studio.
+
+```sh
+./gradlew assembleDebug
+./gradlew installDebug
+```
+
+Run the JVM tests with `./gradlew testDebugUnitTest`. With a device or emulator connected, run `./gradlew connectedDebugAndroidTest`.
+
+## Record and edit
+
+Create a project, grant microphone permission and start recording before switching to your PDF reader. The foreground notification provides session controls. On Android 13 and later, allow notifications to see them in the notification drawer. Grant display-over-other-apps access to use the movable recording controls. Finishing the session saves the take. Continue recording appends after the last edited frame.
+
+Select a range on the waveform to preview a tempo change or record a replacement. Tempo is relative to the source recording. Sections, flags and the saved playhead follow the edited audio. Export either the whole book or its sections to a location selected through Android's file picker. Both use the same mastering target and encode mono MP3 at 48 kHz and 128 kbps.
+
+## Google Drive backup
+
+For a build distributed under your signing key, enable the **Google Drive API** and **Google Picker API** in a Google Cloud project. Configure the OAuth consent screen and an Android OAuth client for package `dev.narratr` and the SHA-1 fingerprint of the certificate signing the installed build. During OAuth testing, add the Google accounts that will use the picker as test users. Use `./gradlew signingReport` to find the debug fingerprint.
+
+On the device, sign in through the folder picker and choose the Drive folder for snapshots. The app requests the per-file Drive scope. Recording, editing and local export are available before connecting Drive. Restore creates another editable library project.
+
+[Google Drive Picker for Android](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker)
+
+The [implementation plan](plans/unimplemented/narratr-for-android.md) includes the physical-phone, eight-hour editing, decoded MP3 and interrupted-backup acceptance checks.
+
+## MP3 encoder
+
+Narratr bundles LAME 3.100 as a shared library. The [encoder source](app/src/main/cpp/lame) and [license notices](app/src/main/assets/licenses) are included in this repository.
