@@ -25,7 +25,8 @@ jobs:
           java-version: '17'
           cache: gradle
       - name: Install pinned Android tools
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.0.12077973' 'cmake;3.22.1'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.0.12077973' 'cmake;3.22.1'
       - name: Lint, run JVM tests and build the Android test APKs
         run: ./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Enable emulator acceleration
@@ -73,7 +74,8 @@ jobs:
           name: unsigned-release-apks
           path: unsigned
       - name: Install APK signing tools
-        run: sdkmanager 'build-tools;35.0.0'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
       - name: Sign and verify APKs
         env:
           KEYSTORE_BASE64: ${{ secrets.NARRATR_KEYSTORE_BASE64 }}
