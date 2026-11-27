@@ -32,3 +32,11 @@ The [implementation plan](plans/unimplemented/narratr-for-android.md) includes t
 ## MP3 encoder
 
 Narratr bundles LAME 3.100 as a shared library. The [encoder source](app/src/main/cpp/lame) and [license notices](app/src/main/assets/licenses) are included in this repository.
+
+## CI and releases
+
+GitHub Actions builds the app, checks lint, runs JVM tests and runs the instrumentation suite on Android 10 for pushes to `main` and pull requests.
+
+To publish, update `versionCode` and `versionName` in `app/build.gradle.kts`, then push a tag matching the version name, such as `v1.0`. The Android workflow builds a universal APK and a smaller APK for each supported ABI, signs them with the release key, verifies their signatures and alignment, and publishes the full set with `SHA256SUMS` on [GitHub Releases](https://github.com/pmarathe25/Narratr/releases).
+
+The signing job reads four repository Actions secrets. `NARRATR_KEYSTORE_BASE64` holds the base64-encoded keystore, `NARRATR_KEY_ALIAS` selects the key, and `NARRATR_STORE_PASSWORD` and `NARRATR_KEY_PASSWORD` unlock it. Keep a private backup of the original keystore for future updates.
