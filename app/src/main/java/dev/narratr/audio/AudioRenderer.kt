@@ -7,6 +7,7 @@ import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TimelineSpan
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -60,6 +61,51 @@ class AudioRenderer(private val filesDir: File) {
         }
     }
 
+    /** Switch cleanup at the first frame the audio output has yet to accept. */
+    internal fun renderPlayback(
+        book: ProjectSnapshot,
+        start: Long,
+        end: Long,
+        choice: AtomicBoolean,
+        write: (ShortArray, Int, Int) -> Int,
+    ) {
+        val buffer = ShortArray(AUDIO_BLOCK)
+        // Keep each mode's tempo windows and measured room profiles for repeated comparisons.
+        val sessions = mutableMapOf<Boolean, RenderSession>()
+        var nextFrame = start
+        fun checkChoice(cleaned: Boolean) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            if (choice.get() != cleaned) throw CleanupChanged()
+        }
+        try {
+            while (nextFrame < end) {
+                val cleaned = choice.get()
+                val session = sessions.getOrPut(cleaned) {
+                    RenderSession(filesDir, book, cleaned) { checkChoice(cleaned) }
+                }
+                try {
+                    session.render(nextFrame, end) { samples, count ->
+                        for (i in 0 until count) buffer[i] = pcm16(samples[i])
+                        var offset = 0
+                        while (offset < count) {
+                            checkChoice(cleaned)
+                            val accepted = write(buffer, offset, count - offset)
+                            offset += accepted
+                            nextFrame += accepted
+                        }
+                    }
+                    check(nextFrame == end) { "Playback rendered an incomplete passage" }
+                } catch (_: CleanupChanged) {
+                    // Drop pending samples. The same AudioTrack keeps playing its queued audio.
+                }
+            }
+        } finally {
+            sessions.values.forEach { it.close() }
+        }
+    }
+
+    private class CleanupChanged : RuntimeException()
+
     /** Measure the assembled, cleaned book once and reuse this profile for every export mode. */
     fun scanMastering(book: ProjectSnapshot, checkActive: () -> Unit = {}): MasteringProfile =
         measureMastering { emit ->
@@ -106,9 +152,8 @@ private class RenderSession(
     private val checkActive: () -> Unit,
 ) : AutoCloseable {
     private val files = PcmFiles(filesDir, book.takes)
-    private val cleanup = book.timeline.cleanup.takeIf { cleaned && (it.rumbleHz > 0 || it.noiseReduction > 0) }
+    private val cleanup = book.timeline.cleanup.takeIf { cleaned && it.enabled }
     private val roomProfiles = mutableMapOf<String, DoubleArray?>()
-    private val automaticProfiles = mutableMapOf<String, DoubleArray?>()
     private val spans = book.timeline.spans
     private val starts = LongArray(spans.size + 1).apply {
         spans.forEachIndexed { index, span -> this[index + 1] = Math.addExact(this[index], span.frameCount) }
@@ -180,6 +225,13 @@ private class RenderSession(
     fun source(take: SourceTake, start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
         if (start == end) return
         val processor = cleanup?.let { Cleanup(it, noiseProfile(take)) }
+        val strength = cleanup?.noiseReduction ?: 0.0
+        if (processor != null && strength > 0.0) {
+            SpeechDenoiser(strength.toFloat()).use { denoiser ->
+                renderSpeech(take, start, end, processor, denoiser, emit)
+            }
+            return
+        }
         val values = FloatArray(AUDIO_BLOCK)
         // Warm filter and envelope state from preceding source samples on a seek.
         var cursor = if (processor == null) start else (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
@@ -198,31 +250,46 @@ private class RenderSession(
         }
     }
 
+    private fun renderSpeech(
+        take: SourceTake,
+        start: Long,
+        end: Long,
+        prefilter: Cleanup,
+        denoiser: SpeechDenoiser,
+        emit: (FloatArray, Int) -> Unit,
+    ) {
+        val hop = SpeechDenoiser.FRAME
+        val frame = FloatArray(hop)
+        val sourceLength = take.frameCount
+        // Align hops to the take, warm recurrent state before a seek and read two
+        // hops ahead to compensate synthesis latency, including at EOF.
+        var cursor = (start / hop * hop - SAMPLE_RATE / 2).coerceAtLeast(0)
+        while (cursor - SpeechDenoiser.DELAY < end) {
+            checkActive()
+            val count = (sourceLength - cursor).coerceIn(0, hop.toLong()).toInt()
+            if (count > 0) files.read(take, cursor, intermediate, count)
+            for (i in 0 until count) frame[i] = prefilter.process(normalized(intermediate[i]))
+            frame.fill(0f, count)
+            denoiser.apply(frame)
+            val outputStart = cursor - SpeechDenoiser.DELAY
+            val from = (start - outputStart).coerceIn(0, hop.toLong()).toInt()
+            val to = (end - outputStart).coerceIn(0, hop.toLong()).toInt()
+            if (from < to) {
+                if (from > 0) frame.copyInto(frame, 0, from, to)
+                emit(frame, to - from)
+            }
+            cursor += hop
+        }
+    }
+
     private fun noiseProfile(take: SourceTake): DoubleArray? {
         val settings = cleanup ?: return null
         if (settings.noiseReduction == 0.0) return null
-        val roomToneId = take.roomToneTakeId
-        if (roomToneId != null) {
-            if (roomToneId in roomProfiles) return roomProfiles[roomToneId]
-            val tone = files[roomToneId]
-            val end = minOf(tone.frameCount, 15L * SAMPLE_RATE)
-            return measureNoise(tone, 0, end, settings.rumbleHz).also { roomProfiles[roomToneId] = it }
-        }
-        if (take.id in automaticProfiles) return automaticProfiles[take.id]
-        val frameCount = take.frameCount
-        val sampleFrames = SAMPLE_RATE / 20L
-        val lastSample = (frameCount - sampleFrames).coerceAtLeast(0)
-        val starts = (0..15).map { lastSample / 15 * it }.distinct()
-        val measurements = starts.mapNotNull { start ->
-            measureNoise(take, start, start + minOf(sampleFrames, frameCount - start), settings.rumbleHz)
-        }
-        // Use quiet excerpts to estimate a floor, with a cap to protect continuous speech.
-        val ceilings = doubleArrayOf(0.013, 0.009, 0.006)
-        val profile = if (measurements.isEmpty()) null else DoubleArray(3) { band ->
-            measurements.map { it[band] }.sorted()[measurements.size / 5].coerceAtMost(ceilings[band])
-        }
-        automaticProfiles[take.id] = profile
-        return profile
+        val roomToneId = take.roomToneTakeId ?: return null
+        if (roomToneId in roomProfiles) return roomProfiles[roomToneId]
+        val tone = files[roomToneId]
+        val end = minOf(tone.frameCount, 15L * SAMPLE_RATE)
+        return measureNoise(tone, 0, end, settings.rumbleHz).also { roomProfiles[roomToneId] = it }
     }
 
     private fun measureNoise(take: SourceTake, start: Long, end: Long, rumbleHz: Double): DoubleArray? {

@@ -3,6 +3,7 @@ package dev.narratr.backup
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import android.app.Application
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -10,11 +11,20 @@ import dev.narratr.data.CleanupSettings
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.TakeKind
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,6 +35,8 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class DriveRecoveryTest {
@@ -40,6 +52,15 @@ class DriveRecoveryTest {
         val original = repository.createProject("Drive recovery fixture")
         val fake = FakeDrive()
         val store = DriveBackupStore(context, fake::connection) { "token" }
+        val preferences = target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE)
+        val legacy = DriveFolder(FakeDrive.FOLDER, "Legacy backups", "account", "narrator@example.test")
+        preferences.edit().putString("folder", """{"id":"folder","name":"Legacy backups","account":"account","email":"narrator@example.test"}""").commit()
+        assertEquals(legacy, store.selection())
+        assertEquals(legacy, store.restoreSource())
+        store.disableAutomatic()
+        assertNull(store.selection())
+        assertEquals(legacy, store.restoreSource())
+        preferences.edit().clear().commit()
         val folder = store.choose(FakeDrive.FOLDER, "token")
         val firstBytes = ByteArray(4_096) { (it * 11).toByte() }
         val secondBytes = ByteArray(2 * FakeDrive.BLOCK) { (it * 7).toByte() }
@@ -88,10 +109,75 @@ class DriveRecoveryTest {
         assertEquals(listOf(0L, FakeDrive.BLOCK.toLong()), fake.largeFileUploadOffsets)
         assertEquals(1, fake.largeFileSessionCount)
 
-        target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
+        preferences.edit().clear().commit()
         val freshStore = DriveBackupStore(context, fake::connection) { "token" }
+        // Picking a read-only folder from Restore grants no destination or upload consent.
+        fake.originalWritable = false
+        val sourceFolder = freshStore.choose(FakeDrive.FOLDER, "token", forRestore = true)
+        assertNull(freshStore.selection())
+        assertEquals(sourceFolder, freshStore.restoreSource())
+        assertEquals(backups.map { it.id }, freshStore.list(sourceFolder).map { it.id })
+        try {
+            freshStore.publish(sourceFolder, original.id, network = null) { _, _ -> }
+            throw AssertionError("Selecting a source must never enable uploads")
+        } catch (_: DriveSelectionChanged) {
+            assertNull(freshStore.selection())
+        }
+
+        val model = BackupsModel(target.applicationContext as Application, freshStore)
+        val projectCount = repository.listProjects().size
+        val reading = CompletableDeferred<Unit>()
+        val resumeRead = CountDownLatch(1)
+        fake.beforeDownload = {
+            reading.complete(Unit)
+            check(resumeRead.await(10, TimeUnit.SECONDS))
+        }
+        withTimeout(15_000) {
+            withContext(Dispatchers.Main) { model.restore(newBackup) }
+            try {
+                reading.await()
+                withContext(Dispatchers.Main) { model.cancelRestore() }
+            } finally {
+                resumeRead.countDown()
+            }
+            model.transfer.filterIsInstance<RestoreTransfer.Canceled>().first()
+        }
+        assertEquals(projectCount, repository.listProjects().size)
+        fake.beforeDownload = null
+
+        // A cancel initiated as Saving becomes visible must leave the committed copy visibly finished.
+        withContext(Dispatchers.Main.immediate) {
+            withTimeout(15_000) {
+                val lateCancel = async(start = CoroutineStart.UNDISPATCHED) {
+                    model.transfer.filterIsInstance<RestoreTransfer.Saving>().first()
+                    model.cancelRestore()
+                }
+                model.restore(newBackup)
+                val finished = model.transfer.filterIsInstance<RestoreTransfer.Finished>().first()
+                lateCancel.await()
+                assertTrue(repository.getProject(finished.projectId) != null)
+            }
+        }
+        assertEquals(projectCount + 1, repository.listProjects().size)
+
+        val progress = mutableListOf<Float>()
+        val restoredId = freshStore.restore(sourceFolder, newBackup.id, onProgress = { progress += it })
+        assertEquals(0f, progress.first(), 0f)
+        assertEquals(1f, progress.last(), 0f)
+        assertTrue(progress.zipWithNext().all { (previous, next) -> previous <= next })
+        assertNull(freshStore.selection())
+        val otherDestination = freshStore.choose(FakeDrive.OTHER_FOLDER, "token")
+        assertEquals(otherDestination, freshStore.selection())
+        assertEquals(sourceFolder, freshStore.restoreSource())
+        assertTrue(freshStore.list(otherDestination).isEmpty())
+        try {
+            freshStore.choose(FakeDrive.FOLDER, "token")
+            throw AssertionError("Automatic backups require a writable folder")
+        } catch (_: DriveBackupDataException) {
+            assertEquals(otherDestination, freshStore.selection())
+        }
+        fake.originalWritable = true
         val reselected = freshStore.choose(FakeDrive.FOLDER, "token")
-        val restoredId = freshStore.restore(reselected, newBackup.id)
         assertNotEquals(original.id, restoredId)
         val restored = checkNotNull(repository.getProject(restoredId))
         val source = checkNotNull(repository.getProject(original.id))
@@ -124,13 +210,29 @@ class DriveRecoveryTest {
         assertEquals(3, afterDiscard.size)
         assertTrue(afterDiscard.any { it.id == oldBackup.id })
         assertTrue(afterDiscard.any { it.id == newBackup.id })
-        target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
+        record(secondBytes, "disconnect.pcm")
+        val offsetsBeforeDisconnect = fake.largeFileUploadOffsets.size
+        fake.afterLargeBlock = { preferences.edit().remove("folder").commit() }
+        try {
+            freshStore.publish(reselected, original.id, network = null) { _, _ -> }
+            throw AssertionError("Disconnecting a destination must stop a multi-block upload")
+        } catch (_: DriveSelectionChanged) {
+            assertEquals(offsetsBeforeDisconnect + 1, fake.largeFileUploadOffsets.size)
+            assertEquals(afterDiscard, freshStore.list(sourceFolder))
+        }
+        freshStore.disableAutomatic()
+        assertNull(freshStore.selection())
+        assertEquals(sourceFolder, freshStore.restoreSource())
+        preferences.edit().clear().commit()
     }
 
     private class FakeDrive {
         private val files = linkedMapOf<String, Published>()
         private val sessions = mutableMapOf<String, Upload>()
         private var nextId = 1
+        var originalWritable = true
+        var beforeDownload: (() -> Unit)? = null
+        var afterLargeBlock: (() -> Unit)? = null
         var interruptNextAudioBlock = false
         var largeFileSessionCount = 0
         val largeFileUploadOffsets = mutableListOf<Long>()
@@ -152,16 +254,22 @@ class DriveRecoveryTest {
             val uri = Uri.parse(url.toString())
             if (uri.path == "/drive/v3/about") return json(JSONObject("""{"user":{"permissionId":"account","emailAddress":"narrator@example.test"}}"""))
             if (uri.path == "/drive/v3/files/generateIds") return json(JSONObject().put("ids", JSONArray().put("file-${nextId++}")))
+            if (uri.path == "/drive/v3/files/$OTHER_FOLDER") return json(JSONObject().put("id", OTHER_FOLDER)
+                .put("name", "Other backups").put("mimeType", DRIVE_FOLDER_MIME)
+                .put("capabilities", JSONObject().put("canAddChildren", true)))
             if (uri.path == "/drive/v3/files/$FOLDER") return json(JSONObject().put("id", FOLDER)
                 .put("name", "Fixture backups").put("mimeType", DRIVE_FOLDER_MIME)
-                .put("capabilities", JSONObject().put("canAddChildren", true)))
+                .put("capabilities", JSONObject().put("canAddChildren", originalWritable)))
             if (uri.path == "/drive/v3/files") {
                 val query = uri.getQueryParameter("q").orEmpty()
+                val parent = query.substringBefore("' in parents").removePrefix("'")
                 val filters = Regex("key='([^']+)' and value='([^']+)'").findAll(query)
                     .map { it.groupValues[1] to it.groupValues[2] }.toList()
-                val matches = files.values.filter { file -> filters.all { (key, value) ->
-                    file.metadata.getJSONObject("appProperties").optString(key) == value
-                } }
+                val matches = files.values.filter { file ->
+                    file.metadata.getJSONArray("parents").getString(0) == parent && filters.all { (key, value) ->
+                        file.metadata.getJSONObject("appProperties").optString(key) == value
+                    }
+                }
                 return json(JSONObject().put("files", JSONArray(matches.map { it.metadata })))
             }
             if (uri.path == "/upload/drive/v3/files" && method == "POST") {
@@ -184,6 +292,7 @@ class DriveRecoveryTest {
                 if (total > BLOCK) {
                     largeFileUploadOffsets += offset
                     if (offset == 0L) largeFileSessionCount++
+                    afterLargeBlock?.invoke()
                 }
                 session.bytes.write(body)
                 if (interruptNextAudioBlock) {
@@ -199,7 +308,11 @@ class DriveRecoveryTest {
                 return json(metadata)
             }
             val found = files[uri.lastPathSegment] ?: return Response(404)
-            return if (uri.getQueryParameter("alt") == "media") Response(200, found.bytes) else json(found.metadata)
+            if (uri.getQueryParameter("alt") == "media") {
+                beforeDownload?.invoke()
+                return Response(200, found.bytes)
+            }
+            return json(found.metadata)
         }
 
         private fun partial(session: Upload): Response = Response(308, headers = if (session.bytes.size() == 0) {
@@ -215,6 +328,7 @@ class DriveRecoveryTest {
 
         companion object {
             const val FOLDER = "folder"
+            const val OTHER_FOLDER = "other-folder"
             const val BLOCK = 1024 * 1024
         }
     }

@@ -1,16 +1,15 @@
 package dev.narratr.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -27,7 +26,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -35,21 +39,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
-import dev.narratr.data.SourceTake
+import dev.narratr.data.TimelineLayout
+import dev.narratr.data.withRoomSample
 import dev.narratr.data.TakeKind
 import dev.narratr.data.TimelineEditor
-import dev.narratr.data.TimelineSpan
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
+import dev.narratr.recording.ROOM_TONE_SECONDS
 import dev.narratr.recording.RecordingService
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 
 @Composable
 internal fun TextEntryDialog(
@@ -105,7 +106,12 @@ internal fun TimeDialog(title: String, position: Long, duration: Long, onDismiss
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = { TimestampField(timestamp, { timestamp = it }, "Book time", duration) },
+        text = {
+            DialogColumn {
+                TimestampField(timestamp, { timestamp = it }, "Book time", duration)
+                TimeFormatHint()
+            }
+        },
         confirmButton = { TextButton(onClick = { frame?.let(onConfirm) }, enabled = frame != null) { Text("Go") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
@@ -131,8 +137,12 @@ internal fun RangeDialog(selection: Selection?, position: Long, duration: Long, 
         text = {
             DialogColumn {
                 TimestampField(start, { start = it }, "Start time", duration)
-                TimestampField(end, { end = it }, "End time", duration)
-                if (range != null) Text(elapsed(range.length), color = Accent)
+                TimestampField(
+                    end, { end = it }, "End time", duration,
+                    if (startFrame != null && endFrame != null && endFrame <= startFrame) "End must be later than start." else null,
+                )
+                TimeFormatHint()
+                if (range != null) Text("Duration ${elapsed(range.length)}", style = MaterialTheme.typography.labelLarge)
             }
         },
         confirmButton = { TextButton(onClick = { range?.let(onConfirm) }, enabled = range != null) { Text("Set range") } },
@@ -141,30 +151,44 @@ internal fun RangeDialog(selection: Selection?, position: Long, duration: Long, 
 }
 
 @Composable
-private fun TimestampField(value: String, onChange: (String) -> Unit, label: String, duration: Long) {
+private fun TimestampField(value: String, onChange: (String) -> Unit, label: String, duration: Long, problem: String? = null) {
     val frame = parseClock(value)
-    val invalid = value.isNotBlank() && (frame == null || frame > duration)
+    val error = when {
+        value.isBlank() -> null
+        frame == null || frame > duration -> "Enter a time from 0:00 to ${clock(duration, true)}."
+        else -> problem
+    }
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(label) },
-        isError = invalid,
-        supportingText = {
-            Text(if (invalid) "Enter a time from 0:00 to ${clock(duration, true)}." else "Use seconds, M:SS, or H:MM:SS.")
-        },
+        isError = error != null,
+        supportingText = error?.let { message -> { Text(message) } },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
 }
 
 @Composable
-internal fun SectionEntryDialog(position: Long, duration: Long, onDismiss: () -> Unit, onConfirm: (String, Long) -> Unit) {
+private fun TimeFormatHint() {
+    Text("Use seconds, M:SS, or H:MM:SS.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+internal fun SectionEntryDialog(
+    position: Long,
+    duration: Long,
+    onDismiss: () -> Unit,
+    occupiedFrames: Set<Long> = emptySet(),
+    onConfirm: (String, Long) -> Unit,
+) {
     var title by rememberSaveable { mutableStateOf("") }
     var atPlayhead by rememberSaveable { mutableLongStateOf(position) }
     var timestamp by rememberSaveable { mutableStateOf(clock(atPlayhead, true)) }
     var useExactPlayhead by rememberSaveable { mutableStateOf(true) }
     val frame = if (useExactPlayhead) atPlayhead else parseClock(timestamp)?.takeIf { it in 0..duration }
 
+    val occupied = frame != null && frame in occupiedFrames
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("New section") },
@@ -177,7 +201,11 @@ internal fun SectionEntryDialog(position: Long, duration: Long, onDismiss: () ->
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                TimestampField(timestamp, { timestamp = it; useExactPlayhead = false }, "Start time", duration)
+                TimestampField(timestamp, {
+                    timestamp = it
+                    useExactPlayhead = it == clock(atPlayhead, true)
+                }, "Start time", duration, if (occupied) "A section already starts here." else null)
+                TimeFormatHint()
                 TextButton(onClick = {
                     atPlayhead = position
                     timestamp = clock(position, true)
@@ -186,7 +214,7 @@ internal fun SectionEntryDialog(position: Long, duration: Long, onDismiss: () ->
             }
         },
         confirmButton = {
-            TextButton(enabled = title.isNotBlank() && frame != null, onClick = { frame?.let { onConfirm(title.trim(), it) } }) {
+            TextButton(enabled = title.isNotBlank() && frame != null && !occupied, onClick = { frame?.let { onConfirm(title.trim(), it) } }) {
                 Text("Add section")
             }
         },
@@ -208,20 +236,32 @@ internal fun FlagDialog(position: Long, number: Int, onDismiss: () -> Unit, onCo
 
 @Composable
 internal fun ExportDialog(onDismiss: () -> Unit, wholeBook: () -> Unit, sections: () -> Unit) {
+    var details by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Export MP3") },
         text = {
             DialogColumn {
-                Text("48 kHz mono · 128 kbps")
-                Text("Exports use book-wide mastering at −19 LUFS with a −2 dBTP ceiling.", color = Muted)
-                Button(modifier = Modifier.fillMaxWidth(), onClick = wholeBook) { Text("Whole book") }
-                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = sections) { Text("One MP3 per section") }
-                Text("Sections without narration are skipped.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                ExportChoice("Whole book", "Choose a name and location for one MP3.", wholeBook)
+                ExportChoice("One MP3 per section", "Choose a folder. Empty sections are skipped.", sections)
+                TextButton(onClick = { details = !details }) { Text(if (details) "Hide format details" else "Format details") }
+                if (details) Text(
+                    "48 kHz mono · 128 kbps · −19 LUFS integrated · −2 dBTP peak",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun ExportChoice(title: String, destination: String, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = { Text(destination) },
+        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick),
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
     )
 }
 
@@ -241,12 +281,13 @@ internal fun TempoDialog(
             cursor = next
             span.rate.takeIf { overlaps }
         }
-        rates.distinct().singleOrNull() ?: 1.0
+        rates.distinct().singleOrNull()
     }
-    var slider by rememberSaveable { mutableFloatStateOf(currentRate.toFloat()) }
+    var slider by rememberSaveable { mutableFloatStateOf(currentRate?.toFloat() ?: 1f) }
+    var chosen by rememberSaveable { mutableStateOf(false) }
     val rate = (slider * 100).roundToInt() / 100.0
-    val proposal = remember(book.timeline.spans, range, rate) {
-        runCatching { TimelineEditor.tempo(book.timeline, range.start, range.end, rate) }.getOrNull()
+    val proposal = remember(book.timeline, range, rate, chosen) {
+        if (!chosen || rate == currentRate) null else runCatching { TimelineEditor.tempo(book.timeline, range.start, range.end, rate) }.getOrNull()
     }
     val proposedDuration = (proposal?.durationFrames ?: book.durationFrames) - book.durationFrames + range.length
     val recordedDuration = remember(book.timeline.spans, range) {
@@ -260,17 +301,32 @@ internal fun TempoDialog(
         onDismissRequest = onDismiss,
         title = { Text("Change tempo") },
         text = {
-            DialogColumn {
-                Text("%.2f× recorded pace".format(Locale.ROOT, rate), color = Accent, style = MaterialTheme.typography.titleLarge)
+            DialogColumn(notice = { ModalNotice(model) }) {
+                Text(
+                    if (currentRate == null && !chosen) "Mixed speeds" else "%.2f× recorded speed".format(Locale.ROOT, rate),
+                    style = MaterialTheme.typography.titleLarge,
+                )
                 Slider(
                     value = slider,
-                    onValueChange = { slider = it },
+                    onValueChange = {
+                        model.stopPlayback()
+                        slider = it
+                        chosen = true
+                    },
                     valueRange = .5f..2f,
-                    modifier = Modifier.semantics { contentDescription = "Tempo multiplier" },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Tempo"
+                        stateDescription = if (currentRate == null && !chosen) "Mixed speeds" else "$rate times recorded speed"
+                    },
                 )
-                Text("Original ${elapsed(recordedDuration)} · Proposed ${elapsed(proposedDuration)}")
-                Text("Current selection ${elapsed(range.length)}", color = Muted)
-                TextButton(onClick = { slider = 1f }) { Text("Reset to 1.0×") }
+                Text("Current selection ${elapsed(range.length)}")
+                if (proposal != null) Text("At this speed ${elapsed(proposedDuration)}")
+                Text("Recorded duration ${elapsed(recordedDuration)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = {
+                    model.stopPlayback()
+                    slider = 1f
+                    chosen = true
+                }) { Text("Use recorded speed") }
                 OutlinedButton(
                     enabled = proposal != null,
                     onClick = {
@@ -305,296 +361,234 @@ internal fun TempoDialog(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun RetakeDialog(
-    book: ProjectSnapshot,
-    range: Selection,
-    capture: CaptureState,
-    model: StudioModel,
-    onStart: (CaptureMode) -> Unit,
-    onDismiss: () -> Unit,
-    onApplied: () -> Unit,
-) {
-    val context = LocalContext.current
-    var draftId by rememberSaveable { mutableStateOf<String?>(null) }
-    var baseline by rememberSaveable { mutableStateOf<String?>(null) }
-    var awaiting by rememberSaveable { mutableStateOf(false) }
-    var heardLeadIn by rememberSaveable { mutableStateOf(range.start == 0L) }
-    var fadeMs by rememberSaveable { mutableFloatStateOf(10f) }
-    var gain by remember { mutableStateOf<Double?>(null) }
-    var accepting by remember { mutableStateOf(false) }
-    val active = capture.projectId == book.id && capture.mode == CaptureMode.Retake && capture.isActive
-    val listening by model.listening.collectAsStateWithLifecycle()
-    val previewing = listening?.preview == true
-    val replacement = book.takes.firstOrNull { it.id == draftId && it.finished && it.frameCount > 0 }
-    val recovered = remember(book.takes, book.timeline.spans, book.undo) {
-        val used = (sequenceOf(book.timeline) + book.undo.asSequence())
-            .flatMap { it.spans.asSequence() }.map { it.takeId }.toSet()
-        book.takes.lastOrNull { it.kind == TakeKind.RETAKE && it.finished && it.frameCount > 0 && it.id !in used }
-    }
-    val fadeFrames = ((fadeMs / 1000f) * SAMPLE_RATE).roundToLong()
-    val adjustment = gain
-    val proposal = remember(book.timeline.spans, book.timeline.joins, range, replacement, adjustment, fadeFrames) {
-        if (replacement != null && adjustment != null) runCatching {
-            TimelineEditor.retake(
-                book.timeline,
-                range.start,
-                range.end,
-                TimelineSpan(replacement.id, 0L, replacement.frameCount, rate = 1.0, gainDb = adjustment),
-                fadeFrames,
-            )
-        }.getOrNull() else null
-    }
-
-    LaunchedEffect(capture.phase, capture.takeId, capture.projectId, awaiting) {
-        if (awaiting && capture.projectId == book.id && capture.mode == CaptureMode.Retake &&
-            (capture.takeId != baseline || capture.phase == CapturePhase.Failed)
-        ) {
-            if (capture.phase == CapturePhase.Finished || capture.phase == CapturePhase.Interrupted) {
-                draftId = capture.takeId
-                awaiting = false
-            } else if (capture.phase == CapturePhase.Failed) {
-                awaiting = false
-            }
-        }
-    }
-    LaunchedEffect(replacement?.id) {
-        gain = null
-        if (replacement != null) {
-            gain = try {
-                withContext(Dispatchers.IO) {
-                    model.renderer.estimateRetakeGain(book, range.start, range.end, replacement)
-                }
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (_: Exception) {
-                model.report("Level matching could not be measured. Playback will use the captured level.")
-                0.0
-            }
-        }
-    }
-
-    fun discard() {
-        val saved = draftId ?: capture.takeId.takeIf {
-            awaiting && capture.projectId == book.id && capture.mode == CaptureMode.Retake &&
-                !capture.isActive && it != baseline
-        }
-        if (saved != null) model.action { RecordingService.discardDraft(context, book.id, saved) }
-        draftId = null
-        gain = null
-    }
-
-    fun close() {
-        if (active) RecordingService.command(context, CaptureCommand.Cancel)
-        discard()
-        onDismiss()
-    }
-
-    fun preview(start: Long, end: Long) {
-        val edited = proposal ?: return
-        if (previewing) model.stopPlayback()
-        else model.play(book.copy(timeline = edited), start.coerceAtLeast(0L), end.coerceAtMost(edited.durationFrames), true, true)
-    }
-
-    val lead = 3L * SAMPLE_RATE
-    val secondJoin = range.start + (replacement?.frameCount ?: 0L)
-    AlertDialog(
-        onDismissRequest = { if (!active && !accepting) close() },
-        title = { Text("Retake passage") },
-        text = {
-            DialogColumn {
-                Text("${clock(range.start, true)}–${clock(range.end, true)} · ${elapsed(range.length)}")
-                when {
-                    active -> CaptureControls(capture)
-                    replacement != null -> {
-                        if (replacement.interrupted) {
-                            Text("Only part of the replacement was saved.", color = RecordingRed)
-                        }
-                        Text("Replacement ${elapsed(replacement.frameCount)}", color = Accent)
-                        Text(
-                            gain?.let { "Level adjustment %+.1f dB".format(Locale.ROOT, it) } ?: "Matching nearby narration",
-                            color = Muted,
-                        )
-                        Text("Join crossfade ${fadeMs.roundToInt()} ms")
-                        Slider(
-                            value = fadeMs,
-                            onValueChange = { fadeMs = it },
-                            valueRange = 0f..50f,
-                            enabled = !accepting,
-                            modifier = Modifier.semantics { contentDescription = "Crossfade milliseconds" },
-                        )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            if (previewing) {
-                                OutlinedButton(onClick = model::stopPlayback) { Text("Stop preview") }
-                            } else {
-                                OutlinedButton(enabled = proposal != null && !accepting, onClick = { preview(range.start - lead, range.start + lead) }) {
-                                    Text("First join")
-                                }
-                                OutlinedButton(enabled = proposal != null && !accepting, onClick = { preview(secondJoin - lead, secondJoin + lead) }) {
-                                    Text("Second join")
-                                }
-                            }
-                        }
-                        TextButton(enabled = !accepting, onClick = {
-                            model.stopPlayback()
-                            discard()
-                            heardLeadIn = range.start == 0L
-                        }) { Text("Retry") }
-                    }
-                    else -> {
-                        if (capture.projectId == book.id && capture.mode == CaptureMode.Retake &&
-                            (capture.phase == CapturePhase.Interrupted || capture.phase == CapturePhase.Failed)) {
-                            Text(capture.message ?: "The replacement did not finish.", color = RecordingRed)
-                        } else {
-                            Text("Listen to the lead-in, then record the replacement at your natural pace.", color = Muted)
-                        }
-                        if (range.start > 0) {
-                            OutlinedButton(onClick = {
-                                if (previewing) model.stopPlayback()
-                                else {
-                                    model.play(book, (range.start - lead).coerceAtLeast(0), range.start, true, true)
-                                    heardLeadIn = true
-                                }
-                            }) { Text(if (previewing) "Stop lead-in" else "Play lead-in") }
-                        }
-                        Button(
-                            enabled = heardLeadIn && !previewing && !capture.isActive,
-                            onClick = {
-                                baseline = capture.takeId
-                                awaiting = true
-                                onStart(CaptureMode.Retake)
-                            },
-                        ) { Text("Record replacement") }
-                        if (!awaiting && recovered != null) {
-                            TextButton(onClick = {
-                                model.stopPlayback()
-                                draftId = recovered.id
-                            }) { Text("Use saved replacement · ${elapsed(recovered.frameCount)}") }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (!active) {
-                TextButton(
-                    enabled = proposal != null && gain != null && !accepting,
-                    onClick = {
-                        val take = replacement ?: return@TextButton
-                        val level = gain ?: return@TextButton
-                        accepting = true
-                        model.stopPlayback()
-                        model.action {
-                            try {
-                                model.repository.applyRetake(book.id, range.start, range.end, take.id, level, fadeFrames)
-                                onApplied()
-                            } finally {
-                                accepting = false
-                            }
-                        }
-                    },
-                ) { Text("Accept retake") }
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = ::close,
-                enabled = !accepting && (!active || capture.phase != CapturePhase.Saving),
-            ) { Text(if (active) "Discard recording" else "Cancel") }
-        },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CleanupDialog(
     book: ProjectSnapshot,
     playhead: Long,
+    capture: CaptureState,
     model: StudioModel,
     onStart: (CaptureMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val auditionPosition = rememberSaveable { playhead }
+    val passage = remember(book.timeline.spans, auditionPosition) {
+        TimelineLayout(book.timeline.spans).spanAt(auditionPosition)
+    }
+    val target = book.takes.firstOrNull { it.id == passage?.span?.takeId && it.finished && it.kind != TakeKind.ROOM_TONE }
     var rumble by rememberSaveable { mutableFloatStateOf(book.timeline.cleanup.rumbleHz.toFloat()) }
     var noise by rememberSaveable { mutableFloatStateOf(book.timeline.cleanup.noiseReduction.toFloat()) }
-    var roomToneFor by rememberSaveable { mutableStateOf<String?>(null) }
-    val auditionPosition = rememberSaveable { playhead }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    val drafts = remember(book.takes, target?.id) {
+        book.takes.filter { target != null && it.pendingRoomSampleFor == target.id && it.finished && it.frameCount > 0L }
+    }
+    var removedId by rememberSaveable(target?.id) { mutableStateOf<String?>(null) }
+    var lastSuggestedId by rememberSaveable(target?.id) { mutableStateOf<String?>(null) }
+    var baseline by rememberSaveable { mutableStateOf<String?>(null) }
+    var baselinePhase by rememberSaveable { mutableStateOf(CapturePhase.Idle) }
+    var awaiting by rememberSaveable { mutableStateOf(false) }
+    var recordingSeen by rememberSaveable { mutableStateOf(false) }
+    var sampleError by rememberSaveable { mutableStateOf<String?>(null) }
+    var applying by remember { mutableStateOf(false) }
+    var previewCleaned by rememberSaveable { mutableStateOf(true) }
     val listening by model.listening.collectAsStateWithLifecycle()
-    val previewing = listening?.preview == true
+    val preview = listening?.takeIf { it.projectId == book.id && it.preview }
     val settings = CleanupSettings(rumbleHz = rumble.toDouble(), noiseReduction = noise.toDouble())
-    val usedTakes = remember(book.timeline.spans, book.takes) {
-        val sources = book.timeline.spans.map { it.takeId }.distinct()
-        sources.mapNotNull { id -> book.takes.firstOrNull { take -> take.id == id && take.kind == TakeKind.RECORDING } }
+    val candidate = drafts.lastOrNull() ?: book.takes.firstOrNull { it.id == target?.roomToneTakeId }
+    val sample = candidate?.takeUnless { it.id == removedId }
+    val session = capture.takeIf {
+        target != null && it.projectId == book.id && it.mode == CaptureMode.RoomTone(target.id, deferAssignment = true)
+    }
+    val pendingDraft = awaiting && session?.takeId != null && session.takeId != baseline &&
+        session.phase in listOf(CapturePhase.Finished, CapturePhase.Interrupted) && drafts.none { it.id == session.takeId }
+    LaunchedEffect(drafts.lastOrNull()?.id) {
+        val newest = drafts.lastOrNull() ?: return@LaunchedEffect
+        if (newest.id != lastSuggestedId) {
+            lastSuggestedId = newest.id
+            if (noise == 0f) noise = .65f
+        }
+        if (newest.id == session?.takeId) awaiting = false
+    }
+    LaunchedEffect(session?.phase, session?.takeId, awaiting) {
+        if (!awaiting || session == null) return@LaunchedEffect
+        if (session.isActive) {
+            recordingSeen = true
+            return@LaunchedEffect
+        }
+        if (!recordingSeen && session.takeId == baseline && session.phase == baselinePhase) return@LaunchedEffect
+        if (session.phase == CapturePhase.Failed || session.takeId == null) {
+            sampleError = session.message?.takeUnless { it == "Recording cancelled." }
+            awaiting = false
+        }
+    }
+    if (session?.isActive == true) {
+        RoomSampleProgress(session)
+        return
     }
 
-    fun audition(cleaned: Boolean) {
-        val duration = book.durationFrames
-        val start = auditionPosition.coerceAtMost((duration - SAMPLE_RATE * 2L).coerceAtLeast(0))
-        val end = (start + SAMPLE_RATE * 10L).coerceAtMost(duration)
-        val transient = book.copy(timeline = book.timeline.copy(cleanup = settings))
-        model.play(transient, start, end, cleaned, true)
+    fun close() {
+        if (applying || pendingDraft) return
+        model.stopPlayback()
+        applying = true
+        model.action {
+            try {
+                for (draft in drafts) RecordingService.discardDraft(context, book.id, draft.id)
+                onDismiss()
+            } finally {
+                applying = false
+            }
+        }
+    }
+    fun togglePreview() {
+        if (preview != null) {
+            model.stopPlayback()
+            return
+        }
+        val span = passage ?: return
+        val start = auditionPosition.coerceIn(span.start, maxOf(span.start, span.end - SAMPLE_RATE * 2L))
+        val end = minOf(start + SAMPLE_RATE * 10L, span.end)
+        val staged = if (target == null) book else book.withRoomSample(target.id, sample?.id)
+        model.play(staged.copy(timeline = staged.timeline.copy(cleanup = settings)), start, end, previewCleaned, true)
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Clean narration") },
+        onDismissRequest = ::close,
+        title = { Text("Audio cleanup") },
         text = {
-            DialogColumn {
-                Text(if (rumble < 1f) "Rumble filter off" else "Rumble filter ${rumble.roundToInt()} Hz")
-                Slider(
-                    value = rumble,
-                    onValueChange = { rumble = it },
-                    valueRange = 0f..180f,
-                    modifier = Modifier.semantics { contentDescription = "Rumble filter frequency" },
-                )
-                Text("Steady-noise reduction ${(noise * 100).roundToInt()}%")
+            DialogColumn(notice = { ModalNotice(model) }) {
+                val percent = (noise * 100).roundToInt()
+                Text("Background noise reduction · $percent%")
                 Slider(
                     value = noise,
-                    onValueChange = { noise = it },
-                    modifier = Modifier.semantics { contentDescription = "Steady-noise reduction amount" },
+                    onValueChange = {
+                        model.stopPlayback()
+                        noise = it
+                    },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Background noise reduction amount"
+                        stateDescription = "$percent percent"
+                    },
                 )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = { audition(false) }) { Text("Original") }
-                    OutlinedButton(onClick = { audition(true) }) { Text("Cleaned") }
-                    if (previewing) TextButton(onClick = model::stopPlayback) { Text("Stop") }
-                }
-                if (usedTakes.isNotEmpty()) {
-                    Text("Room tone", style = MaterialTheme.typography.titleMedium)
-                    Text("Choose a recording session to capture a few seconds of its room sound.", color = Muted)
-                    usedTakes.forEachIndexed { index: Int, take: SourceTake ->
-                        FilterChip(
-                            selected = roomToneFor == take.id,
-                            onClick = { roomToneFor = take.id },
-                            label = { Text("Session ${index + 1} · ${clock(take.frameCount)}${if (take.roomToneTakeId != null) " · Sampled" else ""}") },
-                        )
+                if (passage != null) {
+                    Text("Preview at playhead", style = MaterialTheme.typography.titleSmall)
+                    CleanupPlaybackSelector(preview?.cleaned ?: previewCleaned) { cleaned ->
+                        previewCleaned = cleaned
+                        model.switchCleanup(book.id, cleaned, preview = true)
                     }
-                    val target = roomToneFor
-                    if (target != null) {
-                        OutlinedButton(onClick = {
-                            onDismiss()
-                            onStart(CaptureMode.RoomTone(target))
-                        }) { Text("Record room tone") }
+                    OutlinedButton(onClick = ::togglePreview) {
+                        Text(if (preview != null) "Stop preview" else "Play preview")
+                    }
+                }
+                if (target != null) {
+                    Text("Room noise", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        when {
+                            sample == null -> "Keep the microphone in place and stay quiet for $ROOM_TONE_SECONDS seconds."
+                            sample.interrupted -> "Partial sample · ${elapsed(sample.frameCount)}"
+                            else -> "Sample for this recording · ${elapsed(sample.frameCount)}"
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                    )
+                    sampleError?.let {
+                        Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
+                    }
+                    OutlinedButton(enabled = !capture.isActive && !pendingDraft && !applying, onClick = {
+                        model.stopPlayback()
+                        baseline = capture.takeId
+                        baselinePhase = capture.phase
+                        recordingSeen = false
+                        sampleError = null
+                        awaiting = true
+                        onStart(CaptureMode.RoomTone(target.id, deferAssignment = true))
+                    }) { Text(if (sample == null) "Record room noise" else "Record new sample") }
+                }
+                TextButton(onClick = { advanced = !advanced }) {
+                    Text(if (advanced) "Hide advanced settings" else "Advanced settings")
+                }
+                if (advanced) {
+                    Text(if (rumble < 1f) "Rumble filter off" else "Rumble filter ${rumble.roundToInt()} Hz")
+                    Slider(
+                        value = rumble,
+                        onValueChange = {
+                            model.stopPlayback()
+                            rumble = it
+                        },
+                        valueRange = 0f..180f,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Rumble filter frequency"
+                            stateDescription = if (rumble < 1f) "Off" else "${rumble.roundToInt()} hertz"
+                        },
+                    )
+                    if (sample != null) {
+                        TextButton(onClick = {
+                            model.stopPlayback()
+                            removedId = sample.id
+                        }) { Text("Remove room sample") }
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
+            TextButton(enabled = !applying && !pendingDraft, onClick = {
+                applying = true
                 model.stopPlayback()
                 model.action {
-                    model.repository.setCleanup(book.id, settings)
-                    onDismiss()
+                    try {
+                        model.repository.applyCleanup(book.id, settings, target?.id, sample?.id)
+                        for (draft in drafts) {
+                            if (draft.id != sample?.id) RecordingService.discardDraft(context, book.id, draft.id)
+                        }
+                        onDismiss()
+                    } finally {
+                        applying = false
+                    }
                 }
             }) { Text("Apply cleanup") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        dismissButton = { TextButton(enabled = !applying && !pendingDraft, onClick = ::close) { Text("Cancel") } },
     )
 }
 
 @Composable
-private fun DialogColumn(content: @Composable () -> Unit) {
-    Column(
-        Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) { content() }
+private fun RoomSampleProgress(capture: CaptureState) {
+    val context = LocalContext.current
+    val fraction = (capture.capturedFrames.toFloat() / (ROOM_TONE_SECONDS * SAMPLE_RATE)).coerceIn(0f, 1f)
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text("Sampling room noise") },
+        text = {
+            DialogColumn {
+                Text(when (capture.phase) {
+                    CapturePhase.Starting -> "Opening microphone…"
+                    CapturePhase.Saving -> "Saving sample…"
+                    CapturePhase.Paused -> "Sampling paused."
+                    else -> "Stay quiet and keep the microphone in place."
+                })
+                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                Text("${(capture.capturedFrames / SAMPLE_RATE).coerceAtMost(ROOM_TONE_SECONDS.toLong())} of ${ROOM_TONE_SECONDS} seconds",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        confirmButton = {
+            if (capture.phase == CapturePhase.Paused) {
+                TextButton(onClick = { RecordingService.command(context, CaptureCommand.PauseResume) }) { Text("Resume") }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = capture.phase != CapturePhase.Saving, onClick = {
+                RecordingService.command(context, CaptureCommand.Cancel)
+            }) { Text("Discard sample") }
+        },
+    )
+}
+
+@Composable
+private fun DialogColumn(notice: (@Composable () -> Unit)? = null, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) { content() }
+        notice?.invoke()
+    }
 }

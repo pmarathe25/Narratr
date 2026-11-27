@@ -1,11 +1,17 @@
 <resources>
     <string name="app_name">Narratr</string>
+    <dimen name="narratr_corner_medium">12dp</dimen>
     <style name="Theme.Narratr" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">@color/narratr_primary</item>
+        <item name="android:colorBackground">@color/narratr_surface</item>
+        <item name="android:colorBackgroundFloating">@color/narratr_surface_container_high</item>
+        <item name="android:textColorPrimary">@color/narratr_on_surface</item>
+        <item name="android:textColorSecondary">@color/narratr_on_surface_variant</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:statusBarColor">#141618</item>
-        <item name="android:navigationBarColor">#141618</item>
+        <item name="android:statusBarColor">@color/narratr_surface</item>
+        <item name="android:navigationBarColor">@color/narratr_surface</item>
         <item name="android:windowLightNavigationBar">false</item>
-        <item name="android:windowBackground">#141618</item>
+        <item name="android:windowBackground">@color/narratr_surface</item>
     </style>
 </resources>

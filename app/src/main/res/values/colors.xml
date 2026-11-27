@@ -1,0 +1,36 @@
+<resources>
+    <color name="narratr_primary">#FFDF9E</color>
+    <color name="narratr_on_primary">#342206</color>
+    <color name="narratr_primary_container">#59401F</color>
+    <color name="narratr_on_primary_container">#FFE1B9</color>
+    <color name="narratr_inverse_primary">#765225</color>
+
+    <color name="narratr_secondary">#D9C2A8</color>
+    <color name="narratr_on_secondary">#392C1E</color>
+    <color name="narratr_secondary_container">#957D60</color>
+    <color name="narratr_on_secondary_container">#160F08</color>
+
+    <color name="narratr_tertiary">#AFC8F7</color>
+    <color name="narratr_on_tertiary">#172F50</color>
+    <color name="narratr_tertiary_container">#30486C</color>
+    <color name="narratr_on_tertiary_container">#D8E6FF</color>
+
+    <color name="narratr_error">#FFA995</color>
+    <color name="narratr_on_error">#4F190F</color>
+    <color name="narratr_error_container">#703024</color>
+    <color name="narratr_on_error_container">#FFDBD2</color>
+
+    <color name="narratr_surface">#141618</color>
+    <color name="narratr_surface_container_lowest">#101113</color>
+    <color name="narratr_surface_container_low">#1A1D20</color>
+    <color name="narratr_surface_container">#202327</color>
+    <color name="narratr_surface_container_high">#2B3035</color>
+    <color name="narratr_surface_container_highest">#33383D</color>
+    <color name="narratr_surface_bright">#3B4045</color>
+    <color name="narratr_on_surface">#F3EEE6</color>
+    <color name="narratr_on_surface_variant">#B9B7B3</color>
+    <color name="narratr_inverse_surface">#E9E4DB</color>
+    <color name="narratr_inverse_on_surface">#292B2D</color>
+    <color name="narratr_outline">#888B8F</color>
+    <color name="narratr_outline_variant">#45484C</color>
+</resources>

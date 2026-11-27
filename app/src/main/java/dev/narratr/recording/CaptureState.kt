@@ -1,9 +1,13 @@
 package dev.narratr.recording
 
+import dev.narratr.data.RetakePassage
+
+internal const val ROOM_TONE_SECONDS = 5
+
 sealed interface CaptureMode {
     data object Append : CaptureMode
-    data object Retake : CaptureMode
-    data class RoomTone(val recordingTakeId: String) : CaptureMode
+    data class Retake(val passage: RetakePassage? = null) : CaptureMode
+    data class RoomTone(val recordingTakeId: String, val deferAssignment: Boolean = false) : CaptureMode
 }
 
 enum class CaptureCommand { PauseResume, NewSection, Finish, Cancel }

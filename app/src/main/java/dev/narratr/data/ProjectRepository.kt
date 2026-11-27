@@ -11,6 +11,8 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
+internal enum class MarkerKind { Section, Flag }
+
 class ProjectRepository private constructor(
     private val context: Context,
     private val database: ProjectDatabase,
@@ -73,6 +75,7 @@ class ProjectRepository private constructor(
             val state = project.timeline
             val position = frame ?: state.durationFrames
             require(position in 0L..state.durationFrames) { "Section lies outside the timeline" }
+            require(state.sections.none { it.frame == position }) { "A section already starts at this time" }
             val section = Section(newId(), label(title), position)
             project.withEdit(state.withSection(section, TimelineLayout(state.spans).anchorAt(position)))
         }
@@ -88,10 +91,7 @@ class ProjectRepository private constructor(
         mutate(id, backup = true) { project ->
             val state = project.timeline
             require(state.sections.firstOrNull()?.id != sectionId) { "The first section starts at zero" }
-            project.withEdit(state.copy(
-                sections = state.sections.filterNot { it.id == sectionId },
-                sectionPositions = state.sectionPositions - sectionId,
-            ))
+            project.withEdit(state.withoutMarker(MarkerKind.Section, sectionId))
         }
 
     suspend fun addFlag(id: String, label: String, frame: Long): ProjectSnapshot =
@@ -108,14 +108,77 @@ class ProjectRepository private constructor(
 
     suspend fun removeFlag(id: String, flagId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
         val state = project.timeline
-        project.withEdit(state.copy(
-            flags = state.flags.filterNot { it.id == flagId },
-            flagPositions = state.flagPositions - flagId,
-        ))
+        project.withEdit(state.withoutMarker(MarkerKind.Flag, flagId))
     }
+
+    /** Reverse this marker removal without reverting edits made while the snackbar was visible. */
+    internal suspend fun restoreRemovedMarker(id: String, kind: MarkerKind, markerId: String, undoIndex: Int): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            val state = project.timeline
+            fun TimelineState.containsMarker() = when (kind) {
+                MarkerKind.Section -> sections.any { it.id == markerId }
+                MarkerKind.Flag -> flags.any { it.id == markerId }
+            }
+            if (state.containsMarker()) return@mutate project
+            val previous = project.undo.getOrNull(undoIndex) ?: return@mutate project
+            if (!previous.containsMarker() || project.undo.asSequence().drop(undoIndex + 1).any { it.containsMarker() }) {
+                return@mutate project
+            }
+            // Seeking and subsequent cleanup edits can update cursor and restore metadata in history.
+            val after = project.undo.getOrNull(undoIndex + 1) ?: state
+            val before = previous.copy(listeningFrame = after.listeningFrame, listeningPosition = after.listeningPosition,
+                previousRoomSamples = after.previousRoomSamples)
+            if (before.withoutMarker(kind, markerId) != after) return@mutate project
+            if (undoIndex == project.undo.lastIndex) {
+                return@mutate project.copy(timeline = before, undo = project.undo.dropLast(1))
+            }
+
+            fun restoreFrame(frame: Long, anchor: SourcePosition?): Long {
+                if (previous.spans == state.spans) return frame
+                val original = anchor ?: TimelineLayout(previous.spans).anchorAt(frame)
+                return TimelineLayout(state.spans).frameOf(original)
+                    ?: error("The audio for this marker is no longer on the timeline")
+            }
+            val restored = when (kind) {
+                MarkerKind.Section -> {
+                    val section = previous.sections.first { it.id == markerId }
+                    val frame = restoreFrame(section.frame, previous.sectionPositions[markerId])
+                    val originalNeighbors = previous.sections.filter { it.frame == section.frame }.map { it.id }
+                    check(state.sections.none { it.frame == frame && it.id !in originalNeighbors }) {
+                        "Another section now starts at this time"
+                    }
+                    state.withSection(section.copy(frame = frame), TimelineLayout(state.spans).anchorAt(frame))
+                }
+                MarkerKind.Flag -> {
+                    val flag = previous.flags.first { it.id == markerId }
+                    val frame = restoreFrame(flag.frame, previous.flagPositions[markerId])
+                    val anchor = TimelineLayout(state.spans).anchorAt(frame)
+                    state.copy(
+                        flags = (state.flags + flag.copy(frame = frame)).sortedBy { it.frame },
+                        flagPositions = if (anchor == null) state.flagPositions else state.flagPositions + (markerId to anchor),
+                    )
+                }
+            }
+            project.withEdit(restored)
+        }
 
     suspend fun setCleanup(id: String, cleanup: CleanupSettings): ProjectSnapshot =
         mutate(id, backup = true) { it.withEdit(it.timeline.copy(cleanup = cleanup)) }
+
+    suspend fun applyCleanup(
+        id: String,
+        settings: CleanupSettings,
+        targetId: String?,
+        sampleId: String?,
+    ): ProjectSnapshot = mutate(id, backup = true) { project ->
+        val edited = if (targetId == null) project else project.withRoomSample(targetId, sampleId)
+        val updatedTimeline = project.timeline.copy(cleanup = settings)
+        if (edited == project) return@mutate project.withEdit(updatedTimeline)
+        val previous = project.timeline.copy(previousRoomSamples = mapOf(
+            requireNotNull(targetId) to project.requireTake(targetId).roomToneTakeId,
+        ))
+        edited.copy(timeline = updatedTimeline, undo = project.undo + previous)
+    }
 
     suspend fun applyTempo(id: String, start: Long, end: Long, rate: Double): ProjectSnapshot =
         mutate(id, backup = true) { project ->
@@ -139,6 +202,9 @@ class ProjectRepository private constructor(
         require((project.undo + project.timeline).none { state -> state.spans.any { it.takeId == takeId } }) {
             "This replacement has already been used"
         }
+        require(take.retakePassage == null ||
+            take.retakePassage == TimelineEditor.retakePassage(project.timeline, start, end)
+        ) { "This take belongs to a different passage" }
         val replacement = TimelineSpan(takeId, 0L, take.frameCount, gainDb = gainDb)
         project.withEdit(TimelineEditor.retake(project.timeline, start, end, replacement, fadeFrames))
     }
@@ -153,20 +219,35 @@ class ProjectRepository private constructor(
     suspend fun undo(id: String): ProjectSnapshot = mutate(id, backup = true) { project ->
         project.requireIdleRecording()
         val previous = project.undo.lastOrNull() ?: return@mutate project
-        project.copy(timeline = previous, undo = project.undo.dropLast(1))
+        val restored = previous.previousRoomSamples.entries.fold(project) { snapshot, (take, sample) ->
+            snapshot.withRoomSample(take, sample)
+        }
+        restored.copy(timeline = previous.copy(previousRoomSamples = emptyMap()), undo = project.undo.dropLast(1))
     }
 
-    suspend fun beginTake(projectId: String, takeId: String, kind: TakeKind): ProjectSnapshot =
-        mutate(projectId) { project ->
-            val existing = project.takes.firstOrNull { it.id == takeId }
-            if (existing != null) {
-                require(existing.kind == kind) { "Take ID already belongs to another recording mode" }
-                return@mutate project
+    suspend fun beginTake(
+        projectId: String,
+        takeId: String,
+        kind: TakeKind,
+        retakePassage: RetakePassage? = null,
+        pendingRoomSampleFor: String? = null,
+    ): ProjectSnapshot = mutate(projectId) { project ->
+        val existing = project.takes.firstOrNull { it.id == takeId }
+        if (existing != null) {
+            require(existing.kind == kind && existing.retakePassage == retakePassage) {
+                "Take ID already belongs to another recording"
             }
-            require(project.takes.all { it.finished }) { "Another take is active in this project" }
-            require(takeId.isNotBlank()) { "A take ID is required" }
-            project.copy(takes = project.takes + SourceTake(takeId, kind))
+            return@mutate project
         }
+        require(project.takes.all { it.finished }) { "Another take is active in this project" }
+        require(takeId.isNotBlank()) { "A take ID is required" }
+        require(retakePassage == null || kind == TakeKind.RETAKE) { "Only a replacement has a selected passage" }
+        if (pendingRoomSampleFor != null) {
+            require(kind == TakeKind.ROOM_TONE && project.requireTake(pendingRoomSampleFor).kind != TakeKind.ROOM_TONE)
+        }
+        project.copy(takes = project.takes + SourceTake(takeId, kind,
+            retakePassage = retakePassage, pendingRoomSampleFor = pendingRoomSampleFor))
+    }
 
     suspend fun appendTakeChunk(projectId: String, takeId: String, chunk: PcmChunk): ProjectSnapshot =
         appendTakeChunks(projectId, takeId, listOf(chunk))
@@ -199,22 +280,13 @@ class ProjectRepository private constructor(
     }
 
     suspend fun assignRoomTone(projectId: String, recordingTakeId: String, roomToneTakeId: String?): ProjectSnapshot =
-        mutate(projectId, backup = true) { project ->
-            val recording = project.requireTake(recordingTakeId)
-            require(recording.kind != TakeKind.ROOM_TONE) { "Select a narration take" }
-            if (roomToneTakeId != null) {
-                val sample = project.requireTake(roomToneTakeId)
-                require(sample.kind == TakeKind.ROOM_TONE && sample.finished && sample.frameCount > 0) {
-                    "Select a recorded room-tone sample"
-                }
-            }
-            project.replaceTake(recording.copy(roomToneTakeId = roomToneTakeId))
-        }
+        mutate(projectId, backup = true) { it.withRoomSample(recordingTakeId, roomToneTakeId) }
 
     suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id) { project ->
         if (project.takes.none { it.id == takeId }) return@mutate project
         require((project.undo + project.timeline).none { state -> state.spans.any { it.takeId == takeId } } &&
-            project.takes.none { it.roomToneTakeId == takeId }
+            project.takes.none { it.roomToneTakeId == takeId || it.pendingRoomSampleFor == takeId } &&
+            project.undo.none { takeId in it.previousRoomSamples || takeId in it.previousRoomSamples.values }
         ) { "The take is still used by this project" }
         project.copy(
             takes = project.takes.filterNot { it.id == takeId },
@@ -282,6 +354,11 @@ private fun newId() = UUID.randomUUID().toString()
 
 private fun label(value: String): String = value.trim().also { require(it.isNotEmpty()) { "Enter a name" } }
 
+private fun TimelineState.withoutMarker(kind: MarkerKind, id: String) = when (kind) {
+    MarkerKind.Section -> copy(sections = sections.filterNot { it.id == id }, sectionPositions = sectionPositions - id)
+    MarkerKind.Flag -> copy(flags = flags.filterNot { it.id == id }, flagPositions = flagPositions - id)
+}
+
 private fun TimelineState.withSection(section: Section, anchor: SourcePosition?): TimelineState = copy(
     sections = (sections + section).sortedBy { it.frame },
     sectionPositions = if (anchor == null) sectionPositions else sectionPositions + (section.id to anchor),
@@ -292,6 +369,23 @@ private fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
 
 private fun ProjectSnapshot.requireTake(takeId: String): SourceTake =
     requireNotNull(takes.firstOrNull { it.id == takeId }) { "Take does not exist" }
+
+internal fun ProjectSnapshot.withRoomSample(recordingTakeId: String, roomToneTakeId: String?): ProjectSnapshot {
+    val recording = requireTake(recordingTakeId)
+    require(recording.kind != TakeKind.ROOM_TONE) { "Select a narration take" }
+    if (roomToneTakeId != null) {
+        val sample = requireTake(roomToneTakeId)
+        require(sample.pendingRoomSampleFor == null || sample.pendingRoomSampleFor == recordingTakeId) {
+            "This room sample belongs to a different recording"
+        }
+        require(sample.kind == TakeKind.ROOM_TONE && sample.finished && sample.frameCount > 0) {
+            "Select a recorded room-tone sample"
+        }
+    }
+    val linked = replaceTake(recording.copy(roomToneTakeId = roomToneTakeId))
+    val sample = roomToneTakeId?.let(::requireTake)
+    return if (sample?.pendingRoomSampleFor == null) linked else linked.replaceTake(sample.copy(pendingRoomSampleFor = null))
+}
 
 private fun ProjectSnapshot.replaceTake(take: SourceTake): ProjectSnapshot =
     copy(takes = takes.map { if (it.id == take.id) take else it })
@@ -375,11 +469,20 @@ private fun validateSnapshot(snapshot: ProjectSnapshot) {
     require(chunkPaths.toSet().size == chunkPaths.size) { "Duplicate PCM paths" }
     val takeLengths = takeById.mapValues { it.value.frameCount }
     for (take in snapshot.takes) {
+        take.pendingRoomSampleFor?.let { target ->
+            require(take.kind == TakeKind.ROOM_TONE && takeById[target]?.let { it.kind != TakeKind.ROOM_TONE } == true) {
+                "Invalid pending room sample"
+            }
+        }
         val roomToneId = take.roomToneTakeId ?: continue
         val roomTone = takeById[roomToneId]
         require(take.kind != TakeKind.ROOM_TONE && roomTone?.kind == TakeKind.ROOM_TONE) { "Invalid room-tone reference" }
     }
     for (state in snapshot.undo + snapshot.timeline) {
+        require(state.previousRoomSamples.all { (target, sample) ->
+            takeById[target]?.let { it.kind != TakeKind.ROOM_TONE } == true &&
+                (sample == null || takeById[sample]?.kind == TakeKind.ROOM_TONE)
+        }) { "Invalid room sample in edit history" }
         for (span in state.spans) {
             require(span.sourceEnd <= (takeLengths[span.takeId] ?: -1L) &&
                 takeById[span.takeId]?.kind != TakeKind.ROOM_TONE) { "A timeline clip has no source audio" }

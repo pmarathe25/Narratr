@@ -28,6 +28,8 @@ data class SourceTake(
     val finished: Boolean = false,
     val interrupted: Boolean = false,
     val roomToneTakeId: String? = null,
+    val retakePassage: RetakePassage? = null,
+    val pendingRoomSampleFor: String? = null,
 ) {
     val frameCount: Long
         get() = chunks.fold(0L) { frames, chunk -> Math.addExact(frames, chunk.frameCount) }
@@ -93,6 +95,8 @@ data class ReviewFlag(val id: String, val label: String, val frame: Long)
 
 @Serializable
 data class CleanupSettings(val rumbleHz: Double = 0.0, val noiseReduction: Double = 0.0) {
+    val enabled: Boolean get() = rumbleHz > 0 || noiseReduction > 0
+
     init {
         require(rumbleHz >= 0.0 && rumbleHz < SAMPLE_RATE / 2.0) { "Invalid rumble frequency" }
         require(noiseReduction in 0.0..1.0) { "Noise reduction must be between zero and one" }
@@ -108,6 +112,9 @@ data class SourcePosition(
 )
 
 @Serializable
+data class RetakePassage(val start: SourcePosition, val end: SourcePosition, val sourceKey: String)
+
+@Serializable
 data class TimelineState(
     val spans: List<TimelineSpan> = emptyList(),
     val joins: List<TimelineJoin> = emptyList(),
@@ -118,6 +125,8 @@ data class TimelineState(
     val sectionPositions: Map<String, SourcePosition> = emptyMap(),
     val flagPositions: Map<String, SourcePosition> = emptyMap(),
     val listeningPosition: SourcePosition? = null,
+    // Only undo entries for an applied sample edit carry its previous take association.
+    val previousRoomSamples: Map<String, String?> = emptyMap(),
 ) {
     val durationFrames: Long
         get() = spans.fold(0L) { frames, span -> Math.addExact(frames, span.frameCount) }

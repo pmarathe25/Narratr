@@ -5,10 +5,12 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Playback of an immutable project or tentative edit. Callbacks run on the playback thread. */
 class TimelinePlayback(private val renderer: AudioRenderer) {
     @Volatile private var worker: Thread? = null
+    private var cleanupChoice: AtomicBoolean? = null
 
     @Synchronized
     fun start(
@@ -21,11 +23,13 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
     ) {
         require(start in 0..endExclusive && endExclusive <= book.durationFrames)
         stop()
+        val choice = AtomicBoolean(cleaned)
+        cleanupChoice = choice
         val playback = Thread({
             val self = Thread.currentThread()
             val failure = runCatching {
                 if (start < endExclusive) {
-                    play(book, start, endExclusive, cleaned) { frame ->
+                    play(book, start, endExclusive, choice) { frame ->
                         if (worker === self) onPosition(frame)
                     }
                 }
@@ -33,6 +37,7 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
             synchronized(this) {
                 if (worker === self) {
                     worker = null
+                    cleanupChoice = null
                     onDone(failure)
                 }
             }
@@ -42,9 +47,15 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
     }
 
     @Synchronized
+    fun setCleaned(cleaned: Boolean) {
+        cleanupChoice?.set(cleaned)
+    }
+
+    @Synchronized
     fun stop() {
         val old = worker
         worker = null
+        cleanupChoice = null
         old?.interrupt()
     }
 
@@ -52,7 +63,7 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
         book: ProjectSnapshot,
         start: Long,
         end: Long,
-        cleaned: Boolean,
+        choice: AtomicBoolean,
         onPosition: (Long) -> Unit,
     ) {
         val channel = AudioFormat.CHANNEL_OUT_MONO
@@ -78,7 +89,6 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
             .build()
         try {
             check(track.state == AudioTrack.STATE_INITIALIZED) { "Audio playback could not start" }
-            var written = 0L
             var rawPrevious = 0L
             var wraps = 0L
             var lastReported = start
@@ -86,7 +96,7 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
                 val raw = track.playbackHeadPosition.toLong() and 0xffffffffL
                 if (raw < rawPrevious) wraps++
                 rawPrevious = raw
-                return (wraps * 0x100000000L + raw).coerceAtMost(written)
+                return (wraps * 0x100000000L + raw).coerceAtMost(end - start)
             }
             fun report() {
                 val frame = start + playedFrames()
@@ -97,23 +107,18 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
             }
             track.play()
             onPosition(start)
-            renderer.render(book, start, end, cleaned) { samples, count ->
-                var offset = 0
-                while (offset < count) {
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    val amount = track.write(samples, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING)
-                    check(amount >= 0) { "Audio output failed ($amount)" }
-                    offset += amount
-                    written += amount
-                    report()
-                    if (amount == 0) Thread.sleep(8)
-                }
+            renderer.renderPlayback(book, start, end, choice) { samples, offset, count ->
+                val amount = track.write(samples, offset, count, AudioTrack.WRITE_NON_BLOCKING)
+                check(amount >= 0) { "Audio output failed ($amount)" }
+                report()
+                if (amount == 0) Thread.sleep(8)
+                amount
             }
             var stalls = 0
             var previous = -1L
             while (true) {
                 val played = playedFrames()
-                if (played >= written) break
+                if (played >= end - start) break
                 stalls = if (played == previous) stalls + 1 else 0
                 check(stalls < 250) { "Audio output stopped advancing" }
                 previous = played

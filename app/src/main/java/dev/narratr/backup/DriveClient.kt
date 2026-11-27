@@ -119,11 +119,18 @@ internal class DriveClient(
         session, "bytes */$total", byteArrayOf(),
     )
 
-    suspend fun upload(session: String, file: File, total: Long, start: Long): UploadProgress {
+    suspend fun upload(
+        session: String,
+        file: File,
+        total: Long,
+        start: Long,
+        beforeBlock: suspend () -> Unit,
+    ): UploadProgress {
         var offset = start
         RandomAccessFile(file, "r").use { source ->
             val buffer = ByteArray(UPLOAD_BLOCK)
             while (offset < total) {
+                beforeBlock()
                 val count = minOf(buffer.size.toLong(), total - offset).toInt()
                 source.seek(offset)
                 source.readFully(buffer, 0, count)

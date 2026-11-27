@@ -10,3 +10,5 @@ if(NOT ANDROID)
     find_package(JNI REQUIRED)
     target_include_directories(narratr_mp3 PRIVATE ${JNI_INCLUDE_DIRS})
 endif()
+
+add_subdirectory(rnnoise)

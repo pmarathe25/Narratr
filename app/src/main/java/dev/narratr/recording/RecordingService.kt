@@ -22,6 +22,10 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
+import dev.narratr.R
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.TakeKind
@@ -50,45 +54,72 @@ import java.util.concurrent.Executor
 class RecordingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val controlUpdates = Channel<CaptureState>(Channel.CONFLATED)
+    private var latestStartId = 0
     private var captureJob: Job? = null
     private var commands: Channel<Signal>? = null
     private var overlay: RecordingOverlay? = null
-    private var projectTitle = "Narratr"
+    private val appLifecycle get() = ProcessLifecycleOwner.get().lifecycle
+    private val visibilityObserver = LifecycleEventObserver { _, event ->
+        if (captureJob != null && (event == Lifecycle.Event.ON_START || event == Lifecycle.Event.ON_STOP)) {
+            // Refresh even while paused when permission or channel settings have changed outside Narratr.
+            lastNotificationStatus = null
+            renderControls(state.value)
+        }
+    }
+    private var projectTitle: String? = null
     private var lastNotificationStatus: Pair<CapturePhase, Long>? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        appLifecycle.addObserver(visibilityObserver)
         scope.launch(Dispatchers.Main.immediate) {
             for (capture in controlUpdates) renderControls(capture)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val active = state.value
-        if (intent?.getStringExtra(EXTRA_TAKE) != active.takeId || !active.isActive) {
-            if (captureJob == null) stopSelf()
+        val matchesTake = active.isActive && intent?.getStringExtra(EXTRA_TAKE) == active.takeId
+        val starting = intent?.action == ACTION_START
+        if (starting) {
+            // Android requires foreground promotion even if process-local state disappeared before delivery.
+            if (captureJob == null) {
+                projectTitle = null
+                lastNotificationStatus = null
+            }
+            val status = if (matchesTake || captureJob != null) active else CaptureState(phase = CapturePhase.Starting)
+            try {
+                createChannel()
+                val notification = notification(status)
+                if (Build.VERSION.SDK_INT >= 30) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (failure: RuntimeException) {
+                Log.w(TAG, "Foreground recording could not start", failure)
+                if (captureJob == null) {
+                    stopSelf(startId)
+                    if (matchesTake) mutableState.compareAndSet(active,
+                        active.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure)))
+                }
+                return START_NOT_STICKY
+            }
+        }
+        if (!matchesTake) {
+            // A notification action from an earlier take can arrive ahead of a newer start request.
+            if (captureJob == null) stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_START) {
+        if (starting) {
             if (captureJob != null) return START_NOT_STICKY
             try {
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    throw SecurityException("Microphone permission is needed to record.")
-                }
-                createChannel()
-                val status = notification(active)
-                if (Build.VERSION.SDK_INT >= 30) {
-                    startForeground(NOTIFICATION_ID, status, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                } else {
-                    startForeground(NOTIFICATION_ID, status)
-                }
                 notificationManager.cancel(INTERRUPTED_NOTIFICATION_ID)
             } catch (failure: RuntimeException) {
-                mutableState.value = active.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure))
-                stopSelf()
-                return START_NOT_STICKY
+                Log.w(TAG, "Could not dismiss the previous recording notification", failure)
             }
             val incoming = Channel<Signal>(Channel.UNLIMITED)
             commands = incoming
@@ -102,6 +133,7 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
+        appLifecycle.removeObserver(visibilityObserver)
         overlay?.close()
         commands?.close()
         controlUpdates.close()
@@ -142,7 +174,8 @@ class RecordingService : Service() {
                 }
                 val pending = CaptureJournal.create(filesDir, current, project.timeline.sections.size + 1)
                 journal = pending
-                val claimed = repository.beginTake(project.id, requireNotNull(initial.takeId), mode.takeKind)
+                val claimed = repository.beginTake(project.id, requireNotNull(initial.takeId), mode.takeKind,
+                    (mode as? CaptureMode.Retake)?.passage, mode.pendingRoomSampleFor)
                 if (mode == CaptureMode.Append) current = current.copy(startFrame = claimed.durationFrames)
                 pending.updateBoundary(current.startFrame, claimed.timeline.sections.size + 1)
             }
@@ -155,6 +188,7 @@ class RecordingService : Service() {
             }
             val samples = ShortArray(SAMPLE_RATE / 50)
             val bytes = ByteArray(samples.size * 2)
+            val limit = if (initial.mode is CaptureMode.RoomTone) ROOM_TONE_SECONDS * SAMPLE_RATE.toLong() else Long.MAX_VALUE
             var publishedFrames = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -188,9 +222,11 @@ class RecordingService : Service() {
                         }
                     }
                     null -> if (activeMic != null) {
-                        val count = activeMic.record.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+                        val requested = minOf(samples.size.toLong(), limit - pending.capturedFrames).toInt()
+                        val count = activeMic.record.read(samples, 0, requested, AudioRecord.READ_BLOCKING)
                         if (count <= 0) throw IOException("The microphone stopped delivering audio.")
                         pending.write(samples, count, bytes)
+                        if (pending.capturedFrames >= limit) break
                         if (pending.capturedFrames - publishedFrames >= SAMPLE_RATE / 4) {
                             publishedFrames = pending.capturedFrames
                             updateControls(current.copy(phase = CapturePhase.Recording, capturedFrames = publishedFrames))
@@ -250,8 +286,10 @@ class RecordingService : Service() {
         captureJob = null
         commands?.close()
         commands = null
+        // Commands increment the start ID too. Stop through the last delivered intent and leave a
+        // newer, queued start alone. Only then make a new take available to callers.
+        stopSelf(latestStartId)
         mutableState.value = result
-        stopSelf()
     }
 
     private fun openMicrophone(incoming: Channel<Signal>): Microphone {
@@ -302,10 +340,15 @@ class RecordingService : Service() {
         controlUpdates.trySend(capture)
     }
 
+    private fun updateOverlay(capture: CaptureState) {
+        val appVisible = appLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        runCatching { overlay?.update(capture, appVisible) }
+    }
+
     private fun renderControls(capture: CaptureState) {
         val active = state.value
         if (!active.isActive || capture.takeId != active.takeId) return
-        runCatching { overlay?.update(capture) }
+        updateOverlay(capture)
         val status = capture.phase to capture.capturedFrames / SAMPLE_RATE
         if (lastNotificationStatus != status) {
             lastNotificationStatus = status
@@ -319,7 +362,7 @@ class RecordingService : Service() {
     }
 
     private fun createChannel() {
-        val channel = NotificationChannel(CHANNEL_ID, "Recording controls", NotificationManager.IMPORTANCE_LOW)
+        val channel = NotificationChannel(CHANNEL_ID, getString(R.string.capture_notification_public), NotificationManager.IMPORTANCE_LOW)
         notificationManager.createNotificationChannel(channel)
     }
 
@@ -337,8 +380,10 @@ class RecordingService : Service() {
     private fun showInterruption(capture: CaptureState) {
         val detail = capture.message ?: "The microphone session ended."
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Recording stopped at ${elapsed(capture.positionFrames)}")
+            .setSmallIcon(R.drawable.studio_mic)
+            .setContentTitle(getString(R.string.capture_stopped_at, elapsed(capture.positionFrames)))
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification(R.string.capture_notification_interrupted))
             .setContentText(detail)
             .setStyle(Notification.BigTextStyle().bigText(detail))
             .setContentIntent(openAppIntent(capture.projectId))
@@ -347,19 +392,29 @@ class RecordingService : Service() {
         postNotification(INTERRUPTED_NOTIFICATION_ID, notification)
     }
 
+    private fun publicNotification(title: Int): Notification =
+        Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.studio_mic)
+            .setContentTitle(getString(title))
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .build()
+
     private fun notification(capture: CaptureState): Notification {
-        val status = when (capture.phase) {
-            CapturePhase.Starting -> "Opening microphone…"
-            CapturePhase.Paused -> "Paused · ${elapsed(capture.capturedFrames)}"
-            CapturePhase.Saving -> "Saving recording…"
-            else -> "Recording · ${elapsed(capture.capturedFrames)}"
+        val publicTitle = when (capture.phase) {
+            CapturePhase.Starting -> R.string.capture_notification_starting
+            CapturePhase.Paused -> R.string.capture_notification_paused
+            CapturePhase.Saving -> R.string.capture_notification_saving
+            else -> R.string.capture_notification_recording
         }
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle(projectTitle)
-            .setContentText(status)
+            .setSmallIcon(R.drawable.studio_mic)
+            .setContentTitle(projectTitle ?: getString(R.string.app_name))
+            .setContentText(capture.statusAndTime(this))
             .setCategory(Notification.CATEGORY_SERVICE)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification(publicTitle))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -368,18 +423,13 @@ class RecordingService : Service() {
         if (capture.phase == CapturePhase.Recording || capture.phase == CapturePhase.Paused) {
             notification.addAction(notificationAction(
                 capture, CaptureCommand.PauseResume,
-                if (capture.phase == CapturePhase.Paused) "Resume" else "Pause",
+                getString(capture.pauseLabel),
                 if (capture.phase == CapturePhase.Paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
             ))
+            notification.addAction(notificationAction(capture, CaptureCommand.Finish, getString(capture.mode.finishLabel), android.R.drawable.ic_menu_save))
             if (capture.mode == CaptureMode.Append) {
-                notification.addAction(notificationAction(capture, CaptureCommand.NewSection, "New section", android.R.drawable.ic_input_add))
+                notification.addAction(notificationAction(capture, CaptureCommand.NewSection, getString(R.string.capture_new_section), android.R.drawable.ic_input_add))
             }
-            val finish = when (capture.mode) {
-                CaptureMode.Retake -> "Finish retake"
-                is CaptureMode.RoomTone -> "Finish sample"
-                else -> "Finish session"
-            }
-            notification.addAction(notificationAction(capture, CaptureCommand.Finish, finish, android.R.drawable.ic_menu_save))
         }
         return notification.build()
     }
@@ -410,7 +460,7 @@ class RecordingService : Service() {
 
     companion object {
         private const val TAG = "NarratrRecording"
-        private const val CHANNEL_ID = "narration_recording"
+        internal const val CHANNEL_ID = "narration_recording"
         private const val NOTIFICATION_ID = 2001
         private const val INTERRUPTED_NOTIFICATION_ID = 2002
         private const val EXTRA_TAKE = "take_id"
@@ -425,10 +475,13 @@ class RecordingService : Service() {
             val next = CaptureState(projectId, UUID.randomUUID().toString(), mode, CapturePhase.Starting)
             val previous = mutableState.getAndUpdate { if (it.isActive) it else next }
             if (previous.isActive) return
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                mutableState.compareAndSet(next, next.copy(takeId = null, phase = CapturePhase.Failed,
+                    message = "Open Narratr and grant microphone access to start recording."))
+                return
+            }
             try {
-                context.startForegroundService(Intent(context, RecordingService::class.java)
-                    .setAction(ACTION_START)
-                    .putExtra(EXTRA_TAKE, next.takeId))
+                context.startForegroundService(startIntent(context, requireNotNull(next.takeId)))
             } catch (failure: RuntimeException) {
                 mutableState.compareAndSet(next, next.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure)))
             }
@@ -444,14 +497,14 @@ class RecordingService : Service() {
             }
         }
 
-        /** Discard a reviewed replacement only after Room confirms it has no timeline or history references. */
+        /** Remove draft audio only when Room confirms that no edit or sample assignment uses it. */
         suspend fun discardDraft(context: Context, projectId: String, takeId: String) = withContext(Dispatchers.IO) {
             storageLock.withLock {
                 val active = state.value
                 check(!active.isActive || active.takeId != takeId) { "Wait for recording to finish." }
                 val repository = ProjectRepository.open(context)
                 val draft = repository.getProject(projectId)?.takes?.firstOrNull { it.id == takeId } ?: return@withLock
-                require(draft.finished && draft.kind == TakeKind.RETAKE) { "Select a finished replacement to discard." }
+                require(draft.finished && draft.kind != TakeKind.RECORDING) { "Select a finished draft to discard." }
                 repository.discardTake(projectId, takeId)
 
                 try {
@@ -462,12 +515,12 @@ class RecordingService : Service() {
                     }
                     if (!shared) {
                         for (path in paths) File(directory, path.substringAfterLast('/')).delete()
-                        if (!directory.delete()) Log.w(TAG, "Could not remove discarded replacement $takeId")
+                        if (!directory.delete()) Log.w(TAG, "Could not remove discarded draft $takeId")
                     }
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
-                    Log.w(TAG, "Could not clean up discarded replacement $takeId", failure)
+                    Log.w(TAG, "Could not clean up discarded draft $takeId", failure)
                 }
             }
         }
@@ -496,6 +549,10 @@ class RecordingService : Service() {
             }
             return result
         }
+
+        internal fun startIntent(context: Context, takeId: String) = Intent(context, RecordingService::class.java)
+            .setAction(ACTION_START)
+            .putExtra(EXTRA_TAKE, takeId)
 
         private fun commandIntent(context: Context, takeId: String, command: CaptureCommand) = Intent(context, RecordingService::class.java)
             .setAction(command.name)

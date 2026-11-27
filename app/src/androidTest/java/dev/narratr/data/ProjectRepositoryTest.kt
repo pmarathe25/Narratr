@@ -41,4 +41,40 @@ class ProjectRepositoryTest {
         val removed = repository.removeSection(project.id, section.id)
         assertEquals(removed, repository.commitTake(project.id, "second", second, listOf(section)))
     }
+
+    @Test
+    fun markerUndoPreservesOtherEditsAndProtectsOnlyTheOpeningSection() = runBlocking {
+        val repository = ProjectRepository.open(InstrumentationRegistry.getInstrumentation().targetContext)
+        val take = SourceTake("take", TakeKind.RECORDING, listOf(PcmChunk("audio/markers.pcm", 200)), finished = true)
+        val book = repository.restoreProject(ProjectSnapshot(
+            "markers", "Marker history", listOf(take),
+            TimelineState(
+                spans = listOf(TimelineSpan(take.id, 0, 200)),
+                sections = listOf(Section("intro", "Opening", 0), Section("legacy", "Legacy", 0), Section("next", "Next", 80)),
+                flags = listOf(ReviewFlag("review", "Review", 30)),
+            ),
+        ))
+
+        assertTrue(runCatching { repository.removeSection(book.id, "intro") }.isFailure)
+        assertTrue(runCatching { repository.addSection(book.id, "Duplicate", 80) }.isFailure)
+        val removed = repository.removeSection(book.id, "legacy")
+        assertEquals(listOf("intro", "next"), removed.timeline.sections.map { it.id })
+        repository.setListeningPosition(book.id, 5)
+        val restored = repository.restoreRemovedMarker(book.id, MarkerKind.Section, "legacy", removed.undo.lastIndex)
+        assertEquals(book.timeline.sections, restored.timeline.sections)
+        assertEquals(book.undo.size, restored.undo.size)
+        assertEquals(5L, restored.timeline.listeningFrame)
+
+        val removedFlag = repository.removeFlag(book.id, "review")
+        repository.renameSection(book.id, "next", "Renamed")
+        val edited = repository.restoreRemovedMarker(book.id, MarkerKind.Flag, "review", removedFlag.undo.lastIndex)
+        assertEquals("Renamed", edited.timeline.sections.last().title)
+        assertEquals(book.timeline.flags, edited.timeline.flags)
+        assertEquals(edited, repository.restoreRemovedMarker(book.id, MarkerKind.Flag, "review", removedFlag.undo.lastIndex))
+        // An older snackbar cannot act on a later removal after the flag was restored and edited.
+        val removedAgain = repository.removeFlag(book.id, "review")
+        assertEquals(removedAgain, repository.restoreRemovedMarker(book.id, MarkerKind.Flag, "review", removedFlag.undo.lastIndex))
+        assertTrue(repository.restoreRemovedMarker(book.id, MarkerKind.Flag, "review", removedAgain.undo.lastIndex)
+            .timeline.flags.any { it.id == "review" })
+    }
 }

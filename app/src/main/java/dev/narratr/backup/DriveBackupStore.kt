@@ -34,20 +34,36 @@ internal class DriveBackupStore(
     private val preferences = context.getSharedPreferences("drive-backup", Context.MODE_PRIVATE)
     private val authorization by lazy { DriveAuthorization(context) }
 
-    fun selection(): DriveFolder? = preferences.getString("folder", null)?.let { json.decodeFromString(it) }
+    // Keep the original destination key so existing automatic-backup configurations survive updates.
+    fun selection(): DriveFolder? = savedFolder("folder")
 
-    suspend fun choose(id: String, token: String): DriveFolder = withContext(Dispatchers.IO) {
+    fun restoreSource(): DriveFolder? = savedFolder("restoreFolder") ?: selection()
+
+    private fun savedFolder(key: String): DriveFolder? =
+        preferences.getString(key, null)?.let { json.decodeFromString(it) }
+
+    suspend fun choose(id: String, token: String, forRestore: Boolean = false): DriveFolder = withContext(Dispatchers.IO) {
         val drive = DriveClient(token, openConnection = openConnection)
         val account = drive.account()
         val selected = drive.metadata(id)
-        if (selected?.mimeType != DRIVE_FOLDER_MIME || !selected.canAddChildren) {
+        if (selected?.mimeType != DRIVE_FOLDER_MIME) throw DriveBackupDataException("Choose a Google Drive folder.")
+        if (!forRestore && !selected.canAddChildren) {
             throw DriveBackupDataException("Choose a Drive folder you can add files to.")
         }
         val folder = DriveFolder(id, selected.name, account.permissionId, account.email)
-        if (!preferences.edit().putString("folder", json.encodeToString(folder)).commit()) {
+        val key = if (forRestore) "restoreFolder" else "folder"
+        if (!preferences.edit().putString(key, json.encodeToString(folder)).commit()) {
             throw IOException("Could not save the selected Drive folder.")
         }
         folder
+    }
+
+    suspend fun disableAutomatic() = withContext(Dispatchers.IO) {
+        val edit = preferences.edit()
+        if (!preferences.contains("restoreFolder")) {
+            preferences.getString("folder", null)?.let { edit.putString("restoreFolder", it) }
+        }
+        if (!edit.remove("folder").commit()) throw IOException("Could not update automatic backup settings.")
     }
 
     suspend fun list(folder: DriveFolder): List<DriveBackupEntry> = withContext(Dispatchers.IO) {
@@ -59,7 +75,12 @@ internal class DriveBackupStore(
         }.sortedByDescending { it.modifiedAt }
     }
 
-    suspend fun restore(folder: DriveFolder, id: String): String = withContext(Dispatchers.IO) {
+    suspend fun restore(
+        folder: DriveFolder,
+        id: String,
+        onProgress: (Float) -> Unit = {},
+        onCommitting: suspend () -> Unit = {},
+    ): String = withContext(Dispatchers.IO) {
         val drive = connect(folder)
         val file = drive.files(folder.id, KIND to SNAPSHOT).find { it.id == id }
             ?: throw DriveBackupDataException("This backup is no longer in the selected folder.")
@@ -96,6 +117,10 @@ internal class DriveBackupStore(
         var committed = false
         try {
             val paths = mutableMapOf<String, String>()
+            val expectedBytes = chunkSizes.values.sumOf { it.toDouble() }
+            var downloaded = 0.0
+            var lastPercent = -1
+            onProgress(0f)
             for ((index, path) in chunkSizes.keys.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val audio = manifest.audio.getValue(path)
@@ -115,6 +140,12 @@ internal class DriveBackupStore(
                             if (total > audio.bytes) throw DriveBackupDataException("A backup audio file changed size.")
                             output.write(buffer, 0, count)
                             hash.update(buffer, 0, count)
+                            downloaded += count
+                            val percent = (100.0 * downloaded / expectedBytes).toInt()
+                            if (percent > lastPercent) {
+                                lastPercent = percent
+                                onProgress(percent / 100f)
+                            }
                         }
                         output.flush()
                         fileOutput.fd.sync()
@@ -129,6 +160,7 @@ internal class DriveBackupStore(
             val copy = source.copy(takes = source.takes.map { take ->
                 take.copy(chunks = take.chunks.map { chunk -> chunk.copy(relativePath = paths.getValue(chunk.relativePath)) })
             })
+            onCommitting()
             currentCoroutineContext().ensureActive()
             withContext(NonCancellable) {
                 val result = ProjectRepository.open(context).restoreProject(copy, title = "${copy.title} (restored)")
@@ -146,6 +178,7 @@ internal class DriveBackupStore(
         network: Network?,
         report: suspend (Int, Int) -> Unit,
     ) {
+        verifyFolder(folder)
         val drive = connect(folder, network)
         val repository = ProjectRepository.open(context)
         var current = repository.getProject(projectId) ?: return
@@ -214,7 +247,7 @@ internal class DriveBackupStore(
     }
 
     private suspend fun connect(folder: DriveFolder, network: Network? = null): DriveClient {
-        verifyFolder(folder)
+        currentCoroutineContext().ensureActive()
         val drive = DriveClient(tokenProvider(folder.email), refreshToken = { token ->
             authorization.discardToken(token)
             tokenProvider(folder.email)
@@ -247,7 +280,7 @@ internal class DriveBackupStore(
             val session = attempt.session
             val status = if (session != null) {
                 when (val progress = drive.probe(session, bytes)) {
-                    is DriveClient.UploadProgress.Partial -> drive.upload(session, file, bytes, progress.offset)
+                    is DriveClient.UploadProgress.Partial -> drive.upload(session, file, bytes, progress.offset) { verifyFolder(folder) }
                     else -> progress
                 }
             } else {
@@ -258,7 +291,7 @@ internal class DriveBackupStore(
                 } else {
                     attempt = attempt.copy(session = started)
                     journal.saveTicket(attempt)
-                    drive.upload(started, file, bytes, 0)
+                    drive.upload(started, file, bytes, 0) { verifyFolder(folder) }
                 }
             }
             when (status) {

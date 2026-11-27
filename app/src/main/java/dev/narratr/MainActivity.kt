@@ -15,22 +15,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val model = studio
-        if (savedInstanceState != null) {
-            model.open(savedInstanceState.getString(PROJECT_ID))
-        } else {
-            openNotificationProject(intent)
-        }
+        if (savedInstanceState == null) openNotificationProject(intent)
         setContent { NarratrTheme { NarratrApp(model) } }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         openNotificationProject(intent)
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString(PROJECT_ID, studio.projectId.value)
-        super.onSaveInstanceState(outState)
     }
 
     override fun onStop() {
@@ -43,7 +34,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val PROJECT_ID = "projectId"
         const val OPEN_PROJECT = "dev.narratr.OPEN_PROJECT"
     }
 }

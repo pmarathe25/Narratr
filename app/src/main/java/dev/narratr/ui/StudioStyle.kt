@@ -1,42 +1,75 @@
 package dev.narratr.ui
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.dimensionResource
+import androidx.compose.ui.text.font.FontFamily
+import dev.narratr.R
 import dev.narratr.data.SAMPLE_RATE
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
 
-internal val Background = Color(0xFF141618)
-internal val Panel = Color(0xFF202327)
-internal val PanelRaised = Color(0xFF2B3035)
-internal val Paper = Color(0xFFF3EEE6)
-internal val Muted = Color(0xFFB9B7B3)
-internal val Accent = Color(0xFFFDCA83)
-internal val FineLine = Color(0xFF45484C)
-internal val RecordingRed = Color(0xFFFFA995)
-internal val MarkerBlue = Color(0xFFAFC8F7)
+private val studioTypography = Typography().let { type ->
+    type.copy(
+        displaySmall = type.displaySmall.copy(fontFamily = FontFamily.Serif),
+        headlineLarge = type.headlineLarge.copy(fontFamily = FontFamily.Serif),
+    )
+}
 
 @Composable
 fun NarratrTheme(content: @Composable () -> Unit) {
+    val surface = colorResource(R.color.narratr_surface)
+    val onSurface = colorResource(R.color.narratr_on_surface)
+    val primary = colorResource(R.color.narratr_primary)
+    val high = colorResource(R.color.narratr_surface_container_high)
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = Accent,
-            onPrimary = Color(0xFF342206),
-            primaryContainer = Color(0xFF59401F),
-            onPrimaryContainer = Color(0xFFFFE1B9),
-            background = Background,
-            onBackground = Paper,
-            surface = Panel,
-            onSurface = Paper,
-            surfaceVariant = PanelRaised,
-            onSurfaceVariant = Muted,
-            outline = Color(0xFF888B8F),
-            outlineVariant = FineLine,
-            error = RecordingRed,
+            primary = primary,
+            onPrimary = colorResource(R.color.narratr_on_primary),
+            primaryContainer = colorResource(R.color.narratr_primary_container),
+            onPrimaryContainer = colorResource(R.color.narratr_on_primary_container),
+            inversePrimary = colorResource(R.color.narratr_inverse_primary),
+            secondary = colorResource(R.color.narratr_secondary),
+            onSecondary = colorResource(R.color.narratr_on_secondary),
+            secondaryContainer = colorResource(R.color.narratr_secondary_container),
+            onSecondaryContainer = colorResource(R.color.narratr_on_secondary_container),
+            tertiary = colorResource(R.color.narratr_tertiary),
+            onTertiary = colorResource(R.color.narratr_on_tertiary),
+            tertiaryContainer = colorResource(R.color.narratr_tertiary_container),
+            onTertiaryContainer = colorResource(R.color.narratr_on_tertiary_container),
+            error = colorResource(R.color.narratr_error),
+            onError = colorResource(R.color.narratr_on_error),
+            errorContainer = colorResource(R.color.narratr_error_container),
+            onErrorContainer = colorResource(R.color.narratr_on_error_container),
+            background = surface,
+            onBackground = onSurface,
+            surface = surface,
+            onSurface = onSurface,
+            surfaceVariant = high,
+            onSurfaceVariant = colorResource(R.color.narratr_on_surface_variant),
+            surfaceTint = primary,
+            surfaceDim = surface,
+            surfaceBright = colorResource(R.color.narratr_surface_bright),
+            surfaceContainerLowest = colorResource(R.color.narratr_surface_container_lowest),
+            surfaceContainerLow = colorResource(R.color.narratr_surface_container_low),
+            surfaceContainer = colorResource(R.color.narratr_surface_container),
+            surfaceContainerHigh = high,
+            surfaceContainerHighest = colorResource(R.color.narratr_surface_container_highest),
+            inverseSurface = colorResource(R.color.narratr_inverse_surface),
+            inverseOnSurface = colorResource(R.color.narratr_inverse_on_surface),
+            outline = colorResource(R.color.narratr_outline),
+            outlineVariant = colorResource(R.color.narratr_outline_variant),
+            scrim = Color.Black,
         ),
+        shapes = Shapes(medium = RoundedCornerShape(dimensionResource(R.dimen.narratr_corner_medium))),
+        typography = studioTypography,
         content = content,
     )
 }

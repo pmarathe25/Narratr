@@ -5,6 +5,8 @@ import android.system.OsConstants
 import android.util.AtomicFile
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectRepository
+import dev.narratr.data.RetakePassage
+import kotlinx.serialization.json.Json
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.data.TakeKind
@@ -149,12 +151,14 @@ internal class CaptureJournal private constructor(
             )
         }
 
-        repository.beginTake(projectId, takeId, metadata.mode.takeKind)
+        val mode = metadata.mode
+        repository.beginTake(projectId, takeId, mode.takeKind, (mode as? CaptureMode.Retake)?.passage, mode.pendingRoomSampleFor)
         val chunks = files.map { PcmChunk("recordings/$takeId/${it.name}", it.length() / 2) }
         val sections = metadata.cues.map { Section(id = it.id, title = it.title, frame = it.frame.coerceAtMost(frames)) }
         repository.commitTake(projectId, takeId, chunks, sections, interrupted = message != null)
-        val mode = metadata.mode
-        if (mode is CaptureMode.RoomTone) repository.assignRoomTone(projectId, mode.recordingTakeId, takeId)
+        if (mode is CaptureMode.RoomTone && !mode.deferAssignment) {
+            repository.assignRoomTone(projectId, mode.recordingTakeId, takeId)
+        }
         manifest.delete()
         syncDirectory(directory)
         return initialState.copy(
@@ -223,7 +227,13 @@ internal class CaptureJournal private constructor(
             put("projectId", projectId)
             put("takeId", takeId)
             put("mode", mode.takeKind.name)
-            if (mode is CaptureMode.RoomTone) put("recordingTakeId", mode.recordingTakeId)
+            if (mode is CaptureMode.Retake && mode.passage != null) {
+                put("retakePassage", Json.encodeToString(RetakePassage.serializer(), mode.passage))
+            }
+            if (mode is CaptureMode.RoomTone) {
+                put("recordingTakeId", mode.recordingTakeId)
+                put("deferAssignment", mode.deferAssignment)
+            }
             put("startFrame", startFrame)
             put("nextSectionNumber", nextSectionNumber)
             put("completed", completed)
@@ -243,8 +253,9 @@ internal class CaptureJournal private constructor(
                 val kind = TakeKind.valueOf(getString("mode"))
                 val mode = when (kind) {
                     TakeKind.RECORDING -> CaptureMode.Append
-                    TakeKind.RETAKE -> CaptureMode.Retake
-                    TakeKind.ROOM_TONE -> CaptureMode.RoomTone(getString("recordingTakeId"))
+                    TakeKind.RETAKE -> CaptureMode.Retake(if (isNull("retakePassage")) null else
+                        Json.decodeFromString(RetakePassage.serializer(), getString("retakePassage")))
+                    TakeKind.ROOM_TONE -> CaptureMode.RoomTone(getString("recordingTakeId"), optBoolean("deferAssignment"))
                 }
                 val cues = getJSONArray("cues")
                 Metadata(
@@ -317,6 +328,9 @@ internal class CaptureJournal private constructor(
 
 internal val CaptureMode.takeKind: TakeKind get() = when (this) {
     CaptureMode.Append -> TakeKind.RECORDING
-    CaptureMode.Retake -> TakeKind.RETAKE
+    is CaptureMode.Retake -> TakeKind.RETAKE
     is CaptureMode.RoomTone -> TakeKind.ROOM_TONE
 }
+
+internal val CaptureMode.pendingRoomSampleFor: String?
+    get() = (this as? CaptureMode.RoomTone)?.takeIf { it.deferAssignment }?.recordingTakeId

@@ -1,0 +1,17 @@
+# Vendored RNNoise inference sources and the standard (quantized) model.
+set(archive "${CMAKE_CURRENT_SOURCE_DIR}/rnnoise-source.tar.gz")
+set(extracted "${CMAKE_CURRENT_BINARY_DIR}/upstream")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${archive}")
+file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${extracted}")
+add_library(narratr_denoise SHARED ../narratr_denoise.c)
+foreach(unit celt_lpc denoise kiss_fft nnet nnet_default parse_lpcnet_weights pitch rnn rnnoise_tables rnnoise_data)
+    target_sources(narratr_denoise PRIVATE "${extracted}/src/${unit}.c")
+endforeach()
+target_include_directories(narratr_denoise PRIVATE "${extracted}/include" "${extracted}/src")
+target_compile_definitions(narratr_denoise PRIVATE DISABLE_DEBUG_FLOAT)
+# Inference also needs to keep up with playback in a debug build.
+target_compile_options(narratr_denoise PRIVATE -O3)
+target_link_libraries(narratr_denoise PRIVATE m)
+if(NOT ANDROID)
+    target_include_directories(narratr_denoise PRIVATE ${JNI_INCLUDE_DIRS})
+endif()

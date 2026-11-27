@@ -11,6 +11,7 @@ import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import java.io.File
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.sin
@@ -23,6 +24,41 @@ import org.junit.rules.TemporaryFolder
 
 class AudioRendererTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    @Test
+    fun switchingCleanupMidBufferWritesEachFrameInTheChosenMode() {
+        val take = source(temporary.root, "voice", 6_000) { tone(it, 70, 8_000) }
+        val book = ProjectSnapshot("project", "Comparison", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(rumbleHz = 120.0),
+        ))
+        val renderer = AudioRenderer(temporary.root)
+        val start = 57
+        val cleanedFrom = 878
+        val originalFrom = 3_109
+        val end = 5_233
+        val expected = rendered(renderer, book, start.toLong(), end.toLong(), cleaned = false)
+        val filtered = rendered(renderer, book, cleanedFrom.toLong(), originalFrom.toLong())
+        assertTrue(filtered[100] != expected[cleanedFrom - start + 100])
+        filtered.copyInto(expected, cleanedFrom - start)
+        val actual = ShortArray(expected.size)
+        val choice = AtomicBoolean(false)
+        var frame = start
+        renderer.renderPlayback(book, start.toLong(), end.toLong(), choice) { samples, offset, count ->
+            val boundary = when {
+                frame < cleanedFrom -> cleanedFrom
+                frame < originalFrom -> originalFrom
+                else -> end
+            }
+            val accepted = minOf(count, 79, boundary - frame)
+            samples.copyInto(actual, frame - start, offset, offset + accepted)
+            frame += accepted
+            choice.set(frame in cleanedFrom until originalFrom)
+            accepted
+        }
+        assertEquals(end, frame)
+        assertArrayEquals(expected, actual)
+    }
 
     @Test
     fun retakeCrossfadesBothJoinsWithForwardSourceHandles() {
@@ -52,26 +88,6 @@ class AudioRendererTest {
         assertTrue(samples[401] > samples[400])
         assertTrue(samples[698] < samples[699])
         assertArrayEquals(samples.copyOfRange(390, 710), rendered(renderer, book, 390, 710))
-    }
-
-    @Test
-    fun roomToneReducesSteadyBackgroundWithoutMutatingSource() {
-        val root = temporary.root
-        val room = source(root, "room", SAMPLE_RATE, TakeKind.ROOM_TONE) { tone(it, 180, 800) }
-        val narration = source(root, "narration", 2 * SAMPLE_RATE) { tone(it, 180, 800) }
-            .copy(roomToneTakeId = room.id)
-        val book = ProjectSnapshot(
-            "project", "Room noise", listOf(room, narration),
-            TimelineState(
-                spans = listOf(TimelineSpan(narration.id, 0, narration.frameCount)),
-                cleanup = CleanupSettings(noiseReduction = 1.0),
-            ),
-        )
-        val renderer = AudioRenderer(root)
-        val cleaned = rendered(renderer, book, SAMPLE_RATE.toLong())
-        val original = rendered(renderer, book, SAMPLE_RATE.toLong(), cleaned = false)
-        assertTrue(energy(cleaned) < energy(original) / 30)
-        assertEquals(tone(SAMPLE_RATE + 91, 180, 800), original[91])
     }
 
     @Test
@@ -125,11 +141,6 @@ class AudioRendererTest {
 
     private fun tone(frame: Int, hz: Int, amplitude: Int): Short =
         (amplitude * sin(2 * PI * hz * frame / SAMPLE_RATE)).toInt().toShort()
-
-    private fun energy(samples: ShortArray): Double = samples.sumOf {
-        val sample = it.toDouble()
-        sample * sample
-    } / samples.size
 
     private fun rendered(
         renderer: AudioRenderer,

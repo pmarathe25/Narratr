@@ -16,7 +16,7 @@ sealed interface ExportDestination {
 }
 
 /** Splits a single mastered stream of 48 kHz mono PCM at edited section starts. */
-class Mp3Exporter(context: Context) {
+class Mp3Exporter(context: Context, private val onSavingWholeBook: suspend () -> Unit = {}) {
     private val appContext = context.applicationContext
 
     suspend fun export(
@@ -43,7 +43,9 @@ class Mp3Exporter(context: Context) {
         val exportContext = currentCoroutineContext()
 
         try {
-            encodeMp3(appContext.cacheDir, totalFrames, ranges, renderMastered) { file, name ->
+            encodeMp3(appContext.cacheDir, totalFrames, ranges, renderMastered, beforeFinalPublish = {
+                if (destination is ExportDestination.WholeBook) onSavingWholeBook()
+            }) { file, name ->
                 val uri = when (destination) {
                     is ExportDestination.WholeBook -> destination.uri
                     is ExportDestination.Sections -> DocumentsContract.createDocument(
@@ -57,7 +59,9 @@ class Mp3Exporter(context: Context) {
                     file.inputStream().use { input ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
-                            exportContext.ensureActive()
+                            // A SAF provider may expose the selected document as soon as it is opened.
+                            // Finish copying a single MP3 once that write has started.
+                            if (destination is ExportDestination.Sections) exportContext.ensureActive()
                             val count = input.read(buffer)
                             if (count < 0) break
                             output.write(buffer, 0, count)

@@ -15,15 +15,21 @@ Run the JVM tests with `./gradlew testDebugUnitTest`. With a device or emulator 
 
 ## Record and edit
 
-Create a project, grant microphone permission and start recording before switching to your PDF reader. The foreground notification provides session controls. On Android 13 and later, allow notifications to see them in the notification drawer. Grant display-over-other-apps access to use the movable recording controls. Finishing the session saves the take. Continue recording appends after the last edited frame.
+Create a project, grant microphone permission and start recording. Choose **Open PDF** to switch to your reader. When external controls are unavailable, Narratr offers notification access here. The recording notification lets you pause, resume or finish, and you can also return to the app for controls. Choose **Floating controls** in the project menu to manage display-over-other-apps access. The floating panel appears while recording outside Narratr. The app, panel and notification all show the elapsed time for the current take. **Finish recording** saves the take. Recording again appends after the last edited frame.
 
-Select a range on the waveform to preview a tempo change or record a replacement. Tempo is relative to the source recording. Sections, flags and the saved playhead follow the edited audio. Export either the whole book or its sections to a location selected through Android's file picker. Both use the same mastering target and encode mono MP3 at 48 kHz and 128 kbps.
+Drag the waveform to scrub. If audio is playing, it resumes where you release. Pinch to zoom around your fingers, or slide two fingers together to pan. The zoom buttons work around the playhead. When zoomed in, the slider seeks through the whole audiobook. Use **Go to time** to enter an exact position.
+
+Choose **Select range** and drag across a passage, or choose **Enter times** for precise boundaries. Preview a tempo change or record a replacement. A range with several speeds displays **Mixed speeds** until you choose one. A finished retake stays available for that passage until you use or discard it. Switch between **Sections** and **Flags** to navigate markers. The project menu holds undo, export and backup. Whole-book and section exports use the same mastering target and encode mono MP3 at 48 kHz and 128 kbps.
+
+**Audio cleanup** runs RNNoise on the device to reduce background sound in speech. Adjust the strength, tap **Play preview**, and switch between **Original** and **Cleaned** while the passage plays. Both follow the same playhead and timeline edits. After applying cleanup, the editor offers the same switch during normal playback. Exports use the applied cleanup settings whichever version you last listened to.
+
+For a steady fan or hum, place the playhead in the affected recording and choose **Record room noise**. Keep the microphone in place and stay quiet for five seconds. Preview the result, then choose **Apply cleanup** to save the sample and settings together. **Cancel** keeps the previously applied settings. Advanced settings include a rumble filter and the option to remove the sample. The source recordings are preserved. [RNNoise source and model](app/src/main/cpp/rnnoise)
 
 ## Google Drive backup
 
 For a build distributed under your signing key, enable the **Google Drive API** and **Google Picker API** in a Google Cloud project. Configure the OAuth consent screen and an Android OAuth client for package `dev.narratr` and the SHA-1 fingerprint of the certificate signing the installed build. During OAuth testing, add the Google accounts that will use the picker as test users. Use `./gradlew signingReport` to find the debug fingerprint.
 
-On the device, sign in through the folder picker and choose the Drive folder for snapshots. The app requests the per-file Drive scope. Recording, editing and local export are available before connecting Drive. Restore creates another editable library project.
+In **Backups**, enable automatic backups and choose the destination folder to queue all local audiobooks for upload over Wi-Fi. To recover a book, open the **Restore** tab, choose a source folder, then choose **Restore a copy**. This creates another editable library project. Browsing a restore folder leaves the automatic backup destination and queue alone. The picker requests the per-file Drive scope. Recording, editing and local export are available before connecting Drive.
 
 [Google Drive Picker for Android](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker)
 

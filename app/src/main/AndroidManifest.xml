@@ -12,6 +12,7 @@
     <application
         android:name=".NarratrApplication"
         android:allowBackup="false"
+        android:supportsRtl="true"
         android:icon="@drawable/ic_narratr"
         android:label="@string/app_name"
         android:theme="@style/Theme.Narratr">

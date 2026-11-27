@@ -1,9 +1,33 @@
 package dev.narratr.data
 
 import java.math.BigInteger
+import java.security.MessageDigest
 import kotlin.math.roundToLong
 
 object TimelineEditor {
+    /** A stable identity for the source audio being replaced, across book timing and level edits. */
+    internal fun retakePassage(timeline: TimelineState, start: Long, end: Long): RetakePassage? {
+        if (start < 0L || end <= start || end > timeline.durationFrames) return null
+        val layout = TimelineLayout(timeline.spans)
+        val from = layout.snapToSourceFrame(start)
+        val to = layout.snapToSourceFrame(end)
+        if (from >= to) return null
+        val source = layout.splitAt(from, to)
+            .filter { it.start < to && it.end > from }
+            .map { it.span.copy(rate = 1.0, gainDb = 0.0) }
+            .coalesced()
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (span in source) {
+            // Length-prefix the ID because IDs in restored projects may contain separators.
+            digest.update("${span.takeId.length}:${span.takeId}:${span.sourceStart}:${span.sourceEnd}\n".toByteArray(Charsets.UTF_8))
+        }
+        return RetakePassage(
+            SourcePosition(source.first().takeId, source.first().sourceStart),
+            SourcePosition(source.last().takeId, source.last().sourceEnd),
+            digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) },
+        )
+    }
+
     fun tempo(timeline: TimelineState, start: Long, end: Long, rate: Double): TimelineState {
         require(rate in 0.5..2.0) { "Tempo must be between 0.5× and 2.0×" }
         requireRange(timeline, start, end)
@@ -130,11 +154,11 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
     private val byTake = placed.groupBy { it.span.takeId }
     val duration: Long = placed.lastOrNull()?.end ?: 0L
 
-    private fun containing(frame: Long): PlacedSpan? =
+    fun spanAt(frame: Long): PlacedSpan? =
         placed.firstOrNull { frame < it.end } ?: placed.lastOrNull()
 
     fun anchorAt(frame: Long): SourcePosition? {
-        val position = containing(frame) ?: return null
+        val position = spanAt(frame) ?: return null
         val localFrame = (frame - position.start).coerceIn(0L, position.span.frameCount)
         val sourceFrame = position.span.sourceAt(localFrame)
         return SourcePosition(
@@ -145,10 +169,11 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
         )
     }
 
-    fun frameOf(anchor: SourcePosition?): Long? {
+    fun frameOf(anchor: SourcePosition?, preferEnd: Boolean = false): Long? {
         anchor ?: return null
         val takeSpans = byTake[anchor.takeId].orEmpty()
-        val position = takeSpans.firstOrNull { anchor.sourceFrame in it.span.sourceStart until it.span.sourceEnd }
+        val preceding = if (preferEnd) takeSpans.lastOrNull { anchor.sourceFrame == it.span.sourceEnd } else null
+        val position = preceding ?: takeSpans.firstOrNull { anchor.sourceFrame in it.span.sourceStart until it.span.sourceEnd }
             ?: takeSpans.lastOrNull { anchor.sourceFrame == it.span.sourceEnd }
             ?: return null
         val localFrame = position.span.outputOffset(anchor.sourceFrame)
@@ -163,7 +188,7 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
     }
 
     fun snapToSourceFrame(frame: Long): Long {
-        val position = containing(frame) ?: return frame
+        val position = spanAt(frame) ?: return frame
         return position.start + position.span.outputOffset(position.span.sourceAt(frame - position.start))
     }
 

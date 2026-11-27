@@ -20,6 +20,7 @@ internal suspend fun encodeMp3(
     totalFrames: Long,
     ranges: List<Mp3Range>,
     renderMastered: suspend (emit: (ShortArray, Int) -> Unit) -> Unit,
+    beforeFinalPublish: suspend () -> Unit = {},
     publish: (file: File, fileName: String?) -> Unit,
 ) = encoderLock.withLock {
     require(ranges.isNotEmpty() && ranges.last().endFrame == totalFrames)
@@ -65,6 +66,7 @@ internal suspend fun encodeMp3(
             }
         }
         check(position == totalFrames) { "The render ended before the expected book length." }
+        beforeFinalPublish()
         publishRange()
     } finally {
         pending?.close()

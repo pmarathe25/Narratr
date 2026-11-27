@@ -10,6 +10,7 @@ import java.io.File
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -88,6 +89,27 @@ class EditedAudioExportTest {
             assertEquals(listOf(19 * second / 2, 15 * second / 2, 2 * second), output.map { it.second })
         } finally {
             folder.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
+    fun cancelAtTheEndOfEncodingLeavesTheSelectedDocumentIntact() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val document = File.createTempFile("cancel-export-", ".mp3", context.cacheDir)
+        try {
+            document.writeText("original contents")
+            val exporter = Mp3Exporter(context) { throw CancellationException("Canceled before saving") }
+            try {
+                exporter.export(ExportDestination.WholeBook(Uri.fromFile(document)), SAMPLE_RATE.toLong()) { emit ->
+                    emit(ShortArray(SAMPLE_RATE), SAMPLE_RATE)
+                }
+                fail("Expected export cancellation")
+            } catch (_: CancellationException) {
+                assertEquals("original contents", document.readText())
+            }
+        } finally {
+            document.delete()
         }
         Unit
     }

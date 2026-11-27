@@ -2,8 +2,12 @@ package dev.narratr.recording
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.narratr.data.TimelineEditor
+import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.TakeKind
+import dev.narratr.ui.Selection
+import dev.narratr.ui.savedRetakeRange
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -74,7 +78,7 @@ class RecordingRecoveryTest {
         val repository = ProjectRepository.open(context)
         val project = repository.createProject("Cancelled retake")
         val take = UUID.randomUUID().toString()
-        val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, take, CaptureMode.Retake), 2)
+        val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, take, CaptureMode.Retake()), 2)
         repository.beginTake(project.id, take, TakeKind.RETAKE)
         journal.write(shortArrayOf(1, 2), 2, ByteArray(4))
         journal.finish(message = null, cancel = true)
@@ -87,6 +91,30 @@ class RecordingRecoveryTest {
     }
 
     @Test
+    fun recoveredRetakeResumesItsSourcePassageAfterATempoChange() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = ProjectRepository.open(context)
+        val id = repository.createProject("Anchored draft").id
+        repository.beginTake(id, "narration", TakeKind.RECORDING)
+        val source = repository.commitTake(id, "narration", listOf(PcmChunk("original.pcm", 1000)), emptyList())
+        val passage = requireNotNull(TimelineEditor.retakePassage(source.timeline, 200, 600))
+        val draftId = UUID.randomUUID().toString()
+        val journal = CaptureJournal.create(context.filesDir, CaptureState(id, draftId, CaptureMode.Retake(passage)), 1)
+        journal.write(shortArrayOf(1, 2), 2, ByteArray(4))
+        journal.finish(message = null, cancel = false)
+        CaptureJournal.read(journal.directory).publish(repository)
+        // Change timing both before and within the original source selection.
+        repository.applyTempo(id, 0, 200, .5)
+        val edited = repository.applyTempo(id, 500, 700, 2.0)
+        val restored = repository.restoreProject(edited)
+        assertEquals(Selection(400, 700), restored.savedRetakeRange())
+        assertTrue(runCatching { repository.applyRetake(restored.id, 200, 600, draftId) }.isFailure)
+        val applied = repository.applyRetake(restored.id, 400, 700, draftId)
+        assertEquals(listOf(draftId), applied.timeline.spans.filter { it.takeId == draftId }.map { it.takeId })
+        assertEquals(null, applied.savedRetakeRange())
+    }
+
+    @Test
     fun discardingFinishedDraftRemovesItsFilesOnlyWhenUnreferenced() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val repository = ProjectRepository.open(context)
@@ -94,7 +122,7 @@ class RecordingRecoveryTest {
 
         suspend fun captureDraft(): CaptureJournal {
             val take = UUID.randomUUID().toString()
-            val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, take, CaptureMode.Retake), 2)
+            val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, take, CaptureMode.Retake()), 2)
             repository.beginTake(project.id, take, TakeKind.RETAKE)
             journal.write(shortArrayOf(1, 2), 2, ByteArray(4))
             journal.finish(message = null, cancel = false)

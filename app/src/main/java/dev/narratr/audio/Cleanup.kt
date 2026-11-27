@@ -23,11 +23,11 @@ internal class Cleanup(settings: CleanupSettings, roomFloor: DoubleArray?) {
     private val bands = NoiseBands()
     private val envelope = DoubleArray(3)
     private val gain = DoubleArray(3) { 1.0 }
-    private val floor = roomFloor ?: doubleArrayOf(0.0016, 0.0012, 0.0008)
+    private val floor = roomFloor
 
     fun process(sample: Float): Float {
         val filtered = rumble.process(sample.toDouble())
-        if (fraction == 0.0) return filtered.toFloat()
+        if (fraction == 0.0 || floor == null) return filtered.toFloat()
         bands.split(filtered)
         var output = 0.0
         for (band in 0..2) {
