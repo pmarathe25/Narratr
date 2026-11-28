@@ -182,26 +182,6 @@ class ProjectRepository internal constructor(
             ))
         }
 
-    suspend fun addFlag(id: String, label: String, frame: Long): ProjectSnapshot =
-        mutate(id, backup = true) { project ->
-            val state = project.timeline
-            require(frame in 0L..state.durationFrames) { "Review flag lies outside the timeline" }
-            val flag = ReviewFlag(newId(), label.trim(), frame)
-            val anchor = TimelineLayout(state.spans).anchorAt(frame)
-            project.withEdit(state.copy(
-                flags = (state.flags + flag).sortedBy { it.frame },
-                flagPositions = if (anchor == null) state.flagPositions else state.flagPositions + (flag.id to anchor),
-            ))
-        }
-
-    suspend fun removeFlag(id: String, flagId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
-        val state = project.timeline
-        project.withEdit(state.copy(
-            flags = state.flags.filterNot { it.id == flagId },
-            flagPositions = state.flagPositions - flagId,
-        ))
-    }
-
     suspend fun setCleanup(id: String, cleanup: CleanupSettings, sectionId: String? = null): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             project.withEdit(project.timeline.withCleanup(cleanup, sectionId))
@@ -214,6 +194,18 @@ class ProjectRepository internal constructor(
         mutate(id, backup = true) { project ->
             project.requireIdleRecording()
             project.withEdit(TimelineEditor.tempo(project.timeline, start, end, rate))
+        }
+
+    suspend fun setTempoEnabled(id: String, start: Long, end: Long, enabled: Boolean): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            project.withEdit(TimelineEditor.setTempoEnabled(project.timeline, start, end, enabled))
+        }
+
+    suspend fun setCleanupEnabled(id: String, start: Long, end: Long, enabled: Boolean): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            project.withEdit(TimelineEditor.setCleanupEnabled(project.timeline, start, end, enabled))
         }
 
     suspend fun adjustGain(id: String, start: Long, end: Long, adjustmentDb: Double): ProjectSnapshot =
@@ -625,8 +617,7 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         val duration = state.durationFrames
         require(state.sections.firstOrNull()?.frame == 0L) { "Timeline has no opening section" }
         require(validMarkers(state.sections, duration, Section::id, Section::frame) &&
-            state.sections.none { it.id in pendingIds } &&
-            validMarkers(state.flags, duration, ReviewFlag::id, ReviewFlag::frame)
+            state.sections.none { it.id in pendingIds }
         ) { "Invalid timeline markers" }
         require(state.joins.all { it.frame in 1 until duration } && state.listeningFrame in 0L..duration) {
             "Timeline contains positions outside its duration"

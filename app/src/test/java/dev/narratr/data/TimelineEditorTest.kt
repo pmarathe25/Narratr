@@ -12,18 +12,15 @@ class TimelineEditorTest {
         val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 100)))
         val opening = Section("intro", "Introduction", 0)
         val chapter = Section("next", "Next", 20)
-        val flag = ReviewFlag("check", "Listen", 10)
         val state = TimelineState(
             spans = listOf(TimelineSpan(take.id, 0, 100)),
             sections = listOf(opening, chapter),
-            flags = listOf(flag),
         )
         val project = ProjectSnapshot("book", "Book", listOf(take), state)
         validateSnapshot(project)
         for (invalid in listOf(
             state.copy(sections = listOf(opening, chapter, opening.copy(frame = 30))),
             state.copy(sections = listOf(opening, chapter, Section("early", "Earlier", 10))),
-            state.copy(flags = listOf(flag, flag.copy(frame = 15))),
         )) {
             assertThrows(IllegalArgumentException::class.java) { validateSnapshot(project.copy(undo = listOf(invalid))) }
         }
@@ -50,7 +47,6 @@ class TimelineEditorTest {
                 Section("boundary", "Chapter", boundary),
                 Section("later", "Later", end + seconds(10)),
             ),
-            flags = listOf(ReviewFlag("flag", "Review", start + seconds(2))),
             listeningFrame = end + seconds(1),
         )
 
@@ -61,7 +57,6 @@ class TimelineEditorTest {
         assertEquals(end, edited.spans[1].sourceEnd)
         assertEquals(start + seconds(7) + SAMPLE_RATE / 2, edited.sections[1].frame)
         assertEquals(end + seconds(13), edited.sections[2].frame)
-        assertEquals(start + seconds(2) + SAMPLE_RATE / 2, edited.flags.single().frame)
         assertEquals(end + seconds(4), edited.listeningFrame)
 
         val snapshot = ProjectSnapshot("book", "Narration", listOf(take), edited, listOf(timeline))
@@ -74,7 +69,6 @@ class TimelineEditorTest {
         val reset = TimelineEditor.tempo(recovered.timeline, start, start + seconds(15), 1.0)
         assertEquals(timeline.spans, reset.spans)
         assertEquals(timeline.sections, reset.sections)
-        assertEquals(timeline.flags, reset.flags)
         assertEquals(timeline.listeningFrame, reset.listeningFrame)
     }
 
@@ -84,8 +78,7 @@ class TimelineEditorTest {
         val duration = start + 100
         val timeline = TimelineState(
             spans = listOf(TimelineSpan("recording", 0, duration)),
-            sections = listOf(Section("intro", "Introduction", 0)),
-            flags = listOf(ReviewFlag("flag", "Review", start + 1)),
+            sections = listOf(Section("intro", "Introduction", 0), Section("next", "Next", start + 1)),
         )
 
         val faster = TimelineEditor.tempo(timeline, start, start + 12, 2.0)
@@ -94,8 +87,8 @@ class TimelineEditorTest {
 
         assertEquals(duration - 6, faster.durationFrames)
         assertEquals(duration + 12, slower.durationFrames)
-        assertEquals(start + 2, slower.flags.single().frame)
-        assertEquals(timeline.flags, reset.flags)
+        assertEquals(start + 2, slower.sections[1].frame)
+        assertEquals(timeline.sections, reset.sections)
         assertEquals(timeline.spans, reset.spans)
     }
 
@@ -103,8 +96,11 @@ class TimelineEditorTest {
     fun retakeShiftsBothJoinsAndMovesMarkersWithReplacement() {
         val before = TimelineState(
             spans = listOf(TimelineSpan("recording", 0, 120)),
-            sections = listOf(Section("intro", "Introduction", 0), Section("later", "Later", 75)),
-            flags = listOf(ReviewFlag("flag", "Review", 40)),
+            sections = listOf(
+                Section("intro", "Introduction", 0),
+                Section("inside", "Inside replacement", 40),
+                Section("later", "Later", 75),
+            ),
             listeningFrame = 120,
         )
         val replacement = TimelineSpan("retake", 0, 60, gainDb = -2.0)
@@ -113,13 +109,13 @@ class TimelineEditorTest {
         assertEquals(140L, retained.durationFrames)
         assertEquals(listOf(TimelineJoin(20, 5), TimelineJoin(80, 5)), retained.joins)
         assertEquals(replacement, retained.spans[1])
-        assertEquals(95L, retained.sections[1].frame)
-        assertEquals(50L, retained.flags.single().frame)
+        assertEquals(95L, retained.sections[2].frame)
+        assertEquals(50L, retained.sections[1].frame)
         assertEquals(140L, retained.listeningFrame)
 
         val slowed = TimelineEditor.tempo(retained, 20, 80, 0.5)
         assertEquals(listOf(TimelineJoin(20, 5), TimelineJoin(140, 5)), slowed.joins)
-        assertEquals(80L, slowed.flags.single().frame)
+        assertEquals(80L, slowed.sections[1].frame)
         assertTrue(slowed.spans.any { it.takeId == replacement.takeId && it.gainDb == -2.0 })
     }
 
@@ -129,14 +125,12 @@ class TimelineEditorTest {
             spans = listOf(TimelineSpan("a", 0, 100, rate = 0.5), TimelineSpan("b", 0, 100)),
             sections = listOf(Section("intro", "Introduction", 0), Section("b", "Chapter", 200)),
             joins = listOf(TimelineJoin(200, 20)),
-            flags = listOf(ReviewFlag("after", "Review", 280)),
             listeningFrame = 130,
         )
         val cut = TimelineEditor.remove(state, 100, 240)
         assertEquals(listOf(TimelineSpan("a", 0, 50, rate = 0.5), TimelineSpan("b", 40, 100)), cut.spans)
         assertEquals(listOf(0L, 100L), cut.sections.map { it.frame })
         assertEquals(100L, cut.listeningFrame)
-        assertEquals(140L, cut.flags.single().frame)
         assertTrue(cut.joins.isEmpty())
         val empty = TimelineEditor.remove(cut, 0, cut.durationFrames)
         assertTrue(empty.spans.isEmpty())
@@ -156,6 +150,28 @@ class TimelineEditorTest {
         assertEquals(state.durationFrames, louder.durationFrames)
         assertEquals(state.sections, louder.sections)
         assertEquals(state, TimelineEditor.gain(louder, 100, 250, -6.0))
+    }
+
+    @Test
+    fun tempoBypassPreservesPresetAndRestoresSectionTiming() {
+        val start = seconds(2)
+        val sourceEnd = seconds(6)
+        val state = TimelineState(
+            spans = listOf(TimelineSpan("voice", 0, seconds(10))),
+            sections = listOf(Section("intro", "Introduction", 0), Section("next", "Next", seconds(8))),
+            listeningFrame = seconds(5),
+        )
+        val slower = TimelineEditor.tempo(state, start, sourceEnd, 0.8)
+        val bypassed = TimelineEditor.setTempoEnabled(slower, start, seconds(7), false)
+
+        assertEquals(state.durationFrames, bypassed.durationFrames)
+        assertEquals(state.sections, bypassed.sections)
+        assertEquals(state.listeningFrame, bypassed.listeningFrame)
+        assertEquals(0.8, bypassed.spans[1].rate, 0.0)
+        assertEquals(false, bypassed.spans[1].tempoEnabled)
+
+        val enabled = TimelineEditor.setTempoEnabled(bypassed, start, sourceEnd, true)
+        assertEquals(slower, enabled)
     }
 
     private fun seconds(value: Int) = value * SAMPLE_RATE.toLong()

@@ -108,6 +108,13 @@ class AudioRendererTest {
         val original = rendered(renderer, book, SAMPLE_RATE.toLong(), cleaned = false)
         assertTrue(energy(cleaned) < energy(original) / 30)
         assertEquals(tone(SAMPLE_RATE + 91, 180, 800), original[91])
+
+        val midpoint = SAMPLE_RATE.toLong()
+        val bypassed = TimelineEditor.setCleanupEnabled(book.timeline, midpoint, book.durationFrames, false)
+        val partial = rendered(renderer, book.copy(timeline = bypassed))
+        assertArrayEquals(original, partial.copyOfRange(SAMPLE_RATE, 2 * SAMPLE_RATE))
+        assertArrayEquals(rendered(renderer, book, 0L, midpoint), partial.copyOfRange(0, SAMPLE_RATE))
+        assertEquals(book.timeline, TimelineEditor.setCleanupEnabled(bypassed, midpoint, book.durationFrames, true))
     }
 
     @Test

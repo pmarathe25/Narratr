@@ -23,6 +23,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import dev.narratr.MainActivity
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.TakeKind
@@ -98,7 +99,17 @@ class RecordingService : Service() {
             }
             val incoming = Channel<Signal>(Channel.UNLIMITED)
             commands = incoming
-            overlay = RecordingOverlay(this) { incoming.trySend(Signal.Control(it)) }
+            overlay = RecordingOverlay(this) { command ->
+                if (command == CaptureCommand.Finish) {
+                    // Launch while the user's overlay window is still visible.
+                    try {
+                        startActivity(MainActivity.projectIntent(this, active.projectId))
+                    } catch (failure: RuntimeException) {
+                        Log.w(TAG, "Could not reopen the recording project", failure)
+                    }
+                }
+                incoming.trySend(Signal.Control(command))
+            }
             captureJob = scope.launch { capture(active, incoming) }.also { job ->
                 job.invokeOnCompletion { failure ->
                     if (failure != null) mutableState.update { current ->
@@ -367,14 +378,9 @@ class RecordingService : Service() {
 
     private val notificationManager: NotificationManager get() = requireNotNull(getSystemService(NotificationManager::class.java))
 
-    private fun openAppIntent(projectId: String?): PendingIntent? = packageManager.getLaunchIntentForPackage(packageName)?.let { intent ->
-        if (projectId != null) {
-            intent.putExtra("dev.narratr.OPEN_PROJECT", projectId)
-                .setData(Uri.Builder().scheme("narratr").authority("project").appendPath(projectId).build())
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-        }
-        PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-    }
+    private fun openAppIntent(projectId: String?): PendingIntent =
+        PendingIntent.getActivity(this, 0, MainActivity.projectIntent(this, projectId), PendingIntent.FLAG_IMMUTABLE)
+
 
     private fun showInterruption(capture: CaptureState) {
         val subject = when (capture.mode) {

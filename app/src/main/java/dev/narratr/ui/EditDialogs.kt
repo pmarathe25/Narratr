@@ -162,9 +162,7 @@ private fun TimestampField(value: String, onChange: (String) -> Unit, label: Str
         onValueChange = onChange,
         label = { Text(label) },
         isError = invalid,
-        supportingText = {
-            Text(if (invalid) "Enter a time from 0:00 to ${clock(duration, true)}." else "Use seconds, M:SS, or H:MM:SS.")
-        },
+        supportingText = if (invalid) ({ Text("Enter a time from 0:00 to ${clock(duration, true)}.") }) else null,
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
@@ -205,18 +203,6 @@ internal fun SectionEntryDialog(position: Long, duration: Long, onDismiss: () ->
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
-}
-
-@Composable
-internal fun FlagDialog(position: Long, number: Int, onDismiss: () -> Unit, onConfirm: (String, Long) -> Unit) {
-    val frame = rememberSaveable { position }
-    TextEntryDialog(
-        title = "Review flag at ${clock(frame, true)}",
-        label = "Flag label",
-        confirmLabel = "Add flag",
-        onDismiss = onDismiss,
-        initial = "Review $number",
-    ) { onConfirm(it, frame) }
 }
 
 internal fun normalizationLabel(lufs: Double?) =
@@ -326,7 +312,7 @@ internal fun TempoDialog(
     range: Selection,
     model: StudioModel,
     onDismiss: () -> Unit,
-    onApplied: () -> Unit,
+    onApplied: (ProjectSnapshot) -> Unit,
 ) {
     val currentRate = remember(book.timeline.spans, range) {
         var cursor = 0L
@@ -379,8 +365,7 @@ internal fun TempoDialog(
                 onClick = {
                     model.stopPlayback()
                     model.action {
-                        model.repository.applyTempo(book.id, range.start, range.end, rate)
-                        onApplied()
+                        onApplied(model.repository.applyTempo(book.id, range.start, range.end, rate))
                     }
                 },
             ) { Text("Apply tempo") }
@@ -401,7 +386,7 @@ private fun TimelineLayout.passageAudio(range: Selection): List<TimelineSpan> {
     val start = snapToSourceFrame(range.start)
     val end = snapToSourceFrame(range.end)
     return splitAt(start, end).filter { it.start >= start && it.end <= end }
-        .map { it.span.copy(rate = 1.0, gainDb = 0.0) }
+        .map { it.span.copy(rate = 1.0, gainDb = 0.0, tempoEnabled = true, cleanupEnabled = null) }
         .coalesced()
 }
 
@@ -720,7 +705,11 @@ internal fun CleanupDialog(
                 if (!automatic) TextButton(onClick = { automatic = true }) { Text("Use automatic cleanup") }
                 Text("Preview ${clock(start, true)}–${clock(start + previewFrames, true)}")
                 EffectPreviewButtons(model, settings, "Play cleaned") { adjusted ->
-                    val source = if (adjusted) book.copy(timeline = book.timeline.withCleanup(settings, section?.id)) else book
+                    val source = if (adjusted) {
+                        val proposed = book.timeline.withCleanup(settings, section?.id)
+                        val enabled = TimelineEditor.setCleanupEnabled(proposed, start, start + previewFrames, true)
+                        book.copy(timeline = enabled)
+                    } else book
                     model.play(source, start, start + previewFrames, cleaned = adjusted, preview = true)
                 }
                 TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Hide advanced options" else "Advanced") }

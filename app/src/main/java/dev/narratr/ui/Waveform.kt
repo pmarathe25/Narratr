@@ -1,5 +1,6 @@
 package dev.narratr.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +31,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Path
@@ -49,6 +52,7 @@ import dev.narratr.audio.AudioRenderer
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
+import dev.narratr.data.TimelineLayout
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
 import kotlinx.coroutines.CancellationException
@@ -61,7 +65,7 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
-private const val PEAK_COUNT = 420
+private const val PEAK_COUNT = 840
 
 internal class WaveformCache(private val renderer: AudioRenderer) {
     private val windows = object : LinkedHashMap<WindowKey, FloatArray>(16, 0.75f, true) {
@@ -135,7 +139,6 @@ internal fun Waveform(
     sections: List<Section>,
     following: Boolean,
     selection: Selection?,
-    onScrub: (Long) -> Unit,
     onSeek: (Long) -> Unit,
     onWindow: (WaveWindow) -> Unit,
     onSelect: ((Selection) -> Unit)?,
@@ -144,8 +147,14 @@ internal fun Waveform(
     val end = window.end
     // Keep the saved part of a moving live window cached while new peaks arrive.
     val savedDuration = remember(book.timeline.spans) { book.durationFrames }
-    val savedEnd = minOf(end, savedDuration, capture?.startFrame ?: Long.MAX_VALUE)
-    val savedStart = if (following) (savedEnd - length).coerceAtLeast(0) else minOf(start, savedEnd)
+    val savedLimit = minOf(savedDuration, capture?.startFrame ?: Long.MAX_VALUE)
+    val visibleSavedEnd = minOf(end, savedLimit)
+    // Reuse adjacent peaks during a drag and only fetch again when crossing a bucket.
+    val padding = (length / 2).coerceIn(1L, DEFAULT_WINDOW)
+    val bucket = start / padding * padding
+    val savedStart = if (following) (visibleSavedEnd - length).coerceAtLeast(0)
+        else (bucket - padding).coerceIn(0L, savedLimit)
+    val savedEnd = if (following) visibleSavedEnd else minOf(savedLimit, bucket + length + 2 * padding)
     val key = remember(book, savedStart, savedEnd) { cache.key(book, savedStart, savedEnd) }
     var wave by remember(book.timeline.spans, book.timeline.cleanup, book.timeline.joins) { mutableStateOf<WaveformData?>(null) }
     var failed by remember(key) { mutableStateOf(false) }
@@ -161,7 +170,8 @@ internal fun Waveform(
         }
     }
     val measured = wave
-    val loading = !failed && start < savedEnd && (measured == null || measured.start > start || measured.end < savedEnd)
+    val loading = !failed && start < visibleSavedEnd &&
+        (measured == null || measured.start > start || measured.end < visibleSavedEnd)
     var showLoading by remember(loading) { mutableStateOf(false) }
     LaunchedEffect(loading) {
         if (loading) {
@@ -173,17 +183,20 @@ internal fun Waveform(
     val currentSelection = rememberUpdatedState(selection)
     val currentWindow by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
-    val scrub by rememberUpdatedState(onScrub)
     val seek by rememberUpdatedState(onSeek)
     val transform by rememberUpdatedState(onWindow)
-    val select by rememberUpdatedState(onSelect)
+    val layout = remember(book.timeline.spans) { TimelineLayout(book.timeline.spans) }
+    val visibleSpans = remember(layout, window) { layout.intersecting(start, end) }
 
+    if (total > 0) Box(Modifier.fillMaxWidth().padding(bottom = 4.dp), contentAlignment = Alignment.Center) {
+        WaveformOverview(window, total)
+    }
     TimeRuler(window, total, selection, onSelect)
     Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
                 .semantics {
-                    contentDescription = "Waveform, ${clock(start)} to ${clock(end)}"
+                    contentDescription = if (total > 0) "Waveform, ${clock(start)} to ${clock(end)}" else "Waveform"
                     if (total > 0) {
                         stateDescription = clock(playhead, true)
                         progressBarRangeInfo = ProgressBarRangeInfo((playhead.toDouble() / total).toFloat().coerceIn(0f, 1f), 0f..1f)
@@ -206,25 +219,27 @@ internal fun Waveform(
                 .pointerInput(book.id, capture?.takeId) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        var view = currentWindow
+                        if (duration == 0L) return@awaitEachGesture
+                        val initial = currentWindow
+                        var view = initial
                         var dragging = false
                         var multiTouch = false
-                        var selecting = false
-                        var lastScrub: Long? = null
                         val width = size.width.coerceAtLeast(1).toFloat()
                         do {
                             val event = awaitPointerEvent()
                             val pressed = event.changes.count { it.pressed }
                             if (event.changes.any { it.isConsumed }) break
                             if (pressed >= 2) {
-                                if (!multiTouch) lastScrub?.let { seek(it) }
                                 multiTouch = true
                                 val before = event.calculateCentroid(useCurrent = false)
                                 val after = event.calculateCentroid()
                                 if (before.x.isFinite() && after.x.isFinite()) {
-                                    view = view.transform(event.calculateZoom(), before.x / width, after.x / width,
+                                    val next = view.transform(event.calculateZoom(), before.x / width, after.x / width,
                                         maxOf(duration, view.end))
-                                    transform(view)
+                                    if (next != view) {
+                                        view = next
+                                        transform(view)
+                                    }
                                 }
                                 event.changes.forEach { it.consume() }
                             } else if (!multiTouch) {
@@ -233,17 +248,15 @@ internal fun Waveform(
                                 if (!dragging && abs(delta.y) > viewConfiguration.touchSlop && abs(delta.y) > abs(delta.x)) break
                                 if (!dragging && abs(delta.x) > viewConfiguration.touchSlop) {
                                     dragging = true
-                                    selecting = select != null && finger.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
                                 }
                                 if (dragging || !finger.pressed) {
-                                    val target = view.frame(finger.position.x / width).coerceAtMost(duration)
-                                    if (selecting) {
-                                        val range = Selection.between(view.frame(down.position.x / width).coerceAtMost(duration), target)
-                                        if (range.length > 0) select?.invoke(range)
-                                    } else if (finger.pressed) {
-                                        scrub(target)
-                                        lastScrub = target
-                                    } else seek(target)
+                                    if (dragging) {
+                                        val next = initial.pan(delta.x / width, maxOf(duration, initial.end))
+                                        if (next != view) {
+                                            view = next
+                                            transform(view)
+                                        }
+                                    } else seek(initial.frame(finger.position.x / width).coerceAtMost(duration))
                                     finger.consume()
                                 }
                             }
@@ -308,8 +321,16 @@ internal fun Waveform(
                                 drawLine(MeterInk, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
                             }
                         }
-                        for (flag in book.timeline.flags) {
-                            if (flag.frame in start..end) drawCircle(MeterLive, 3.dp.toPx(), Offset(x(flag.frame), size.height - 8.dp.toPx()))
+                        for ((span, left, right) in visibleSpans) {
+                            val from = x(left).coerceAtLeast(0f)
+                            val to = x(right).coerceAtMost(size.width)
+                            if (span.rate != 1.0) {
+                                val tone = if (span.tempoEnabled) MeterLive else MeterLive.copy(alpha = .35f)
+                                drawLine(tone, Offset(from, 1.dp.toPx()), Offset(to, 1.dp.toPx()), 2.dp.toPx())
+                            }
+                            if (span.cleanupEnabled == false) {
+                                drawLine(MeterMuted, Offset(from, 4.dp.toPx()), Offset(to, 4.dp.toPx()), 2.dp.toPx())
+                            }
                         }
                         val playhead = currentPlayhead.value
                         if (total > 0 && playhead in start..end) {
@@ -401,5 +422,24 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                     color = MeterInk, style = MaterialTheme.typography.labelSmall)
             }
         }
+    }
+}
+
+@Composable
+private fun WaveformOverview(window: WaveWindow, total: Long) {
+    val from = (window.start.toDouble() / total).coerceIn(0.0, 1.0)
+    val to = (window.end.toDouble() / total).coerceIn(from, 1.0)
+    Canvas(Modifier.padding(horizontal = 12.dp).widthIn(max = 72.dp).fillMaxWidth().height(4.dp)
+        .semantics {
+            contentDescription = "Waveform overview"
+            stateDescription = if (from == 0.0 && to == 1.0) "Entire waveform"
+            else "Showing ${clock(window.start)} to ${clock(minOf(window.end, total))} of ${clock(total)}"
+        },
+    ) {
+        val radius = CornerRadius(size.height / 2)
+        val visibleWidth = ((to - from) * size.width).toFloat().coerceIn(minOf(size.width, size.height), size.width)
+        val left = (from * size.width).toFloat().coerceAtMost(size.width - visibleWidth)
+        drawRoundRect(MeterInk.copy(alpha = .18f), cornerRadius = radius)
+        drawRoundRect(MeterInk, topLeft = Offset(left, 0f), size = Size(visibleWidth, size.height), cornerRadius = radius)
     }
 }

@@ -5,8 +5,6 @@ import android.content.Intent
 import android.provider.OpenableColumns
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -115,40 +113,25 @@ internal fun ExportPage(
             }
             item {
                 Button(enabled = canExport, onClick = { onExport(false) }) { Text("Whole book") }
-                Text("Choose a filename and save location.", style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             if (sectionCount > 0) item {
                 OutlinedButton(enabled = canExport, onClick = { onExport(true) }) { Text("One MP3 per section") }
-                val count = if (sectionCount == 1) "1 numbered MP3" else "$sectionCount numbered MP3s"
-                Text("Choose a folder for $count.", style = MaterialTheme.typography.bodySmall, color = Muted)
             }
         }
         item { TextButton(onClick = onDrive) { Text("Drive backup") } }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MasteringControls(
     sections: List<Section>,
     selected: Section?,
-    hasAudio: Boolean,
     enabled: Boolean,
     lufs: Double?,
     onSelect: (String?) -> Unit,
-    onCleanup: () -> Unit,
-    onTempo: () -> Unit,
-    onVolume: () -> Unit,
     onNormalize: () -> Unit,
 ) {
-    Text("Section effects", style = MaterialTheme.typography.titleLarge)
-    SectionPicker(sections, selected, onSelect)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(enabled = hasAudio && enabled, onClick = onCleanup) { Text("Background noise") }
-        OutlinedButton(enabled = hasAudio && enabled, onClick = onVolume) { Text("Volume") }
-        OutlinedButton(enabled = hasAudio && enabled, onClick = onTempo) { Text("Tempo") }
-    }
-    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = FineLine)
+    SectionPicker(sections, selected, enabled, onSelect)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(normalizationLabel(lufs), Modifier.weight(1f), color = Muted)
         TextButton(enabled = enabled, onClick = onNormalize) { Text("Normalization") }
@@ -156,10 +139,10 @@ internal fun MasteringControls(
 }
 
 @Composable
-private fun SectionPicker(sections: List<Section>, selected: Section?, onSelect: (String?) -> Unit) {
+private fun SectionPicker(sections: List<Section>, selected: Section?, enabled: Boolean, onSelect: (String?) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { expanded = true }) {
+        TextButton(onClick = { expanded = true }, enabled = enabled) {
             Text("Apply to · ${selected?.title ?: "Whole book"}")
             Icon(Icons.Default.ArrowDropDown, contentDescription = null)
         }

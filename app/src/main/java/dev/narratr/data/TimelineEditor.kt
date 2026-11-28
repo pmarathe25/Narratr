@@ -6,18 +6,37 @@ import kotlin.math.roundToLong
 object TimelineEditor {
     fun tempo(timeline: TimelineState, start: Long, end: Long, rate: Double): TimelineState {
         require(rate in 0.5..2.0) { "Tempo must be between 0.5× and 2.0×" }
-        requireRange(timeline, start, end)
         val newRate = (rate * 1_000_000).roundToLong() / 1_000_000.0
+        return editSpans(timeline, start, end) { it.copy(rate = newRate, tempoEnabled = true) }
+    }
+
+    fun setTempoEnabled(timeline: TimelineState, start: Long, end: Long, enabled: Boolean): TimelineState =
+        editSpans(timeline, start, end) { if (it.rate == 1.0) it else it.copy(tempoEnabled = enabled) }
+
+    fun setCleanupEnabled(timeline: TimelineState, start: Long, end: Long, enabled: Boolean): TimelineState =
+        editSpans(timeline, start, end, remapTiming = false) {
+            it.copy(cleanupEnabled = if (enabled) null else false)
+        }
+
+    private fun editSpans(
+        timeline: TimelineState,
+        start: Long,
+        end: Long,
+        remapTiming: Boolean = true,
+        edit: (TimelineSpan) -> TimelineSpan,
+    ): TimelineState {
+        requireRange(timeline, start, end)
         val before = TimelineLayout(timeline.spans)
         val cutStart = before.snapToSourceFrame(start)
         val cutEnd = before.snapToSourceFrame(end)
         if (cutStart == cutEnd) return timeline
 
         val spans = before.splitAt(cutStart, cutEnd).map { piece ->
-            if (piece.start < cutEnd && piece.end > cutStart) piece.span.copy(rate = newRate)
+            if (piece.start < cutEnd && piece.end > cutStart) edit(piece.span)
             else piece.span
         }.coalesced()
         if (spans == timeline.spans) return timeline
+        if (!remapTiming) return timeline.copy(spans = spans)
         val after = TimelineLayout(spans)
         val joins = timeline.joins.map { it.copy(frame = after.mapFrame(before, it.frame)) }
         return remap(timeline, before, after, joins) { frame, anchor ->
@@ -124,21 +143,13 @@ object TimelineEditor {
                 section.copy(frame = position.frame)
             }
         }.sortedBy { it.frame }
-        val flagPositions = mutableMapOf<String, SourcePosition>()
-        val flags = state.flags.map { flag ->
-            val position = map(flag.frame, state.flagPositions[flag.id] ?: before.anchorAt(flag.frame))
-            position.anchor?.let { flagPositions[flag.id] = it }
-            flag.copy(frame = position.frame)
-        }.sortedBy { it.frame }
         val listening = map(state.listeningFrame, state.listeningPosition ?: before.anchorAt(state.listeningFrame))
         return state.copy(
             spans = after.spans,
             joins = joins.filter { it.frame in 1 until after.duration }.distinctBy { it.frame }.sortedBy { it.frame },
             sections = sections,
-            flags = flags,
             listeningFrame = listening.frame,
             sectionPositions = sectionPositions,
-            flagPositions = flagPositions,
             listeningPosition = listening.anchor,
         )
     }
@@ -176,7 +187,7 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
             position.span.takeId,
             sourceFrame,
             localFrame - position.span.outputOffset(sourceFrame),
-            position.span.rate,
+            position.span.playbackRate,
         )
     }
 
@@ -199,6 +210,9 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
         val position = containing(frame) ?: return frame
         return position.start + position.span.outputOffset(position.span.sourceAt(frame - position.start))
     }
+
+    fun intersecting(start: Long, end: Long): List<PlacedSpan> =
+        placed.filter { it.start < end && it.end > start && it.start < it.end }
 
     fun splitAt(vararg cuts: Long): List<PlacedSpan> = buildList {
         for (position in placed) {
@@ -239,7 +253,7 @@ internal fun List<TimelineSpan>.frameOf(anchor: SourcePosition): Long? {
 
 private fun TimelineSpan.anchoredOffset(anchor: SourcePosition): Long {
     val offset = outputOffset(anchor.sourceFrame)
-    if (rate != anchor.referenceRate) return offset
+    if (playbackRate != anchor.referenceRate) return offset
     return offset + anchor.outputAdjustment.coerceIn(-offset, frameCount - offset)
 }
 
@@ -247,7 +261,8 @@ internal fun List<TimelineSpan>.coalesced(): List<TimelineSpan> = buildList {
     for (span in this@coalesced) {
         val previous = lastOrNull()
         if (previous != null && previous.takeId == span.takeId &&
-            previous.sourceEnd == span.sourceStart && previous.rate == span.rate && previous.gainDb == span.gainDb
+            previous.sourceEnd == span.sourceStart && previous.rate == span.rate && previous.gainDb == span.gainDb &&
+            previous.tempoEnabled == span.tempoEnabled && previous.cleanupEnabled == span.cleanupEnabled
         ) {
             this[lastIndex] = previous.copy(sourceEnd = span.sourceEnd)
         } else {

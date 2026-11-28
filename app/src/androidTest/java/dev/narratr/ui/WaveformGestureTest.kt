@@ -8,6 +8,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -56,7 +59,7 @@ class WaveformGestureTest {
             Column {
                 Waveform(ProjectSnapshot("p", "Passage"), remember { WaveformCache(AudioRenderer(files)) },
                     window, window.end, 0, null, emptyList(), false, selected,
-                    { error("Unexpected scrub") }, { error("Unexpected seek") }, {}, { selected = it })
+                    { error("Unexpected seek") }, {}, { selected = it })
             }
         }
         val ruler = compose.onNodeWithContentDescription("Timeline ruler")
@@ -83,23 +86,25 @@ class WaveformGestureTest {
         compose.runOnIdle { assertEquals(Selection(window.frame(.125f), window.frame(.875f)), selected) }
     }
 
-    @Test fun pinchStaysAnchoredAcrossMovesAndScrubCommitsOnLift() {
+    @Test fun pinchStaysAnchoredAndOneFingerDragOnlyPans() {
         val book = ProjectSnapshot("book", "Book")
         val capture = CaptureState(book.id, "take", CaptureMode.Append, CapturePhase.Recording,
             capturedFrames = SAMPLE_RATE * 20L)
         val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
         var window by mutableStateOf(WaveWindow(SAMPLE_RATE * 3L, SAMPLE_RATE * 12L))
-        var preview by mutableStateOf(-1L)
+        var playhead by mutableStateOf(SAMPLE_RATE * 9L)
         val seeks = mutableListOf<Long>()
-        var selections = 0
+        var selection by mutableStateOf<Selection?>(null)
         compose.setContent {
             val cache = remember { WaveformCache(AudioRenderer(files)) }
             Column {
-                Waveform(book, cache, window, capture.capturedFrames, preview, capture, emptyList(), false,
-                    null, { preview = it }, { seeks.add(it) }, { window = it }, { selections++ })
+                Waveform(book, cache, window, capture.capturedFrames, playhead, capture, emptyList(), false,
+                    selection, { playhead = it; seeks.add(it) }, { window = it }, { selection = it })
             }
         }
         val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
+        val overview = compose.onNodeWithContentDescription("Waveform overview")
+        overview.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Showing 0:03 to 0:15 of 0:20"))
         wave.performTouchInput {
             down(0, Offset(width * .4f, centerY))
             down(1, Offset(width * .6f, centerY))
@@ -120,18 +125,31 @@ class WaveformGestureTest {
             assertEquals(9.0, window.frame(.5f).toDouble() / SAMPLE_RATE, .01)
             assertTrue(seeks.isEmpty())
         }
+        val beforeDrag = window
         wave.performTouchInput {
             down(Offset(width * .2f, centerY))
             moveTo(Offset(width * .75f, centerY))
         }
         compose.runOnIdle {
-            assertEquals(window.frame(.75f).toDouble(), preview.toDouble(), 10.0)
+            assertEquals(beforeDrag.pan(.55f, capture.capturedFrames).start.toDouble(), window.start.toDouble(), 10.0)
+            assertEquals(SAMPLE_RATE * 9L, playhead)
             assertTrue(seeks.isEmpty())
         }
         wave.performTouchInput { up() }
         compose.runOnIdle {
-            assertEquals(listOf(preview), seeks)
-            assertEquals(0, selections)
+            assertTrue(seeks.isEmpty())
+            assertEquals(null, selection)
         }
+        wave.performTouchInput {
+            down(Offset(width * .5f, centerY))
+            up()
+        }
+        compose.runOnIdle { assertEquals(listOf(window.frame(.5f)), seeks) }
+
+        compose.runOnIdle {
+            assertEquals(null, selection)
+            window = WaveWindow(0L, capture.capturedFrames)
+        }
+        overview.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Entire waveform"))
     }
 }

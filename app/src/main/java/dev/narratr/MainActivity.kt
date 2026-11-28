@@ -1,6 +1,8 @@
 package dev.narratr
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,14 +20,14 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState != null) {
             model.open(savedInstanceState.getString(PROJECT_ID))
         } else {
-            openNotificationProject(intent)
+            openRequestedProject(intent)
         }
         setContent { NarratrTheme { NarratrApp(model) } }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        openNotificationProject(intent)
+        openRequestedProject(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -38,12 +40,21 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    private fun openNotificationProject(intent: Intent) {
+    private fun openRequestedProject(intent: Intent) {
         intent.getStringExtra(OPEN_PROJECT)?.let(studio::openExisting)
     }
 
-    private companion object {
-        const val PROJECT_ID = "projectId"
-        const val OPEN_PROJECT = "dev.narratr.OPEN_PROJECT"
+    internal companion object {
+        private const val PROJECT_ID = "projectId"
+        private const val OPEN_PROJECT = "dev.narratr.OPEN_PROJECT"
+
+        fun projectIntent(context: Context, projectId: String?) = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .apply {
+                if (projectId != null) {
+                    putExtra(OPEN_PROJECT, projectId)
+                    data = Uri.Builder().scheme("narratr").authority("project").appendPath(projectId).build()
+                }
+            }
     }
 }

@@ -138,7 +138,6 @@ class DriveRecoveryTest {
         val replacement = record(replacementBytes, "replacement.pcm", TakeKind.RETAKE)
         repository.applyRetake(original.id, 3_000, 5_000, replacement)
         repository.addSection(original.id, "Second chapter", 1_400)
-        repository.addFlag(original.id, "Check this line", 5_200)
         repository.setListeningPosition(original.id, 6_001)
         repository.setCleanup(original.id, CleanupSettings(rumbleHz = 70.0, noiseReduction = 0.35))
         interruptUpload(store)

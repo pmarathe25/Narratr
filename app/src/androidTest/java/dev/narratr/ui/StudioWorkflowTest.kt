@@ -31,7 +31,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
-import dev.narratr.data.ReviewFlag
 import dev.narratr.data.Section
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TakeKind
@@ -130,6 +129,16 @@ class StudioWorkflowTest {
             val review = compose.onNodeWithText("Review take")
             compose.waitUntil(10_000) { runCatching { review.fetchSemanticsNode() }.isSuccess }
             review.performClick()
+            val cleanup = compose.onNodeWithText("Cleanup")
+            cleanup.performClick()
+            compose.waitUntil(10_000) {
+                runBlocking { model.repository.getProject(bookId)?.timeline?.spans?.all { it.cleanupEnabled == false } == true }
+            }
+            cleanup.performClick()
+            compose.waitUntil(10_000) {
+                runBlocking { model.repository.getProject(bookId)?.timeline?.spans?.all { it.cleanupEnabled == null } == true }
+            }
+            compose.onNodeWithText("Effects").performClick()
             compose.onNodeWithText("Volume").performClick()
             compose.onNodeWithText("Apply +3 dB").performClick()
             compose.waitUntil(10_000) {
@@ -152,15 +161,15 @@ class StudioWorkflowTest {
         }
     }
 
-    @Test fun jumpFromAFlagClearsTheOldPassageAndShowsTheWaveform() {
+    @Test fun jumpFromASectionClearsTheOldPassageAndShowsTheWaveform() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val model = StudioModel(app)
         val second = SAMPLE_RATE.toLong()
-        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("flag-test.pcm", 60 * second)), finished = true)
-        val book = ProjectSnapshot("flag-test", "Chapters", listOf(take), TimelineState(
+        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("section-test.pcm", 60 * second)), finished = true)
+        val book = ProjectSnapshot("section-test", "Chapters", listOf(take), TimelineState(
             spans = listOf(TimelineSpan(take.id, 0, 60 * second)),
-            sections = (0 until 30).map { Section("s$it", "Chapter $it", it * second) },
-            flags = listOf(ReviewFlag("flag", "Check pronunciation", 48 * second)),
+            sections = (0 until 30).map { Section("s$it", "Chapter $it", it * second) } +
+                Section("target", "Target chapter", 48 * second),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
         compose.onNodeWithText("Edit & master").performClick()
@@ -169,10 +178,8 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Set range").performClick()
         compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
         compose.onNodeWithText("Play selection").assertExists()
-        list.performScrollToNode(hasText("Review flags (1)"))
-        compose.onNodeWithText("Review flags (1)").performClick()
-        list.performScrollToNode(hasText("Check pronunciation"))
-        compose.onNodeWithText("Check pronunciation").performClick()
+        list.performScrollToNode(hasText("Target chapter"))
+        compose.onNodeWithText("Target chapter").performClick()
         compose.onNodeWithText("0:48.0").assertIsDisplayed()
         compose.onNodeWithText("Play selection").assertDoesNotExist()
     }
@@ -193,13 +200,15 @@ class StudioWorkflowTest {
         compose.onNodeWithContentDescription("Redo").assertIsNotEnabled()
         compose.onNodeWithText("Edit & master").performClick()
         compose.onNodeWithText("Normalization").assertExists()
-        compose.onNodeWithText("Tempo").assertExists()
+        compose.onNodeWithText("Effects").assertExists()
         compose.onNodeWithText("Apply to · Opening", substring = true).performClick()
         compose.onNodeWithText("Chapter two · 0:30").performClick()
+        compose.onNodeWithText("Effects").performClick()
         compose.onNodeWithText("Volume").performClick()
         compose.onNodeWithText("0:30.000–1:10.000").assertExists()
         compose.onNodeWithText("Apply +3 dB").assertExists()
         compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Effects").performClick()
         compose.onNodeWithText("Background noise").performClick()
         compose.onNodeWithText("Preview 0:30.000–0:50.000").assertExists()
         compose.onNodeWithText("Manual adjustment").assertDoesNotExist()

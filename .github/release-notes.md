@@ -1,19 +1,15 @@
 ## Recording
 
-Start from **Recording** or choose **Record with overlay** to narrate over a reader. Record an optional three-second background sample before each take to guide automatic noise reduction. You can skip the sample or disable the prompt in settings. The library brings an active or paused recording to the top.
+Tap **Finish** on the floating controls to save the take and return to its audiobook.
 
 ## Editing and review
 
-Drag across the waveform’s time ruler to select a passage. Adjust either end, then replace or remove it. You can keep a recorded replacement for later and return to its original passage. Undo and redo are in the editor header.
+Drag the waveform with one finger to pan while keeping your place. Tap to seek, pinch to zoom, or drag the time ruler to select a passage. A small bar above the ruler shows the portion of the audiobook in view.
 
-In **Edit & master**, choose a section or the whole book to adjust volume, tempo, or background noise. Compare up to 20 seconds of original and adjusted audio before applying an effect. Manual noise controls are under **Advanced**. Use **Review flags** to jump to a marked passage.
-
-## Export and library
-
-Save one MP3 for the whole book or a numbered file for each section. You can leave the export page, keep editing another audiobook, and return to check progress or open the saved files. Delete a local project from the library using its trash button or a long press.
+Open **Effects** to adjust tempo, volume, or background noise for a passage, section, or the whole book. Tap a **Tempo** or **Cleanup** chip to bypass the effect and tap again to restore its settings. Find a chapter from **Sections**. Review flags have been removed.
 
 ## Installation
 
-Choose the universal APK for Android 10 or later, or download the smaller APK for your device’s architecture. Install over v1.1, v1.2, or v1.3 to keep your projects. Checksums are in `SHA256SUMS`.
+Choose the universal APK for Android 10 or later, or download the smaller APK for your device’s architecture. Checksums are in `SHA256SUMS`.
 
-If you use v1.0, back up each project to Drive before uninstalling it. Then install v1.4 and restore your projects. Android requires a fresh install from v1.0 because the signing key changed.
+If you use v1.0, back up each project to Drive before uninstalling it. Then install v1.5 and restore your projects. Android requires a fresh install from v1.0 because the signing key changed.

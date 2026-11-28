@@ -63,16 +63,16 @@ class ProjectRepositoryTest {
         val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
         try {
             val repository = ProjectRepository(context, database)
-            val original = repository.createProject("Long review notes")
-            val note = "🎧".repeat(550_000)
-            val edited = repository.addFlag(original.id, note, 0)
+            val original = repository.createProject("Long section title")
+            val title = "🎧".repeat(550_000)
+            val edited = repository.addSection(original.id, title, 0)
             val reader = ProjectRepository(context, database)
             assertEquals(edited, reader.getProject(original.id))
             repository.undo(original.id)
             assertEquals(original.copy(redo = listOf(edited.timeline)), reader.getProject(original.id))
             assertEquals(edited, reader.redo(original.id))
             reader.undo(original.id)
-            assertTrue(reader.addFlag(original.id, "Another edit", 0).redo.isEmpty())
+            assertTrue(reader.addSection(original.id, "Another edit", 0).redo.isEmpty())
         } finally {
             database.close()
         }

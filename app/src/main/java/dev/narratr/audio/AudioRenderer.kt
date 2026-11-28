@@ -102,7 +102,8 @@ private class RenderSession(
         timeline.sections.map { it.frame }.toLongArray() else LongArray(0)
     private var cleanup = effectiveCleanup(timeline.cleanup)
     private fun effectiveCleanup(settings: CleanupSettings) =
-        settings.takeIf { cleaned && (it.automatic || it.rumbleHz > 0 || it.noiseReduction > 0) }
+        settings.takeIf { cleaned && it.configured }
+
     private val roomProfiles = mutableMapOf<String, DoubleArray?>()
     private val automaticProfiles = mutableMapOf<String, DoubleArray?>()
     private val spans = book.timeline.spans
@@ -225,7 +226,8 @@ private class RenderSession(
             val localStart = cursor - starts[index]
             val stop = minOf(end, starts[index + 1])
             val localEnd = stop - starts[index]
-            if (raw != null && cleanup == null && span.rate == 1.0 && span.gainDb == 0.0) {
+            val cleanSpan = cleanup != null && (span.cleanupEnabled != false)
+            if (raw != null && !cleanSpan && span.playbackRate == 1.0 && span.gainDb == 0.0) {
                 var sourceFrame = span.sourceStart + localStart
                 val sourceEnd = span.sourceStart + localEnd
                 while (sourceFrame < sourceEnd) {
@@ -243,8 +245,8 @@ private class RenderSession(
                 if (gain != 1f) for (i in 0 until count) samples[i] *= gain
                 emit(samples, count)
             }
-            if (span.rate == 1.0) {
-                source(take, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted)
+            if (span.playbackRate == 1.0) {
+                source(take, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted, cleanSpan)
             } else {
                 if (tempoSpan != index) {
                     tempo = tempo(span, take)
@@ -256,9 +258,15 @@ private class RenderSession(
         }
     }
 
-    fun source(take: SourceTake, start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
+    fun source(
+        take: SourceTake,
+        start: Long,
+        end: Long,
+        emit: (FloatArray, Int) -> Unit,
+        cleanupEnabled: Boolean = true,
+    ) {
         if (start == end) return
-        val processor = cleanup?.let { Cleanup(it, noiseProfile(take)) }
+        val processor = cleanup?.takeIf { cleanupEnabled }?.let { Cleanup(it, noiseProfile(take)) }
         val values = sourceBuffer
         // Warm filter and envelope state from preceding source samples on a seek.
         var cursor = if (processor == null) start else (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
@@ -324,18 +332,20 @@ private class RenderSession(
         return measurement.floor()
     }
 
-    private fun tempo(span: TimelineSpan, take: SourceTake): Tempo =
-        Tempo(
-            rate = span.rate,
+    private fun tempo(span: TimelineSpan, take: SourceTake): Tempo {
+        val cleanSpan = cleanup != null && (span.cleanupEnabled != false)
+        return Tempo(
+            rate = span.playbackRate,
             sourceFrames = span.sourceEnd - span.sourceStart,
             editedFrames = span.frameCount,
             sourceAt = { span.sourceAt(it) - span.sourceStart },
             // A high-pass filter can overshoot before Sonic's PCM16 conversion.
-            inputScale = if (cleanup == null) 1f else 0.5f,
+            inputScale = if (cleanSpan) 0.5f else 1f,
             inputBuffer = tempoInput,
         ) { from, to, sink ->
-            source(take, span.sourceStart + from, span.sourceStart + to, sink)
+            source(take, span.sourceStart + from, span.sourceStart + to, sink, cleanSpan)
         }
+    }
 
     private fun fade(join: Join, start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
         if (fadeSamples.size < join.width * 2) fadeSamples = FloatArray(join.width * 2)
@@ -382,8 +392,8 @@ private class RenderSession(
         val span = spans[index]
         val take = files[span.takeId]
         val cut = span.sourceAt(center - starts[index])
-        val sourceWidth = ceil(width * span.rate).toLong() + 1
-        val context = if (span.rate == 1.0) 0L else SAMPLE_RATE / 10L
+        val sourceWidth = ceil(width * span.playbackRate).toLong() + 1
+        val context = if (span.playbackRate == 1.0) 0L else SAMPLE_RATE / 10L
         val sourceStart = (cut - if (before) sourceWidth else context).coerceAtLeast(0L)
         val sourceEnd = cut + minOf(take.frameCount - cut, if (before) context else sourceWidth)
         if ((before && sourceStart == cut) || (!before && sourceEnd == cut)) return FloatArray(0)
@@ -397,8 +407,8 @@ private class RenderSession(
         val collect: (FloatArray, Int) -> Unit = { values, frames ->
             for (frame in 0 until frames) result[count++] = values[frame] * gain
         }
-        if (span.rate == 1.0) {
-            source(take, sourceStart + first, sourceStart + last, collect)
+        if (span.playbackRate == 1.0) {
+            source(take, sourceStart + first, sourceStart + last, collect, span.cleanupEnabled != false)
         } else {
             tempo(handleSpan, take).render(first, last, collect)
         }

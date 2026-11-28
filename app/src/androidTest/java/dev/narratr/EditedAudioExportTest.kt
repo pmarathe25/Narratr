@@ -44,14 +44,12 @@ class EditedAudioExportTest {
             val source = TimelineState(
                 spans = listOf(TimelineSpan(take.id, 0, total.toLong())),
                 sections = listOf(Section("a", "Beginning", 0), Section("b", "Middle", 8 * second), Section("c", "Ending", 14 * second)),
-                flags = listOf(ReviewFlag("f", "Listen", 15 * second)),
                 listeningFrame = 15 * second,
             )
             val edited = TimelineEditor.tempo(source, 2 * second, 14 * second, 0.8)
             val book = ProjectSnapshot("test", "Reading", listOf(take), edited)
             assertEquals(19 * second, book.durationFrames)
             assertEquals(listOf(0L, 19 * second / 2, 17 * second), edited.sections.map { it.frame })
-            assertEquals(18 * second, edited.flags.single().frame)
             assertEquals(18 * second, edited.listeningFrame)
 
             val renderer = AudioRenderer(folder)

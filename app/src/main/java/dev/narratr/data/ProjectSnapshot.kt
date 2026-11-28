@@ -41,6 +41,8 @@ data class TimelineSpan(
     val sourceEnd: Long,
     val rate: Double = 1.0,
     val gainDb: Double = 0.0,
+    val tempoEnabled: Boolean = true,
+    val cleanupEnabled: Boolean? = null,
 ) {
     init {
         require(sourceStart >= 0L && sourceEnd > sourceStart) { "Invalid source range" }
@@ -49,7 +51,9 @@ data class TimelineSpan(
     }
 
     @Transient
-    private val divisor = (rate * RATE_SCALE).roundToLong()
+    private val divisor = (playbackRate * RATE_SCALE).roundToLong()
+
+    internal val playbackRate: Double get() = if (tempoEnabled) rate else 1.0
 
     // Share one rounding phase across a take so splitting a span never changes its duration.
     @Transient
@@ -97,10 +101,13 @@ data class TimelineJoin(val frame: Long, val fadeFrames: Long) {
 data class Section(val id: String, val title: String, val frame: Long, val cleanup: CleanupSettings? = null)
 
 @Serializable
-data class ReviewFlag(val id: String, val label: String, val frame: Long)
+data class CleanupSettings(
+    val rumbleHz: Double = 0.0,
+    val noiseReduction: Double = 0.0,
+    val automatic: Boolean = false,
+) {
+    internal val configured: Boolean get() = automatic || rumbleHz > 0 || noiseReduction > 0
 
-@Serializable
-data class CleanupSettings(val rumbleHz: Double = 0.0, val noiseReduction: Double = 0.0, val automatic: Boolean = false) {
     init {
         require(rumbleHz >= 0.0 && rumbleHz < SAMPLE_RATE / 2.0) { "Invalid rumble frequency" }
         require(noiseReduction in 0.0..1.0) { "Noise reduction must be between zero and one" }
@@ -120,11 +127,9 @@ data class TimelineState(
     val spans: List<TimelineSpan> = emptyList(),
     val joins: List<TimelineJoin> = emptyList(),
     val sections: List<Section> = emptyList(),
-    val flags: List<ReviewFlag> = emptyList(),
     val listeningFrame: Long = 0L,
     val cleanup: CleanupSettings = CleanupSettings(),
     val sectionPositions: Map<String, SourcePosition> = emptyMap(),
-    val flagPositions: Map<String, SourcePosition> = emptyMap(),
     val listeningPosition: SourcePosition? = null,
     val normalizationLufs: Double? = -19.0,
 ) {

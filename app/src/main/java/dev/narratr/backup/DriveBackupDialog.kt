@@ -6,6 +6,8 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -46,6 +48,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (String) -> Unit) {
     val context = LocalContext.current
@@ -78,6 +81,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     } else null
 
     LaunchedEffect(folder, refresh, succeeded) {
+        if (projectId != null) return@LaunchedEffect
         val selected = folder ?: return@LaunchedEffect
         loadingBackups = true
         try {
@@ -127,11 +131,13 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     Dialog(onDismissRequest = { if (closeEnabled) onDismiss() }) {
         Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
             Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Drive backups", style = MaterialTheme.typography.headlineSmall)
+                Text(if (projectId == null) "Drive backups" else "Back up audiobook",
+                    style = MaterialTheme.typography.headlineSmall)
                 val selected = folder
                 if (selected != null) {
                     Text(selected.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("Automatic backups use Wi-Fi after recording or editing.", style = MaterialTheme.typography.bodyMedium)
+                } else if (projectId != null) {
+                    Text("Choose a Drive folder from Library options.", style = MaterialTheme.typography.bodyMedium)
                 }
                 if (picking || restoringId != null || loadingBackups) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -153,7 +159,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                 }
 
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val choosing = {
                         error = null
                         picking = true
@@ -178,24 +184,23 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                         }
                         Unit
                     }
-                    if (selected == null) {
-                        Button(onClick = choosing, enabled = closeEnabled) { Text("Choose Drive folder") }
-                    } else {
-                        TextButton(onClick = choosing, enabled = closeEnabled) { Text("Change folder") }
-                        if (projectId != null) {
-                            Button(enabled = closeEnabled, onClick = {
-                                error = null
-                                try {
-                                    DriveBackup.enqueueManual(context, projectId)
-                                } catch (failure: Exception) {
-                                    error = driveErrorMessage(failure)
-                                }
-                            }) { Text("Back up now") }
+                    if (projectId == null) {
+                        Button(onClick = choosing, enabled = closeEnabled) {
+                            Text(if (selected == null) "Choose Drive folder" else "Change folder")
                         }
+                    } else if (selected != null) {
+                        Button(enabled = closeEnabled && running == null && !queued, onClick = {
+                            error = null
+                            try {
+                                DriveBackup.enqueueManual(context, projectId)
+                            } catch (failure: Exception) {
+                                error = driveErrorMessage(failure)
+                            }
+                        }) { Text("Back up now") }
                     }
                 }
 
-                if (selected != null) {
+                if (projectId == null && selected != null) {
                     HorizontalDivider()
                     Text("Restore a backup", style = MaterialTheme.typography.titleMedium)
                     if (backups.isEmpty() && !loadingBackups && error == null) {
@@ -235,7 +240,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    if (selected != null) {
+                    if (projectId == null && selected != null) {
                         TextButton(enabled = closeEnabled && !loadingBackups, onClick = { error = null; refresh++ }) {
                             Text("Refresh")
                         }
