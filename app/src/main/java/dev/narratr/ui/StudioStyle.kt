@@ -4,38 +4,69 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.Typography
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import dev.narratr.R
 import dev.narratr.data.SAMPLE_RATE
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
 
-internal val Background = Color(0xFF141618)
-internal val Panel = Color(0xFF202327)
-internal val PanelRaised = Color(0xFF2B3035)
-internal val Paper = Color(0xFFF3EEE6)
-internal val Muted = Color(0xFFB9B7B3)
-internal val Accent = Color(0xFFFDCA83)
-internal val FineLine = Color(0xFF45484C)
-internal val RecordingRed = Color(0xFFFFA995)
-internal val MarkerBlue = Color(0xFFAFC8F7)
+internal val Background = Color(0xFF101715)
+internal val Panel = Color(0xFF1A2520)
+internal val PanelRaised = Color(0xFF26352E)
+internal val Paper = Color(0xFFF0F4EC)
+internal val Muted = Color(0xFFA9B9AE)
+internal val Accent = Color(0xFFADE7C5)
+internal val FineLine = Color(0xFF394A40)
+internal val RecordingRed = Color(0xFFFFA085)
+internal val MeterFace = Color(0xFFD5E8D9)
+internal val MeterInk = Color(0xFF193B2D)
+internal val MeterMuted = Color(0xFF466554)
+internal val MeterLive = Color(0xFF984127)
+
+@OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
+private val StudioSans = FontFamily(
+    *listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold).map { weight ->
+        Font(R.font.dm_sans, weight, variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight)))
+    }.toTypedArray(),
+)
+private val base = Typography()
+private val StudioType = Typography(
+    displaySmall = base.displaySmall.copy(fontFamily = StudioSans, fontWeight = FontWeight.SemiBold, letterSpacing = (-1.5).sp),
+    headlineLarge = base.headlineLarge.copy(fontFamily = StudioSans, fontWeight = FontWeight.SemiBold, letterSpacing = (-1).sp),
+    headlineMedium = base.headlineMedium.copy(fontFamily = StudioSans, fontWeight = FontWeight.SemiBold, letterSpacing = (-.7).sp),
+    headlineSmall = base.headlineSmall.copy(fontFamily = StudioSans, fontWeight = FontWeight.SemiBold),
+    titleLarge = base.titleLarge.copy(fontFamily = StudioSans, fontWeight = FontWeight.Medium, letterSpacing = (-.6).sp),
+    titleMedium = base.titleMedium.copy(fontFamily = StudioSans, fontWeight = FontWeight.SemiBold),
+    titleSmall = base.titleSmall.copy(fontFamily = StudioSans),
+    bodyLarge = base.bodyLarge.copy(fontFamily = StudioSans),
+    bodyMedium = base.bodyMedium.copy(fontFamily = StudioSans),
+    bodySmall = base.bodySmall.copy(fontFamily = StudioSans),
+    labelLarge = base.labelLarge.copy(fontFamily = StudioSans, fontWeight = FontWeight.SemiBold),
+    labelMedium = base.labelMedium.copy(fontFamily = StudioSans),
+    labelSmall = base.labelSmall.copy(fontFamily = StudioSans),
+)
 
 @Composable
 fun NarratrTheme(content: @Composable () -> Unit) {
     MaterialTheme(
+        typography = StudioType,
         colorScheme = darkColorScheme(
-            primary = Accent,
-            onPrimary = Color(0xFF342206),
-            primaryContainer = Color(0xFF59401F),
-            onPrimaryContainer = Color(0xFFFFE1B9),
-            background = Background,
-            onBackground = Paper,
-            surface = Panel,
-            onSurface = Paper,
-            surfaceVariant = PanelRaised,
-            onSurfaceVariant = Muted,
-            outline = Color(0xFF888B8F),
-            outlineVariant = FineLine,
-            error = RecordingRed,
+            primary = Accent, onPrimary = MeterInk,
+            primaryContainer = PanelRaised, onPrimaryContainer = Accent,
+            secondary = Accent, secondaryContainer = PanelRaised, onSecondaryContainer = Paper,
+            background = Background, onBackground = Paper,
+            surface = Panel, onSurface = Paper, surfaceTint = Accent,
+            surfaceDim = Background, surfaceBright = PanelRaised,
+            surfaceContainerLowest = Background, surfaceContainerLow = Panel,
+            surfaceContainer = Panel, surfaceContainerHigh = PanelRaised,
+            surfaceContainerHighest = PanelRaised, surfaceVariant = PanelRaised, onSurfaceVariant = Muted,
+            outline = Muted, outlineVariant = FineLine, error = RecordingRed,
         ),
         content = content,
     )

@@ -124,7 +124,10 @@ internal class RecordingOverlay(
 
     private inner class Strip : LinearLayout(windowContext) {
         private val caption = label(11f)
-        private val time = label(14f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
+        private val time = label(14f).apply {
+            typeface = Typeface.create(typeface, 600, false)
+            fontFeatureSettings = "tnum"
+        }
         private val status = LinearLayout(windowContext).apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -154,7 +157,7 @@ internal class RecordingOverlay(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), 0, dp(4), 0)
-            background = rounded(Color.rgb(32, 35, 39)).apply { setStroke(dp(1), Color.rgb(76, 79, 82)) }
+            background = rounded(Color.rgb(26, 37, 32)).apply { setStroke(dp(1), Color.rgb(68, 87, 75)) }
             elevation = dp(4).toFloat()
             addView(ImageView(windowContext).apply {
                 setImageResource(R.drawable.overlay_grip)
@@ -241,6 +244,7 @@ internal class RecordingOverlay(
         }
 
         private fun label(sp: Float) = TextView(windowContext).apply {
+            typeface = windowContext.resources.getFont(R.font.dm_sans)
             textSize = sp
             setTextColor(PAPER)
             includeFontPadding = false
@@ -324,10 +328,10 @@ internal class RecordingOverlay(
     private fun dp(value: Int): Int = (value * windowContext.resources.displayMetrics.density).roundToInt()
 
     private companion object {
-        val PAPER = Color.rgb(243, 238, 230)
-        val MUTED = Color.rgb(185, 183, 179)
-        val CORAL = Color.rgb(255, 169, 149)
-        val CONFIRMED = Color.rgb(165, 222, 189)
+        val PAPER = Color.rgb(240, 244, 236)
+        val MUTED = Color.rgb(169, 185, 174)
+        val CORAL = Color.rgb(255, 160, 133)
+        val CONFIRMED = Color.rgb(173, 231, 197)
         val visiblePhases = setOf(CapturePhase.Recording, CapturePhase.Paused, CapturePhase.Saving)
     }
 }

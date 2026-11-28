@@ -174,7 +174,7 @@ internal fun Waveform(
     val transform by rememberUpdatedState(onWindow)
     val select by rememberUpdatedState(onSelect)
 
-    Box(Modifier.fillMaxWidth().height(148.dp).clip(RoundedCornerShape(12.dp)).background(Background)) {
+    Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
                 .semantics {
@@ -281,32 +281,36 @@ internal fun Waveform(
                         path.lineTo(at, mid + height)
                     }
                     onDrawBehind {
-                        repeat(9) { step ->
-                            val at = size.width * step / 8
-                            drawLine(FineLine.copy(alpha = .45f), Offset(at, 0f), Offset(at, size.height))
+                        repeat(33) { step ->
+                            val at = size.width * step / 32
+                            val major = step % 4 == 0
+                            val tick = (if (major) 7.dp else 3.dp).toPx()
+                            if (major) drawLine(MeterMuted.copy(alpha = .16f), Offset(at, 0f), Offset(at, size.height))
+                            drawLine(MeterMuted, Offset(at, 0f), Offset(at, tick))
+                            drawLine(MeterMuted, Offset(at, size.height - tick), Offset(at, size.height))
                         }
-                        drawLine(FineLine, Offset(0f, mid), Offset(size.width, mid))
+                        drawLine(MeterMuted.copy(alpha = .55f), Offset(0f, mid), Offset(size.width, mid))
                         currentSelection.value?.let {
                             val left = x(it.start).coerceIn(0f, size.width)
                             val right = x(it.end).coerceIn(0f, size.width)
-                            if (right > left) drawRect(Accent.copy(alpha = .16f), Offset(left, 0f), Size(right - left, size.height))
+                            if (right > left) drawRect(MeterInk.copy(alpha = .18f), Offset(left, 0f), Size(right - left, size.height))
                         }
-                        drawPath(savedPath, Paper, style = stroke)
-                        drawPath(livePath, RecordingRed, style = stroke)
+                        drawPath(savedPath, MeterInk, style = stroke)
+                        drawPath(livePath, MeterLive, style = stroke)
                         for (section in sections) {
                             if (section.frame in start..end) {
                                 val at = x(section.frame)
-                                drawLine(MarkerBlue, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
+                                drawLine(MeterInk, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
                             }
                         }
                         for (flag in book.timeline.flags) {
-                            if (flag.frame in start..end) drawCircle(RecordingRed, 3.dp.toPx(), Offset(x(flag.frame), size.height - 8.dp.toPx()))
+                            if (flag.frame in start..end) drawCircle(MeterLive, 3.dp.toPx(), Offset(x(flag.frame), size.height - 8.dp.toPx()))
                         }
                         val playhead = currentPlayhead.value
                         if (total > 0 && playhead in start..end) {
                             val at = x(playhead).coerceIn(1f, (size.width - 1f).coerceAtLeast(1f))
-                            drawLine(Accent, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
-                            drawCircle(Accent, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
+                            drawLine(MeterInk, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
+                            drawCircle(MeterInk, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
                         }
                     }
                 },
@@ -315,10 +319,11 @@ internal fun Waveform(
             Modifier.align(Alignment.Center).size(20.dp).semantics { contentDescription = "Loading waveform" },
             strokeWidth = 2.dp,
         )
-        if (failed) Text("Waveform unavailable", Modifier.align(Alignment.Center), color = RecordingRed)
+        if (failed) Text("Waveform unavailable", Modifier.align(Alignment.Center), color = MeterLive)
     }
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(clock(start), color = Muted, style = MaterialTheme.typography.labelSmall)
-        Text(clock(end), color = Muted, style = MaterialTheme.typography.labelSmall)
+    fun axisLabel(frame: Long) = if (length < dev.narratr.data.SAMPLE_RATE * 5L) clock(frame, true).dropLast(1) else clock(frame)
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(axisLabel(start), color = MeterMuted, style = MaterialTheme.typography.labelSmall)
+        Text(axisLabel(end), color = MeterMuted, style = MaterialTheme.typography.labelSmall)
     }
 }

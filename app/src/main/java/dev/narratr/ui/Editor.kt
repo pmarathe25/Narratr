@@ -27,6 +27,15 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.sp
+import dev.narratr.R
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,7 +46,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,7 +62,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -144,9 +151,9 @@ internal fun Editor(
     val currentSection = sections.lastOrNull { it.frame <= position }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Audiobooks") }
-            Text(book.title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                fontFamily = FontFamily.Serif, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Audiobooks", tint = Accent) }
+            Text(book.title, Modifier.weight(1f).padding(vertical = 8.dp), color = Paper,
+                style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Project tools") }
                 DropdownMenu(menu, { menu = false }) {
@@ -178,50 +185,54 @@ internal fun Editor(
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
             item {
-                Surface(shape = RoundedCornerShape(20.dp), color = Panel) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        val status = when {
-                            live?.phase == CapturePhase.Starting -> "Starting"
-                            inspecting -> "Inspecting audio"
-                            live?.phase == CapturePhase.Paused -> "Paused"
-                            live?.phase == CapturePhase.Saving -> "Saving"
-                            live?.mode is CaptureMode.RoomTone -> "Recording room tone"
-                            live?.mode == CaptureMode.Retake -> "Recording replacement"
-                            live != null -> "Recording"
-                            playing != null -> "Playing"
-                            total == 0L -> "Ready to record"
-                            else -> "Playhead"
-                        }
-                        Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            Box(Modifier.size(8.dp).background(if (live != null) RecordingRed else Accent, CircleShape))
-                            Text(status, color = Muted, style = MaterialTheme.typography.labelLarge)
-                            Spacer(Modifier.weight(1f))
-                            if (inspecting) TextButton(modifier = Modifier.height(40.dp), onClick = { following = true; cursor = null }) {
-                                Text("Back to live")
+                MaterialTheme(colorScheme = meterColors) {
+                    Surface(shape = RoundedCornerShape(20.dp), color = MeterFace, contentColor = MeterInk) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                            val status = when {
+                                live?.phase == CapturePhase.Starting -> "Starting"
+                                inspecting -> "Inspecting audio"
+                                live?.phase == CapturePhase.Paused -> "Paused"
+                                live?.phase == CapturePhase.Saving -> "Saving"
+                                live?.mode is CaptureMode.RoomTone -> "Recording room tone"
+                                live?.mode == CaptureMode.Retake -> "Recording replacement"
+                                live != null -> "Recording"
+                                playing != null -> "Playing"
+                                total == 0L -> "Ready to record"
+                                else -> "Playhead"
                             }
-                        }
-                        Text(clock(position, true).dropLast(2), color = Paper, fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(bottom = 12.dp))
-                        Waveform(displayBook, cache, window, total, position, live, sections, live != null && following,
-                            selection = selection.takeUnless { separateTake },
-                            onScrub = ::scrub,
-                            onSeek = { seek(it, true) },
-                            onWindow = { next ->
-                                if (live != null && following) cursor = position
-                                following = false
-                                zoom = next.length
-                                left = next.start
-                            },
-                            onSelect = if (!canEdit) null else { range ->
-                                if (playing != null) model.stopPlayback()
-                                selection = range
-                            })
-                        if (canEdit) selection?.let {
-                            FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(onClick = { tool = Tool.Range }) { Text("${clock(it.start)}–${clock(it.end)}") }
-                                TextButton(onClick = { tool = Tool.Tempo }) { Text("Tempo") }
-                                TextButton(onClick = { tool = Tool.Retake }) { Text("Retake") }
-                                IconButton(onClick = { selection = null }) { Icon(Icons.Default.Close, "Clear range") }
+                            Row(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Box(Modifier.size(8.dp).background(if (live?.phase == CapturePhase.Recording) MeterLive else MeterMuted, CircleShape))
+                                Text(status, color = MeterMuted, style = MaterialTheme.typography.labelLarge)
+                                Spacer(Modifier.weight(1f))
+                                if (inspecting) TextButton(onClick = { following = true; cursor = null }) {
+                                    Text("Back to live")
+                                }
+                            }
+                            Text(clock(position, true).dropLast(2), color = MeterInk,
+                                style = MaterialTheme.typography.displaySmall.copy(fontSize = 44.sp, lineHeight = 50.sp,
+                                    fontFeatureSettings = "tnum", letterSpacing = (-2).sp),
+                                modifier = Modifier.padding(bottom = 10.dp))
+                            Waveform(displayBook, cache, window, total, position, live, sections, live != null && following,
+                                selection = selection.takeUnless { separateTake },
+                                onScrub = ::scrub,
+                                onSeek = { seek(it, true) },
+                                onWindow = { next ->
+                                    if (live != null && following) cursor = position
+                                    following = false
+                                    zoom = next.length
+                                    left = next.start
+                                },
+                                onSelect = if (!canEdit) null else { range ->
+                                    if (playing != null) model.stopPlayback()
+                                    selection = range
+                                })
+                            if (canEdit) selection?.let {
+                                FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = { tool = Tool.Range }) { Text("${clock(it.start)}–${clock(it.end)}") }
+                                    TextButton(onClick = { tool = Tool.Tempo }) { Text("Tempo") }
+                                    TextButton(onClick = { tool = Tool.Retake }) { Text("Retake") }
+                                    IconButton(onClick = { selection = null }) { Icon(Icons.Default.Close, "Clear range") }
+                                }
                             }
                         }
                     }
@@ -239,7 +250,10 @@ internal fun Editor(
             }
             if (!separateTake) item {
                 Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Sections", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Serif)
+                    Text("Sections", style = MaterialTheme.typography.titleLarge)
+                    Text(sections.size.toString(), Modifier.padding(start = 8.dp), color = Muted,
+                        style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.weight(1f))
                     if (canEdit && total > 0) IconButton(onClick = { tool = Tool.Section }) {
                         Icon(Icons.Default.Add, "Add section")
                     }
@@ -247,13 +261,13 @@ internal fun Editor(
             }
             items(if (live == null) sections else sections.asReversed(), key = { "section-${it.id}" }) { section ->
                 MarkerRow(section.title, section.frame, section.id == currentSection?.id, { seek(section.frame, true) },
-                    "Edit ${section.title}", if (canEdit) ({ sectionToEdit = section }) else null)
+                    "Edit ${section.title}", false, if (canEdit) ({ sectionToEdit = section }) else null)
             }
             if (timeline.flags.isNotEmpty()) {
-                item { Text("Review flags", Modifier.padding(top = 18.dp, bottom = 4.dp), style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Serif) }
+                item { Text("Review flags", Modifier.padding(top = 18.dp, bottom = 4.dp), style = MaterialTheme.typography.titleLarge) }
                 items(timeline.flags, key = { "flag-${it.id}" }) { flag ->
                     MarkerRow(flag.label, flag.frame, false, { seek(flag.frame, true) },
-                        "Remove ${flag.label}", if (canEdit) ({ flagToRemove = flag }) else null)
+                        "Remove ${flag.label}", true, if (canEdit) ({ flagToRemove = flag }) else null)
                 }
             }
         }
@@ -352,21 +366,29 @@ private fun MenuAction(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun MarkerRow(title: String, frame: Long, current: Boolean, onSeek: () -> Unit, action: String, onAction: (() -> Unit)?) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).clickable(onClick = onSeek).heightIn(min = 50.dp).padding(horizontal = 4.dp),
+private fun MarkerRow(title: String, frame: Long, current: Boolean, onSeek: () -> Unit, action: String, isFlag: Boolean, onAction: (() -> Unit)?) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(Modifier.fillMaxWidth().clip(shape).background(if (current) PanelRaised else Background),
+        verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).semantics { if (!isFlag) selected = current }
+            .clickable(onClickLabel = "Go to ${clock(frame)}", onClick = onSeek)
+            .heightIn(min = 54.dp).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(6.dp).background(if (current) Accent else FineLine, CircleShape))
-            Text(title, Modifier.weight(1f), color = if (current) Accent else Paper, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(clock(frame), color = Muted, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
+            Box(Modifier.width(3.dp).height(18.dp).background(
+                if (isFlag) RecordingRed else if (current) Accent else FineLine, CircleShape))
+            Text(title, Modifier.weight(1f), color = if (current) Accent else Paper, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
+            Text(clock(frame), color = Muted, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
         }
         if (onAction != null) IconButton(onClick = onAction) {
-            Icon(Icons.Default.MoreVert, action, tint = Muted, modifier = Modifier.size(18.dp))
+            Icon(if (isFlag) Icons.Default.Close else Icons.Default.Edit, action, tint = Muted, modifier = Modifier.size(17.dp))
         }
     }
-    HorizontalDivider(color = FineLine.copy(alpha = .5f))
 }
 
+private val meterColors = lightColorScheme(
+    primary = MeterInk, onPrimary = MeterFace, surface = MeterFace, onSurface = MeterInk, onSurfaceVariant = MeterMuted,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -382,31 +404,48 @@ private fun RecorderTransport(
 ) {
     val context = LocalContext.current
     val recordable = live?.phase == CapturePhase.Recording || live?.phase == CapturePhase.Paused
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+    FlowRow(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (live != null) {
-            val padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-            if (live.mode == CaptureMode.Append) OutlinedButton(
+            if (live.mode == CaptureMode.Append) Button(
                 onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
-                enabled = recordable, contentPadding = padding,
-            ) { Text(if (inspecting) "Mark live" else "+ Section") }
+                enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Icon(painterResource(R.drawable.overlay_section), null, Modifier.size(19.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (inspecting) "Mark live" else "Section")
+            }
             if (live.mode is CaptureMode.RoomTone) TextButton(
                 onClick = { RecordingService.command(context, CaptureCommand.Cancel) }, enabled = recordable,
             ) { Text("Discard") }
-            OutlinedButton(onClick = { RecordingService.command(context, CaptureCommand.PauseResume) }, enabled = recordable, contentPadding = padding) {
-                Text(if (live.phase == CapturePhase.Paused) "Resume" else "Pause")
+            val paused = live.phase == CapturePhase.Paused
+            TransportIcon(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause,
+                if (paused) "Resume" else "Pause", recordable) { RecordingService.command(context, CaptureCommand.PauseResume) }
+            TextButton(onClick = { RecordingService.command(context, CaptureCommand.Finish) },
+                enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = RecordingRed)) {
+                Icon(painterResource(R.drawable.overlay_finish), null, Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Finish")
             }
-            Button(onClick = { RecordingService.command(context, CaptureCommand.Finish) }, enabled = recordable, contentPadding = padding) { Text("Finish") }
         } else {
-            if (hasAudio) OutlinedButton(enabled = canPlay, onClick = onPlay) {
-                Text(if (playing) "Pause" else "Play")
-            }
-            Button(onClick = onRecord, enabled = canRecord,
+            if (hasAudio) TransportIcon(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
+                if (playing) "Pause" else "Play", canPlay, onPlay)
+            Button(onClick = onRecord, enabled = canRecord, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = RecordingRed, contentColor = Background)) {
                 Box(Modifier.size(12.dp).background(Background, CircleShape))
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(9.dp))
                 Text("Record")
             }
         }
+    }
+}
+
+@Composable
+private fun TransportIcon(icon: Int, label: String, enabled: Boolean, onClick: () -> Unit) {
+    FilledTonalIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
+        Icon(painterResource(icon), label, Modifier.size(22.dp))
     }
 }

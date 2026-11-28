@@ -21,10 +21,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +28,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,15 +43,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.narratr.backup.DriveBackupDialog
 import dev.narratr.data.ProjectSnapshot
-import dev.narratr.data.ProjectSummary
 import dev.narratr.data.TakeKind
 import dev.narratr.export.ExportDestination
 import dev.narratr.export.wholeBookMp3Name
@@ -174,91 +166,6 @@ internal fun NarratrApp(model: StudioModel) {
                 model.open(id)
             },
         )
-    }
-}
-
-@Composable
-private fun Library(
-    books: List<ProjectSummary>?,
-    capture: CaptureState,
-    onOpen: (String) -> Unit,
-    onCreate: () -> Unit,
-    onDrive: () -> Unit,
-) {
-    LazyColumn(
-        Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        item {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 30.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "Narratr",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Accent,
-                )
-                TextButton(onClick = onDrive) { Text("Drive backups") }
-            }
-            Text(
-                "Audiobooks",
-                style = MaterialTheme.typography.displaySmall,
-                fontFamily = FontFamily.Serif,
-            )
-            Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 10.dp)) {
-                Button(onClick = onCreate) { Text("New audiobook") }
-            }
-        }
-        if (books == null) {
-            item { Text("Opening library…", color = Muted) }
-        } else if (books.isEmpty()) {
-            item {
-                Surface(shape = RoundedCornerShape(18.dp), color = Panel) {
-                    Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Your library is empty", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Create an audiobook to start recording, or restore one from Google Drive.",
-                            color = Muted,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                }
-            }
-        }
-        items(books.orEmpty(), key = { it.id }) { book ->
-            Surface(onClick = { onOpen(book.id) }, shape = RoundedCornerShape(16.dp), color = Panel) {
-                Row(
-                    Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(book.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        val live = capture.takeIf { it.projectId == book.id && it.mode == CaptureMode.Append && it.isActive }
-                        val summary = if (live != null) {
-                            val phase = when (live.phase) {
-                                CapturePhase.Paused -> "Paused"
-                                CapturePhase.Saving -> "Saving"
-                                CapturePhase.Starting -> "Starting"
-                                else -> "Recording"
-                            }
-                            "$phase  ·  ${clock(maxOf(book.durationFrames, live.positionFrames))}"
-                        } else {
-                            val count = book.sectionCount
-                            "${clock(book.durationFrames)}  ·  $count ${if (count == 1) "section" else "sections"}"
-                        }
-                        Text(
-                            summary,
-                            color = Muted,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
