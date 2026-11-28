@@ -6,6 +6,7 @@ import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
@@ -57,6 +58,9 @@ internal data class ProjectPlayhead(
     val referenceRate: Double,
 )
 
+@Entity(tableName = "pending_audio_deletions")
+internal data class PendingAudioDeletion(@PrimaryKey val path: String)
+
 @Dao
 internal interface ProjectDao {
     @Query("SELECT * FROM projects ORDER BY updatedAt DESC, id")
@@ -76,6 +80,18 @@ internal interface ProjectDao {
 
     @Query("SELECT bytes FROM project_snapshot_parts WHERE projectId = :id ORDER BY part")
     fun snapshotParts(id: String): Cursor
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun queueAudioDeletions(files: List<PendingAudioDeletion>)
+
+    @Query("SELECT path FROM pending_audio_deletions")
+    suspend fun pendingAudioPaths(): List<String>
+
+    @Query("DELETE FROM pending_audio_deletions WHERE path IN (:paths)")
+    suspend fun finishAudioDeletions(paths: List<String>)
+
+    @Query("DELETE FROM projects WHERE id = :id")
+    suspend fun deleteProject(id: String)
 
     @Upsert
     suspend fun putProject(project: ProjectRow)
@@ -100,8 +116,8 @@ internal interface ProjectDao {
 }
 
 @Database(
-    entities = [ProjectRow::class, ProjectSnapshotPart::class, ProjectPlayhead::class],
-    version = 3,
+    entities = [ProjectRow::class, ProjectSnapshotPart::class, ProjectPlayhead::class, PendingAudioDeletion::class],
+    version = 4,
     exportSchema = false,
 )
 internal abstract class ProjectDatabase : RoomDatabase() {
@@ -125,5 +141,11 @@ internal val PROJECT_PLAYHEADS_MIGRATION = object : Migration(2, 3) {
                 PRIMARY KEY (projectId, revision), FOREIGN KEY (projectId) REFERENCES projects(id) ON DELETE CASCADE
             )
         """.trimIndent())
+    }
+}
+
+internal val PROJECT_DELETION_MIGRATION = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE pending_audio_deletions (path TEXT NOT NULL PRIMARY KEY)")
     }
 }

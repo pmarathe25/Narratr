@@ -154,14 +154,14 @@ class RecordingService : Service() {
                 projectTitle = project.title
                 val mode = requireNotNull(initial.mode)
                 if (mode == CaptureMode.Append) current = initial.copy(startFrame = project.durationFrames)
-                if (mode is CaptureMode.RoomTone && project.takes.none {
+                if (mode is CaptureMode.RoomTone && mode.recordingTakeId != null && project.takes.none {
                         it.id == mode.recordingTakeId && it.finished && it.kind != TakeKind.ROOM_TONE
                     }) {
                     throw IOException("Select a finished recording to attach room tone.")
                 }
                 val pending = CaptureJournal.create(filesDir, current, project.timeline.sections.size + 1)
                 journal = pending
-                val claimed = repository.beginTake(project.id, requireNotNull(initial.takeId), mode.takeKind)
+                val claimed = repository.beginTake(project.id, requireNotNull(initial.takeId), mode.takeKind, initial.roomToneTakeId)
                 if (mode == CaptureMode.Append) current = current.copy(startFrame = claimed.durationFrames)
                 pending.updateBoundary(current.startFrame, claimed.timeline.sections.size + 1)
             }
@@ -174,6 +174,7 @@ class RecordingService : Service() {
             }
             val samples = ShortArray(SAMPLE_RATE / 50)
             val bytes = ByteArray(samples.size * 2)
+            val sampleLimit = if (current.mode == CaptureMode.RoomTone()) BACKGROUND_SAMPLE_FRAMES else Long.MAX_VALUE
             var publishedFrames = 0L
             var lastAudioAt = SystemClock.elapsedRealtime()
             while (true) {
@@ -222,8 +223,10 @@ class RecordingService : Service() {
                             continue
                         }
                         lastAudioAt = now
-                        pending.write(samples, count, bytes)
-                        peaks.append(samples, count)
+                        val frames = minOf(count.toLong(), sampleLimit - pending.capturedFrames).toInt()
+                        pending.write(samples, frames, bytes)
+                        peaks.append(samples, frames)
+                        if (pending.capturedFrames == sampleLimit) break
                         if (pending.capturedFrames - publishedFrames >= SAMPLE_RATE / 10) {
                             publishedFrames = pending.capturedFrames
                             publish(CapturePhase.Recording)
@@ -368,16 +371,21 @@ class RecordingService : Service() {
         if (projectId != null) {
             intent.putExtra("dev.narratr.OPEN_PROJECT", projectId)
                 .setData(Uri.Builder().scheme("narratr").authority("project").appendPath(projectId).build())
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
         }
         PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
     }
 
     private fun showInterruption(capture: CaptureState) {
-        val detail = capture.message ?: "The microphone session ended."
+        val subject = when (capture.mode) {
+            is CaptureMode.RoomTone -> "Background sample"
+            CaptureMode.Retake -> "Replacement"
+            else -> "Recording"
+        }
+        val detail = listOfNotNull("$subject stopped at ${elapsed(capture.positionFrames)}.", capture.message).joinToString(" ")
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Recording stopped at ${elapsed(capture.positionFrames)}")
+            .setContentTitle(projectTitle)
             .setContentText(detail)
             .setStyle(Notification.BigTextStyle().bigText(detail))
             .setContentIntent(openAppIntent(capture.projectId))
@@ -387,11 +395,13 @@ class RecordingService : Service() {
     }
 
     private fun notification(capture: CaptureState): Notification {
+        val timedSample = capture.mode == CaptureMode.RoomTone()
         val status = when (capture.phase) {
             CapturePhase.Starting -> "Opening microphone…"
-            CapturePhase.Paused -> "Paused · ${elapsed(capture.capturedFrames)}"
-            CapturePhase.Saving -> "Saving recording…"
-            else -> "Recording · ${elapsed(capture.capturedFrames)}"
+            CapturePhase.Paused -> if (timedSample) "Background sample paused" else "Paused · ${elapsed(capture.capturedFrames)}"
+            CapturePhase.Saving -> if (timedSample) "Saving background sample…" else "Saving recording…"
+            else -> if (timedSample) "Sampling room sound · ${elapsed(capture.capturedFrames)} / ${elapsed(BACKGROUND_SAMPLE_FRAMES)}"
+                else "Recording · ${elapsed(capture.capturedFrames)}"
         }
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -404,7 +414,12 @@ class RecordingService : Service() {
             .setShowWhen(false)
         if (Build.VERSION.SDK_INT >= 31) notification.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         notification.setContentIntent(openAppIntent(capture.projectId))
-        if (capture.phase == CapturePhase.Recording || capture.phase == CapturePhase.Paused) {
+        if (timedSample && capture.phase in setOf(CapturePhase.Starting, CapturePhase.Recording, CapturePhase.Paused)) {
+            if (capture.phase == CapturePhase.Paused) {
+                notification.addAction(notificationAction(capture, CaptureCommand.PauseResume, "Resume sample", android.R.drawable.ic_media_play))
+            }
+            notification.addAction(notificationAction(capture, CaptureCommand.Cancel, "Discard sample", android.R.drawable.ic_menu_close_clear_cancel))
+        } else if (capture.phase == CapturePhase.Recording || capture.phase == CapturePhase.Paused) {
             notification.addAction(notificationAction(
                 capture, CaptureCommand.PauseResume,
                 if (capture.phase == CapturePhase.Paused) "Resume" else "Pause",
@@ -448,6 +463,7 @@ class RecordingService : Service() {
     }
 
     companion object {
+        internal const val BACKGROUND_SAMPLE_FRAMES = 3L * SAMPLE_RATE
         private const val TAG = "NarratrRecording"
         private const val CHANNEL_ID = "narration_recording"
         private const val NOTIFICATION_ID = 2001
@@ -462,8 +478,11 @@ class RecordingService : Service() {
         val state: StateFlow<CaptureState> = mutableState.asStateFlow()
 
         /** Start from a visible activity after the user has granted microphone access. */
-        fun start(context: Context, projectId: String, mode: CaptureMode = CaptureMode.Append) {
-            val next = CaptureState(projectId, UUID.randomUUID().toString(), mode, CapturePhase.Starting)
+        fun start(
+            context: Context, projectId: String, mode: CaptureMode = CaptureMode.Append,
+            roomToneTakeId: String? = null, takeId: String = UUID.randomUUID().toString(),
+        ) {
+            val next = CaptureState(projectId, takeId, mode, CapturePhase.Starting, roomToneTakeId = roomToneTakeId)
             val previous = mutableState.getAndUpdate { if (it.isActive) it else next }
             if (previous.isActive) return
             try {
@@ -475,9 +494,9 @@ class RecordingService : Service() {
             }
         }
 
-        fun command(context: Context, command: CaptureCommand) {
+        fun command(context: Context, command: CaptureCommand, takeId: String? = state.value.takeId) {
             val current = state.value
-            val takeId = current.takeId ?: return
+            if (takeId == null || current.takeId != takeId) return
             if (current.phase == CapturePhase.Recording || current.phase == CapturePhase.Paused ||
                 (current.phase == CapturePhase.Starting && command == CaptureCommand.Cancel)
             ) {
@@ -485,14 +504,14 @@ class RecordingService : Service() {
             }
         }
 
-        /** Discard a reviewed replacement only after Room confirms it has no timeline or history references. */
+        /** Discard an unused sample or replacement only after Room confirms it has no timeline or history references. */
         suspend fun discardDraft(context: Context, projectId: String, takeId: String) = withContext(Dispatchers.IO) {
             storageLock.withLock {
                 val active = state.value
                 check(!active.isActive || active.takeId != takeId) { "Wait for recording to finish." }
                 val repository = ProjectRepository.open(context)
                 val draft = repository.getProject(projectId)?.takes?.firstOrNull { it.id == takeId } ?: return@withLock
-                require(draft.finished && draft.kind == TakeKind.RETAKE) { "Select a finished replacement to discard." }
+                require(draft.finished && draft.kind != TakeKind.RECORDING) { "Select a finished draft to discard." }
                 repository.discardTake(projectId, takeId)
 
                 try {

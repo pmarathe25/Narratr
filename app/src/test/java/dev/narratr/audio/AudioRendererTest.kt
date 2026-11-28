@@ -3,9 +3,11 @@ package dev.narratr.audio
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.Section
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TakeKind
+import dev.narratr.data.TimelineEditor
 import dev.narratr.data.TimelineJoin
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
@@ -146,6 +148,48 @@ class AudioRendererTest {
             mastered.copyOfRange(start.toInt(), end.toInt()),
             rendered(renderer, book, start, end, profile = profile),
         )
+    }
+
+    @Test
+    fun automaticCleanupStartsAtTheSectionBoundaryWithinOneTake() {
+        val room = source(temporary.root, "sample", SAMPLE_RATE, TakeKind.ROOM_TONE) { tone(it, 180, 800) }
+        val voice = source(temporary.root, "voice", SAMPLE_RATE * 3) { tone(it, 180, 800) }.copy(roomToneTakeId = room.id)
+        val second = SAMPLE_RATE.toLong()
+        val book = ProjectSnapshot("p", "Two sections", listOf(room, voice), TimelineState(
+            spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)),
+            sections = listOf(Section("a", "First", 0), Section("b", "Second", second, CleanupSettings(automatic = true))),
+        ))
+        val renderer = AudioRenderer(temporary.root)
+        val cleaned = rendered(renderer, book)
+        val raw = rendered(renderer, book, cleaned = false)
+        assertArrayEquals(raw.copyOf(SAMPLE_RATE), cleaned.copyOf(SAMPLE_RATE))
+        assertTrue(energy(cleaned.copyOfRange(SAMPLE_RATE, cleaned.size)) < energy(raw.copyOfRange(SAMPLE_RATE, raw.size)) / 3)
+        assertArrayEquals(cleaned.copyOfRange(SAMPLE_RATE, cleaned.size), rendered(renderer, book, second))
+    }
+
+    @Test
+    fun boostingAPassageRaisesOnlyTheSelectedSamples() {
+        val voice = source(temporary.root, "voice", 900) { 1000.toShort() }
+        val timeline = TimelineState(spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)))
+        val book = ProjectSnapshot("p", "Volume", listOf(voice), TimelineEditor.gain(timeline, 300, 600, 6.0))
+        val output = rendered(AudioRenderer(temporary.root), book)
+        assertArrayEquals(ShortArray(900) { if (it in 300 until 600) 1995 else 1000 }, output)
+    }
+
+    @Test
+    fun exportsHonorTheNormalizationTargetAndOffSetting() {
+        val voice = source(temporary.root, "voice", SAMPLE_RATE * 2) { tone(it, 440, 1000) }
+        val timeline = TimelineState(spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)), normalizationLufs = -23.0)
+        val book = ProjectSnapshot("p", "Loudness", listOf(voice), timeline)
+        val renderer = AudioRenderer(temporary.root)
+        assertEquals(-23.0, renderer.scanMastering(book).outputLufs, 0.25)
+        val output = ShortArray(voice.frameCount.toInt())
+        var offset = 0
+        renderer.renderMastered(book.copy(timeline = timeline.copy(normalizationLufs = null)), {}, {}) { samples, count ->
+            samples.copyInto(output, offset, 0, count)
+            offset += count
+        }
+        assertArrayEquals(rendered(renderer, book), output)
     }
 
     private fun source(

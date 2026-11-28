@@ -13,6 +13,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.SequenceInputStream
@@ -64,10 +65,51 @@ class ProjectRepository internal constructor(
         val project = ProjectSnapshot(
             id = newId(),
             title = label(title),
-            timeline = TimelineState(sections = listOf(Section(newId(), "Introduction", 0L))),
+            timeline = TimelineState(
+                sections = listOf(Section(newId(), "Introduction", 0L)),
+                cleanup = CleanupSettings(automatic = true),
+            ),
         )
         cache(project, database.withTransaction { write(project) })
         return project
+    }
+
+    suspend fun deleteProject(id: String) {
+        database.withTransaction {
+            val row = dao.project(id) ?: return@withTransaction
+            val project = read(row)
+            check(project.takes.all { it.finished }) { "Finish the recording before deleting this project." }
+            val files = project.takes.flatMap { take -> take.chunks.map { it.relativePath } }
+                .filter { projectAudioPath.matches(it) }.map(::PendingAudioDeletion)
+            dao.queueAudioDeletions(files)
+            dao.deleteProject(id)
+        }
+        cleanupDeletedAudio()
+    }
+
+    /** Pending paths survive a crash between removing a library entry and unlinking its PCM. */
+    internal suspend fun cleanupDeletedAudio() = database.withTransaction {
+        val pending = dao.pendingAudioPaths()
+        if (pending.isEmpty()) return@withTransaction
+        val unused = pending.toMutableSet()
+        for (remaining in dao.projectIds()) {
+            readSnapshot(remaining).takes.forEach { take -> take.chunks.forEach { unused.remove(it.relativePath) } }
+            if (unused.isEmpty()) break
+        }
+        val root = context.filesDir.canonicalFile
+        val finished = pending.filter { path ->
+            if (path !in unused || !projectAudioPath.matches(path)) return@filter true
+            val file = File(root, path)
+            when {
+                file.canonicalFile != file || !file.exists() -> true
+                file.isFile && file.delete() -> {
+                    file.parentFile?.delete()
+                    true
+                }
+                else -> false
+            }
+        }
+        finished.chunked(500).forEach { dao.finishAudioDeletions(it) }
     }
 
     suspend fun restoreProject(snapshot: ProjectSnapshot, title: String = snapshot.title): ProjectSnapshot {
@@ -94,19 +136,21 @@ class ProjectRepository internal constructor(
                 id, CURRENT_TIMELINE, position, takeIndex, anchor?.sourceFrame ?: 0L,
                 anchor?.outputAdjustment ?: 0L, anchor?.referenceRate ?: 1.0,
             ))
-            val undo = previous.undo.mapIndexed { index, state ->
+            fun updatePosition(state: TimelineState, revision: Int): TimelineState {
                 val previousFrame = anchor?.let(state.spans::frameOf)
-                if (previousFrame == null || (state.listeningFrame == previousFrame && state.listeningPosition == anchor)) {
+                return if (previousFrame == null || (state.listeningFrame == previousFrame && state.listeningPosition == anchor)) {
                     state
                 } else {
-                    playheads += playheads[0].copy(revision = index, frame = previousFrame)
+                    playheads += playheads[0].copy(revision = revision, frame = previousFrame)
                     state.copy(listeningFrame = previousFrame, listeningPosition = anchor)
                 }
             }
+            val undo = previous.undo.mapIndexed { i, state -> updatePosition(state, i) }
+            val redo = previous.redo.mapIndexed { i, state -> updatePosition(state, -2 - i) }
             val time = nextUpdate(row.updatedAt)
             dao.putPlayheads(playheads)
             dao.touchProject(id, time)
-            previous.copy(timeline = timeline.copy(listeningFrame = position, listeningPosition = anchor), undo = undo) to time
+            previous.copy(timeline = timeline.copy(listeningFrame = position, listeningPosition = anchor), undo = undo, redo = redo) to time
         }
         cache(project, updatedAt)
         return project
@@ -158,13 +202,30 @@ class ProjectRepository internal constructor(
         ))
     }
 
-    suspend fun setCleanup(id: String, cleanup: CleanupSettings): ProjectSnapshot =
-        mutate(id, backup = true) { it.withEdit(it.timeline.copy(cleanup = cleanup)) }
+    suspend fun setCleanup(id: String, cleanup: CleanupSettings, sectionId: String? = null): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.withEdit(project.timeline.withCleanup(cleanup, sectionId))
+        }
+
+    suspend fun setNormalization(id: String, targetLufs: Double?): ProjectSnapshot =
+        mutate(id, backup = true) { it.withEdit(it.timeline.copy(normalizationLufs = targetLufs)) }
 
     suspend fun applyTempo(id: String, start: Long, end: Long, rate: Double): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             project.requireIdleRecording()
             project.withEdit(TimelineEditor.tempo(project.timeline, start, end, rate))
+        }
+
+    suspend fun adjustGain(id: String, start: Long, end: Long, adjustmentDb: Double): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            project.withEdit(TimelineEditor.gain(project.timeline, start, end, adjustmentDb))
+        }
+
+    suspend fun removeRange(id: String, start: Long, end: Long): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            project.withEdit(TimelineEditor.remove(project.timeline, start, end))
         }
 
     suspend fun applyRetake(
@@ -180,7 +241,7 @@ class ProjectRepository internal constructor(
         require(take.kind == TakeKind.RETAKE && take.finished && take.frameCount > 0L) {
             "Finish recording the replacement before applying it"
         }
-        require((project.undo + project.timeline).none { state -> state.spans.any { it.takeId == takeId } }) {
+        require(project.revisions.none { state -> state.spans.any { it.takeId == takeId } }) {
             "This replacement has already been used"
         }
         val replacement = TimelineSpan(takeId, 0L, take.frameCount, gainDb = gainDb)
@@ -197,10 +258,16 @@ class ProjectRepository internal constructor(
     suspend fun undo(id: String): ProjectSnapshot = mutate(id, backup = true) { project ->
         project.requireIdleRecording()
         val previous = project.undo.lastOrNull() ?: return@mutate project
-        project.copy(timeline = previous, undo = project.undo.dropLast(1))
+        project.copy(timeline = previous, undo = project.undo.dropLast(1), redo = project.redo + project.timeline)
     }
 
-    suspend fun beginTake(projectId: String, takeId: String, kind: TakeKind): ProjectSnapshot =
+    suspend fun redo(id: String): ProjectSnapshot = mutate(id, backup = true) { project ->
+        project.requireIdleRecording()
+        val next = project.redo.lastOrNull() ?: return@mutate project
+        project.copy(timeline = next, redo = project.redo.dropLast(1), undo = project.undo + project.timeline)
+    }
+
+    suspend fun beginTake(projectId: String, takeId: String, kind: TakeKind, roomToneTakeId: String? = null): ProjectSnapshot =
         mutate(projectId) { project ->
             val existing = project.takes.firstOrNull { it.id == takeId }
             if (existing != null) {
@@ -209,7 +276,12 @@ class ProjectRepository internal constructor(
             }
             require(project.takes.all { it.finished }) { "Another take is active in this project" }
             require(takeId.isNotBlank()) { "A take ID is required" }
-            project.copy(takes = project.takes + SourceTake(takeId, kind))
+            if (roomToneTakeId != null) {
+                val sample = project.requireTake(roomToneTakeId)
+                require(kind != TakeKind.ROOM_TONE && sample.kind == TakeKind.ROOM_TONE &&
+                    sample.finished && !sample.interrupted && sample.frameCount > 0) { "Background sample is unavailable" }
+            }
+            project.copy(takes = project.takes + SourceTake(takeId, kind, roomToneTakeId = roomToneTakeId))
         }
 
     suspend fun appendTakeChunk(projectId: String, takeId: String, chunk: PcmChunk): ProjectSnapshot =
@@ -268,7 +340,7 @@ class ProjectRepository internal constructor(
 
     suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id) { project ->
         if (project.takes.none { it.id == takeId }) return@mutate project
-        require((project.undo + project.timeline).none { state -> state.spans.any { it.takeId == takeId } } &&
+        require(project.revisions.none { state -> state.spans.any { it.takeId == takeId } } &&
             project.takes.none { it.roomToneTakeId == takeId }
         ) { "The take is still used by this project" }
         project.copy(
@@ -303,6 +375,7 @@ class ProjectRepository internal constructor(
         var result = snapshot
         if (playheads.isNotEmpty()) {
             val undo = snapshot.undo.toMutableList()
+            val redo = snapshot.redo.toMutableList()
             var timeline = snapshot.timeline
             for (playhead in playheads) {
                 val anchor = playhead.takeIndex?.let { takeIndex ->
@@ -314,11 +387,13 @@ class ProjectRepository internal constructor(
                 if (playhead.revision == CURRENT_TIMELINE) {
                     timeline = timeline.copy(listeningFrame = playhead.frame, listeningPosition = anchor)
                 } else {
-                    val state = undo[playhead.revision]
-                    undo[playhead.revision] = state.copy(listeningFrame = playhead.frame, listeningPosition = anchor)
+                    // Positive revisions index undo. Redo starts at -2, after the current timeline (-1).
+                    val history = if (playhead.revision >= 0) undo else redo
+                    val index = if (playhead.revision >= 0) playhead.revision else -2 - playhead.revision
+                    history[index] = history[index].copy(listeningFrame = playhead.frame, listeningPosition = anchor)
                 }
             }
-            result = snapshot.copy(timeline = timeline, undo = undo)
+            result = snapshot.copy(timeline = timeline, undo = undo, redo = redo)
         }
         cache(result, row.updatedAt)
         return result
@@ -401,6 +476,7 @@ class ProjectRepository internal constructor(
     }
 
     companion object {
+        private val projectAudioPath = Regex("""(?:recordings/[a-f0-9-]{36}/[0-9]{12}|takes/restored-[a-f0-9-]{36}/chunk-[0-9]+)\.pcm""")
         private const val PART_SIZE = 64 * 1024
         private const val CURRENT_TIMELINE = -1
         private val json = Json { ignoreUnknownKeys = true }
@@ -412,7 +488,7 @@ class ProjectRepository internal constructor(
             instance ?: run {
                 val application = context.applicationContext
                 val database = Room.databaseBuilder(application, ProjectDatabase::class.java, "narratr.db")
-                    .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION)
+                    .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION, PROJECT_DELETION_MIGRATION)
                     .build()
                 ProjectRepository(application, database).also { instance = it }
             }
@@ -443,7 +519,7 @@ private fun TimelineState.withSection(section: Section, anchor: SourcePosition?)
 )
 
 private fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
-    if (timeline == edited) this else copy(timeline = edited, undo = undo + timeline)
+    if (timeline == edited) this else copy(timeline = edited, undo = undo + timeline, redo = emptyList())
 
 private fun ProjectSnapshot.requireTake(takeId: String): SourceTake =
     requireNotNull(takes.firstOrNull { it.id == takeId }) { "Take does not exist" }
@@ -473,7 +549,7 @@ private fun ProjectSnapshot.appendChunks(takeId: String, chunks: List<PcmChunk>)
     if (take.kind != TakeKind.RECORDING) return updated
     val newSpan = TimelineSpan(takeId, take.frameCount, longerTake.frameCount)
     fun append(state: TimelineState) = state.copy(spans = (state.spans + newSpan).coalesced())
-    return updated.copy(timeline = append(timeline), undo = undo.map(::append))
+    return updated.copy(timeline = append(timeline), undo = undo.map(::append), redo = emptyList())
 }
 
 private fun ProjectSnapshot.queueSections(takeId: String, sections: List<Section>): ProjectSnapshot {
@@ -512,6 +588,7 @@ private fun ProjectSnapshot.publishSections(takeId: String): ProjectSnapshot {
     return copy(
         timeline = publish(timeline),
         undo = undo.map(::publish),
+        redo = emptyList(),
         pendingSections = pending,
         recordedSectionIds = recordedSectionIds + ready.map { it.section.id },
     )
@@ -538,7 +615,7 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         takeById[it.takeId]?.kind == TakeKind.RECORDING && it.section.frame >= 0L &&
             it.section.id.isNotBlank() && pendingIds.add(it.section.id)
     }) { "Invalid pending recording section" }
-    for (state in snapshot.undo.asSequence() + snapshot.timeline) {
+    for (state in snapshot.revisions) {
         for (span in state.spans) {
             val take = takeById[span.takeId]
             require(take != null && span.sourceEnd <= take.frameCount && take.kind != TakeKind.ROOM_TONE) {

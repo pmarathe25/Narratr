@@ -5,6 +5,8 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -45,6 +47,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
@@ -66,7 +69,7 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
     }
 
     fun key(book: ProjectSnapshot, start: Long, end: Long) = WindowKey(
-        book.id, book.timeline.spans, book.timeline.joins, book.timeline.cleanup, book.takes, start, end,
+        book.id, book.timeline.spans, book.timeline.joins, book.timeline.cleanup, book.timeline.sections, book.takes, start, end,
     )
 
     suspend fun load(book: ProjectSnapshot, key: WindowKey): FloatArray {
@@ -112,6 +115,7 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
         val spans: List<dev.narratr.data.TimelineSpan>,
         val joins: List<dev.narratr.data.TimelineJoin>,
         val cleanup: dev.narratr.data.CleanupSettings,
+        val sections: List<Section>,
         val takes: List<dev.narratr.data.SourceTake>,
         val start: Long,
         val end: Long,
@@ -174,6 +178,7 @@ internal fun Waveform(
     val transform by rememberUpdatedState(onWindow)
     val select by rememberUpdatedState(onSelect)
 
+    TimeRuler(window, total, selection, onSelect)
     Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
@@ -261,14 +266,14 @@ internal fun Waveform(
                         if (left >= total) break
                         var level = 0f
                         val hasSaved = saved != null && right > saved.start && left < saved.end
-                        if (hasSaved && saved != null) {
+                        if (hasSaved) {
                             val scale = saved.peaks.size.toDouble() / (saved.end - saved.start)
                             val first = ((left - saved.start) * scale).toInt().coerceAtLeast(0)
                             val last = kotlin.math.ceil((right - saved.start) * scale).toInt().coerceAtMost(saved.peaks.size)
                             for (i in first until last) level = maxOf(level, saved.peaks[i])
                         }
                         val inTake = capture != null && right > capture.startFrame
-                        if (live != null && capture != null && inTake) {
+                        if (live != null && inTake) {
                             val first = ((left - capture.startFrame).coerceAtLeast(0) / PEAK_FRAMES).toInt()
                             val last = minOf(live.size.toLong(), (right - capture.startFrame + PEAK_FRAMES - 1) / PEAK_FRAMES).toInt()
                             for (i in first until last) level = maxOf(level, live[i])
@@ -321,9 +326,80 @@ internal fun Waveform(
         )
         if (failed) Text("Waveform unavailable", Modifier.align(Alignment.Center), color = MeterLive)
     }
-    fun axisLabel(frame: Long) = if (length < dev.narratr.data.SAMPLE_RATE * 5L) clock(frame, true).dropLast(1) else clock(frame)
-    Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(axisLabel(start), color = MeterMuted, style = MaterialTheme.typography.labelSmall)
-        Text(axisLabel(end), color = MeterMuted, style = MaterialTheme.typography.labelSmall)
+}
+
+@Composable
+private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, onSelect: ((Selection) -> Unit)?) {
+    val select by rememberUpdatedState(onSelect)
+    val view by rememberUpdatedState(window)
+    val duration by rememberUpdatedState(total)
+    val currentSelection by rememberUpdatedState(selection)
+    val enabled = onSelect != null && total > 0
+    val gesture = if (!enabled) Modifier else Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val bounds = view
+            val width = size.width.coerceAtLeast(1).toFloat()
+            fun distanceTo(frame: Long): Float {
+                if (frame !in bounds.start..bounds.end) return Float.POSITIVE_INFINITY
+                val x = ((frame - bounds.start).toDouble() / bounds.length * width).toFloat()
+                return abs(x - down.position.x)
+            }
+            val anchor = currentSelection?.let { range ->
+                val left = distanceTo(range.start)
+                val right = distanceTo(range.end)
+                when {
+                    minOf(left, right) > 18.dp.toPx() -> null
+                    left <= right -> range.end
+                    else -> range.start
+                }
+            } ?: bounds.frame(down.position.x / width).coerceAtMost(duration)
+            fun update(x: Float) {
+                val range = Selection.between(anchor, bounds.frame(x / width).coerceAtMost(duration))
+                if (range.length > 0) select?.invoke(range)
+            }
+            val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+                ?: return@awaitEachGesture
+            update(drag.position.x)
+            horizontalDrag(drag.id) { change ->
+                update(change.position.x)
+                change.consume()
+            }
+        }
+    }
+    Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+        .background(MeterInk.copy(alpha = .08f)).semantics { contentDescription = "Timeline ruler" }.then(gesture)
+        .drawWithCache {
+            fun x(frame: Long) = ((frame - window.start).toDouble() / window.length * size.width).toFloat().coerceIn(0f, size.width)
+            onDrawBehind {
+                if (selection != null) {
+                    val left = x(selection.start)
+                    drawRect(MeterInk.copy(alpha = .18f), Offset(left, 0f), Size(x(selection.end) - left, size.height))
+                }
+                repeat(17) { tick ->
+                    val at = size.width * tick / 16
+                    val height = if (tick % 4 == 0) 10.dp.toPx() else 5.dp.toPx()
+                    drawLine(MeterMuted, Offset(at, size.height - height), Offset(at, size.height))
+                }
+                fun handle(frame: Long) {
+                    if (frame in window.start..window.end) {
+                        val at = x(frame)
+                        drawLine(MeterInk, Offset(at, 0f), Offset(at, size.height), 2.dp.toPx())
+                        drawCircle(MeterInk, 4.dp.toPx(), Offset(at, size.height - 6.dp.toPx()))
+                    }
+                }
+                selection?.let {
+                    handle(it.start)
+                    handle(it.end)
+                }
+            }
+        }) {
+        Row(Modifier.fillMaxWidth().align(Alignment.Center).padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            for (frame in listOf(window.start, window.frame(.5f), window.end)) {
+                Text(clock(frame, precise = window.length < 4L * SAMPLE_RATE),
+                    color = MeterInk, style = MaterialTheme.typography.labelSmall)
+            }
+        }
     }
 }

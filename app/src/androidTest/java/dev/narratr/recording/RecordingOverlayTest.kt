@@ -92,6 +92,14 @@ class RecordingOverlayTest {
                 assertTrue(reopened.control("Pause").isShown)
                 overlay.update(marked.copy(phase = CapturePhase.Saving))
                 assertFalse(reopened.control("Finish session").isShown)
+
+                val sample = CaptureState("book", "sample", CaptureMode.RoomTone(), CapturePhase.Recording, SAMPLE_RATE.toLong())
+                overlay.update(sample)
+                assertTrue(reopened.hasStatus("Room sound, 0:01 / 0:03"))
+                assertFalse(reopened.control("Finish sample").isShown)
+                assertFalse(reopened.control("Pause").isShown)
+                reopened.control("Discard sample").performClick()
+                assertEquals(CaptureCommand.Cancel, commands.last())
             }
         } finally {
             onMain { overlay.close() }

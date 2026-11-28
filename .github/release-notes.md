@@ -1,15 +1,19 @@
-## Recording studio
+## Recording
 
-- Follow the waveform on a high-contrast mint display with a larger timecode and finer time labels when zoomed in.
-- See the current section highlighted below the waveform. The compact title bar leaves more room for markers on smaller phones.
-- Add a section, pause, or finish from the controls at the bottom of the screen. The movable PDF overlay uses the same colors and typography.
+Start from **Recording** or choose **Record with overlay** to narrate over a reader. Record an optional three-second background sample before each take to guide automatic noise reduction. You can skip the sample or disable the prompt in settings. The library brings an active or paused recording to the top.
 
-## Audiobook library
+## Editing and review
 
-Each audiobook has a recognizable patterned cover. The latest project appears first, and the New audiobook button stays within reach while you scroll.
+Drag across the waveform’s time ruler to select a passage. Adjust either end, then replace or remove it. You can keep a recorded replacement for later and return to its original passage. Undo and redo are in the editor header.
+
+In **Edit & master**, choose a section or the whole book to adjust volume, tempo, or background noise. Compare up to 20 seconds of original and adjusted audio before applying an effect. Manual noise controls are under **Advanced**. Use **Review flags** to jump to a marked passage.
+
+## Export and library
+
+Save one MP3 for the whole book or a numbered file for each section. You can leave the export page, keep editing another audiobook, and return to check progress or open the saved files. Delete a local project from the library using its trash button or a long press.
 
 ## Installation
 
-Download the universal APK for Android 10 or later, or choose the APK for your device’s architecture for a smaller download. Install over v1.1 or v1.2 to keep your projects.
+Choose the universal APK for Android 10 or later, or download the smaller APK for your device’s architecture. Install over v1.1, v1.2, or v1.3 to keep your projects. Checksums are in `SHA256SUMS`.
 
-If you use v1.0, back up each project to Drive before uninstalling it. Then install v1.3 and restore your projects. Android requires a fresh install from v1.0 because the signing key changed.
+If you use v1.0, back up each project to Drive before uninstalling it. Then install v1.4 and restore your projects. Android requires a fresh install from v1.0 because the signing key changed.

@@ -123,5 +123,40 @@ class TimelineEditorTest {
         assertTrue(slowed.spans.any { it.takeId == replacement.takeId && it.gainDb == -2.0 })
     }
 
+    @Test
+    fun removingAcrossTakesKeepsMarkersAtTheCutAndSupportsAnEmptyTimeline() {
+        val state = TimelineState(
+            spans = listOf(TimelineSpan("a", 0, 100, rate = 0.5), TimelineSpan("b", 0, 100)),
+            sections = listOf(Section("intro", "Introduction", 0), Section("b", "Chapter", 200)),
+            joins = listOf(TimelineJoin(200, 20)),
+            flags = listOf(ReviewFlag("after", "Review", 280)),
+            listeningFrame = 130,
+        )
+        val cut = TimelineEditor.remove(state, 100, 240)
+        assertEquals(listOf(TimelineSpan("a", 0, 50, rate = 0.5), TimelineSpan("b", 40, 100)), cut.spans)
+        assertEquals(listOf(0L, 100L), cut.sections.map { it.frame })
+        assertEquals(100L, cut.listeningFrame)
+        assertEquals(140L, cut.flags.single().frame)
+        assertTrue(cut.joins.isEmpty())
+        val empty = TimelineEditor.remove(cut, 0, cut.durationFrames)
+        assertTrue(empty.spans.isEmpty())
+        assertEquals(listOf(0L, 0L), empty.sections.map { it.frame })
+        assertEquals(0L, empty.listeningFrame)
+        assertTrue(empty.sectionPositions.isEmpty())
+    }
+
+    @Test
+    fun volumeAddsToExistingGainWithoutMovingOtherAudioOrMarkers() {
+        val state = TimelineState(
+            spans = listOf(TimelineSpan("a", 0, 100, rate = 0.5), TimelineSpan("b", 0, 100, gainDb = -2.0)),
+            sections = listOf(Section("intro", "Introduction", 0), Section("b", "Chapter", 200)),
+        )
+        val louder = TimelineEditor.gain(state, 100, 250, 6.0)
+        assertEquals(listOf(0.0, 6.0, 4.0, -2.0), louder.spans.map { it.gainDb })
+        assertEquals(state.durationFrames, louder.durationFrames)
+        assertEquals(state.sections, louder.sections)
+        assertEquals(state, TimelineEditor.gain(louder, 100, 250, -6.0))
+    }
+
     private fun seconds(value: Int) = value * SAMPLE_RATE.toLong()
 }

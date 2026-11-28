@@ -139,6 +139,9 @@ internal class RecordingOverlay(
         private val section = button(CaptureCommand.NewSection)
         private val pause = button(CaptureCommand.PauseResume)
         private val finish = button(CaptureCommand.Finish)
+        private val discard = button(CaptureCommand.Cancel).apply {
+            show(R.drawable.ic_delete_project, "Discard sample", CORAL)
+        }
         private var latest: CaptureState? = null
         private var confirmation: Section? = null
         private val clearConfirmation = Runnable {
@@ -168,6 +171,7 @@ internal class RecordingOverlay(
             addView(section, dp(48), dp(48))
             addView(pause, dp(48), dp(48))
             addView(finish, dp(48), dp(48))
+            addView(discard, dp(48), dp(48))
             minimumHeight = dp(48)
             ViewCompat.addAccessibilityAction(status, "Move to other side") { _, _ ->
                 val right = availableArea(this).width() - width
@@ -212,14 +216,17 @@ internal class RecordingOverlay(
         private fun render(capture: CaptureState) {
             val paused = capture.phase == CapturePhase.Paused
             val saving = capture.phase == CapturePhase.Saving
+            val timedSample = capture.mode == CaptureMode.RoomTone()
             val marker = confirmation
             val state = when {
                 marker != null -> "${marker.title} added"
                 saving -> "Saving"
                 paused -> "Paused"
+                timedSample -> "Room sound"
                 else -> "Recording"
             }
-            val timestamp = elapsed(marker?.frame ?: capture.capturedFrames)
+            val timestamp = if (timedSample) "${elapsed(capture.capturedFrames)} / ${elapsed(RecordingService.BACKGROUND_SAMPLE_FRAMES)}"
+                else elapsed(marker?.frame ?: capture.capturedFrames)
             if (caption.text != state) caption.text = state
             if (time.text != timestamp) time.text = timestamp
             val tone = when {
@@ -230,8 +237,9 @@ internal class RecordingOverlay(
             caption.setTextColor(tone)
             status.contentDescription = "$state, $timestamp. Drag to move"
             section.visibility = if (capture.mode == CaptureMode.Append && !saving) VISIBLE else GONE
-            pause.visibility = if (saving) GONE else VISIBLE
-            finish.visibility = if (saving) GONE else VISIBLE
+            pause.visibility = if (!saving && (!timedSample || paused)) VISIBLE else GONE
+            finish.visibility = if (!saving && !timedSample) VISIBLE else GONE
+            discard.visibility = if (!saving && timedSample) VISIBLE else GONE
             section.show(if (marker == null) R.drawable.overlay_section else R.drawable.overlay_check, "New section",
                 if (marker == null) PAPER else CONFIRMED)
             pause.show(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause, if (paused) "Resume" else "Pause")

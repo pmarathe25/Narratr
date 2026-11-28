@@ -29,6 +29,21 @@ object TimelineEditor {
         }
     }
 
+    fun gain(timeline: TimelineState, start: Long, end: Long, adjustmentDb: Double): TimelineState {
+        requireRange(timeline, start, end)
+        require(adjustmentDb in -12.0..12.0) { "Choose a gain adjustment between −12 and +12 dB" }
+        if (adjustmentDb == 0.0) return timeline
+        val layout = TimelineLayout(timeline.spans)
+        val from = layout.snapToSourceFrame(start)
+        val to = layout.snapToSourceFrame(end)
+        require(from < to) { "Select a range containing source audio" }
+        val spans = layout.splitAt(from, to).map { piece ->
+            if (piece.start >= from && piece.end <= to) piece.span.copy(gainDb = piece.span.gainDb + adjustmentDb)
+            else piece.span
+        }
+        return timeline.copy(spans = spans.coalesced())
+    }
+
     fun retake(
         timeline: TimelineState,
         start: Long,
@@ -36,9 +51,18 @@ object TimelineEditor {
         replacement: TimelineSpan,
         fadeFrames: Long = DEFAULT_FADE_FRAMES,
     ): TimelineState {
-        requireRange(timeline, start, end)
         require(replacement.rate == 1.0) { "A retake starts at its recorded pace" }
         require(fadeFrames >= 0L) { "Invalid crossfade length" }
+        return splice(timeline, start, end, replacement, fadeFrames)
+    }
+
+    fun remove(timeline: TimelineState, start: Long, end: Long): TimelineState =
+        splice(timeline, start, end, replacement = null, fadeFrames = 0L)
+
+    private fun splice(
+        timeline: TimelineState, start: Long, end: Long, replacement: TimelineSpan?, fadeFrames: Long,
+    ): TimelineState {
+        requireRange(timeline, start, end)
         val before = TimelineLayout(timeline.spans)
         val cutStart = before.snapToSourceFrame(start)
         val cutEnd = before.snapToSourceFrame(end)
@@ -46,24 +70,28 @@ object TimelineEditor {
 
         val pieces = before.splitAt(cutStart, cutEnd)
         val spans = pieces.filter { it.end <= cutStart }.map { it.span } +
-            replacement + pieces.filter { it.start >= cutEnd }.map { it.span }
+            listOfNotNull(replacement) + pieces.filter { it.start >= cutEnd }.map { it.span }
         val after = TimelineLayout(spans)
-        val replacementEnd = Math.addExact(cutStart, replacement.frameCount)
+        val inserted = replacement?.frameCount ?: 0L
+        val replacementEnd = Math.addExact(cutStart, inserted)
         val delta = replacementEnd - cutEnd
         val joins = timeline.joins
             .filter { it.frame < cutStart || it.frame > cutEnd }
             .map { if (it.frame > cutEnd) it.copy(frame = it.frame + delta) else it }
             .toMutableList()
-        if (cutStart > 0) joins += TimelineJoin(cutStart, fadeFrames)
-        if (replacementEnd < after.duration) joins += TimelineJoin(replacementEnd, fadeFrames)
+        if (replacement != null) {
+            if (cutStart > 0) joins += TimelineJoin(cutStart, fadeFrames)
+            if (replacementEnd < after.duration) joins += TimelineJoin(replacementEnd, fadeFrames)
+        }
 
         return remap(timeline, before, after, joins) { frame, anchor ->
             when {
                 frame < cutStart -> LocatedFrame(frame, anchor)
+                frame == cutEnd && replacement == null -> LocatedFrame(cutStart, after.anchorAt(cutStart))
                 frame >= cutEnd -> LocatedFrame(frame + delta, anchor)
                 else -> {
                     val newFrame = cutStart + proportionalFrame(
-                        frame - cutStart, replacement.frameCount, cutEnd - cutStart,
+                        frame - cutStart, inserted, cutEnd - cutStart,
                     )
                     LocatedFrame(newFrame, after.anchorAt(newFrame))
                 }

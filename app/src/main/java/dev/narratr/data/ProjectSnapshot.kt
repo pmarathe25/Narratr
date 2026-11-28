@@ -94,13 +94,13 @@ data class TimelineJoin(val frame: Long, val fadeFrames: Long) {
 }
 
 @Serializable
-data class Section(val id: String, val title: String, val frame: Long)
+data class Section(val id: String, val title: String, val frame: Long, val cleanup: CleanupSettings? = null)
 
 @Serializable
 data class ReviewFlag(val id: String, val label: String, val frame: Long)
 
 @Serializable
-data class CleanupSettings(val rumbleHz: Double = 0.0, val noiseReduction: Double = 0.0) {
+data class CleanupSettings(val rumbleHz: Double = 0.0, val noiseReduction: Double = 0.0, val automatic: Boolean = false) {
     init {
         require(rumbleHz >= 0.0 && rumbleHz < SAMPLE_RATE / 2.0) { "Invalid rumble frequency" }
         require(noiseReduction in 0.0..1.0) { "Noise reduction must be between zero and one" }
@@ -126,7 +126,12 @@ data class TimelineState(
     val sectionPositions: Map<String, SourcePosition> = emptyMap(),
     val flagPositions: Map<String, SourcePosition> = emptyMap(),
     val listeningPosition: SourcePosition? = null,
+    val normalizationLufs: Double? = -19.0,
 ) {
+    init {
+        require(normalizationLufs == null || normalizationLufs in -24.0..-14.0) { "Invalid normalization target" }
+    }
+
     val durationFrames: Long
         get() = spans.fold(0L) { frames, span -> Math.addExact(frames, span.frameCount) }
 }
@@ -143,6 +148,19 @@ data class ProjectSnapshot(
     val undo: List<TimelineState> = emptyList(),
     val pendingSections: List<PendingTakeSection> = emptyList(),
     val recordedSectionIds: Set<String> = emptySet(),
+    val redo: List<TimelineState> = emptyList(),
 ) {
     val durationFrames: Long get() = timeline.durationFrames
+}
+
+internal val ProjectSnapshot.revisions: Sequence<TimelineState>
+    get() = sequenceOf(timeline) + undo.asSequence() + redo.asSequence()
+
+internal fun TimelineState.withCleanup(settings: CleanupSettings, sectionId: String?): TimelineState {
+    if (sectionId == null) return copy(cleanup = settings, sections = sections.map { it.copy(cleanup = null) })
+    require(sections.any { it.id == sectionId }) { "Section no longer exists" }
+    val sectionSettings = settings.takeUnless { it == cleanup }
+    return copy(sections = sections.map { section ->
+        if (section.id == sectionId) section.copy(cleanup = sectionSettings) else section
+    })
 }

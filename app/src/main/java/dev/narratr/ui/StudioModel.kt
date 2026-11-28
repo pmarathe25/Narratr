@@ -2,6 +2,7 @@ package dev.narratr.ui
 
 import android.app.Application
 import android.net.Uri
+import dev.narratr.recording.RecordingService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.narratr.audio.AudioRenderer
@@ -13,6 +14,7 @@ import dev.narratr.export.ExportDestination
 import dev.narratr.export.ExportSection
 import dev.narratr.export.Mp3Exporter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -39,6 +42,8 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     val notice = mutableNotice.asStateFlow()
     private val mutableExport = MutableStateFlow<ExportStatus?>(null)
     val exporting = mutableExport.asStateFlow()
+    private val mutableLastExports = MutableStateFlow<Map<String, List<Uri>>>(emptyMap())
+    val lastExports = mutableLastExports.asStateFlow()
     private var exportJob: Job? = null
     private var pendingExport: ProjectSnapshot? = null
 
@@ -46,6 +51,25 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         if (id == selectedProject.value) return
         stopPlayback()
         selectedProject.value = id
+    }
+
+    private val preferences = app.getSharedPreferences("recording_settings", android.content.Context.MODE_PRIVATE)
+    private val mutablePrompt = MutableStateFlow(preferences.getBoolean("prompt_for_room_tone", true))
+    val promptForRoomTone = mutablePrompt.asStateFlow()
+
+    fun setPromptForRoomTone(enabled: Boolean) {
+        preferences.edit().putBoolean("prompt_for_room_tone", enabled).apply()
+        mutablePrompt.value = enabled
+    }
+
+    fun deleteProject(id: String) = action {
+        val capture = RecordingService.state.value
+        check(!(capture.isActive && capture.projectId == id)) { "Finish recording before deleting this project." }
+        check(exporting.value?.projectId != id) { "Finish exporting before deleting this project." }
+        repository.deleteProject(id)
+        clearRetakeRanges(getApplication<Application>(), id)
+        mutableLastExports.update { it - id }
+        if (selectedProject.value == id) open(null)
     }
 
     fun create(title: String) = action {
@@ -139,11 +163,17 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun export(book: ProjectSnapshot, destination: ExportDestination) {
-        if (exportJob?.isCompleted == false) return
+        check(exporting.value == null) { "An export is already in progress." }
         stopPlayback()
         val totalFrames = book.durationFrames
-        mutableExport.value = ExportStatus("Measuring loudness", null)
-        exportJob = viewModelScope.launch {
+        mutableExport.value = ExportStatus(book.id, book.title,
+            if (book.timeline.normalizationLufs == null) "Encoding MP3" else "Measuring loudness", null)
+        fun progress(fraction: Float) {
+            mutableExport.update { status ->
+                if (status == null || status.canceling) status else status.copy(label = "Encoding MP3", fraction = fraction)
+            }
+        }
+        exportJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val context = getApplication<Application>()
                 val files: List<Uri> = Mp3Exporter(context).export(
@@ -158,20 +188,22 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
                         val reportInterval = maxOf(SAMPLE_RATE / 5L, totalFrames / 200)
                         renderer.renderMastered(
                             book, checkActive = { scope.ensureActive() },
-                            onMeasured = { mutableExport.value = ExportStatus("Encoding MP3", 0f) },
+                            onMeasured = { progress(0f) },
                         ) { data, count ->
                             emit(data, count)
                             encoded += count
                             if (encoded - lastReported >= reportInterval || encoded == totalFrames) {
                                 lastReported = encoded
-                                mutableExport.value = ExportStatus("Encoding MP3", (encoded.toDouble() / totalFrames).toFloat())
+                                progress((encoded.toDouble() / totalFrames).toFloat())
                             }
                         }
                     }
                 }
-                report(if (files.size == 1) "Exported one MP3." else "Exported ${files.size} MP3 files.")
+                mutableLastExports.update { it + (book.id to files) }
+                val count = if (files.size == 1) "one MP3" else "${files.size} MP3 files"
+                report("Exported ${book.title} to $count.")
             } catch (_: CancellationException) {
-                report("Export canceled.")
+                report("Canceled the export of ${book.title}.")
             } catch (failure: Exception) {
                 report(failure.message ?: "Export could not finish.")
             } finally {
@@ -181,6 +213,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelExport() {
+        mutableExport.update { it?.copy(label = "Canceling export…", fraction = null, canceling = true) }
         exportJob?.cancel()
     }
 
@@ -190,4 +223,10 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
 }
 
 internal data class PlaybackStatus(val projectId: String, val frame: Long, val preview: Boolean)
-internal data class ExportStatus(val label: String, val fraction: Float?)
+internal data class ExportStatus(
+    val projectId: String,
+    val projectTitle: String,
+    val label: String,
+    val fraction: Float?,
+    val canceling: Boolean = false,
+)

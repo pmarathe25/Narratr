@@ -14,12 +14,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class ProjectRepositoryTest {
     @Test
-    fun legacyDatabaseKeepsSnapshotPartsThroughBothMigrations() = runBlocking {
+    fun legacyDatabaseKeepsSnapshotPartsThroughMigrations() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "migration-${UUID.randomUUID()}.db"
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { database ->
@@ -35,7 +36,7 @@ class ProjectRepositoryTest {
             database.version = 1
         }
         val database = Room.databaseBuilder(context, ProjectDatabase::class.java, name)
-            .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION)
+            .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION, PROJECT_DELETION_MIGRATION)
             .build()
         try {
             val dao = database.projects()
@@ -57,7 +58,7 @@ class ProjectRepositoryTest {
     }
 
     @Test
-    fun snapshotSpanningMultipleCursorWindowsCanShrinkAfterUndo() = runBlocking {
+    fun snapshotSpanningMultipleCursorWindowsKeepsRedoAfterReopening() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
         try {
@@ -68,7 +69,10 @@ class ProjectRepositoryTest {
             val reader = ProjectRepository(context, database)
             assertEquals(edited, reader.getProject(original.id))
             repository.undo(original.id)
-            assertEquals(original, reader.getProject(original.id))
+            assertEquals(original.copy(redo = listOf(edited.timeline)), reader.getProject(original.id))
+            assertEquals(edited, reader.redo(original.id))
+            reader.undo(original.id)
+            assertTrue(reader.addFlag(original.id, "Another edit", 0).redo.isEmpty())
         } finally {
             database.close()
         }
@@ -110,6 +114,55 @@ class ProjectRepositoryTest {
             assertEquals("original", undone.timeline.listeningPosition?.takeId)
             assertTrue(dao.playheads(id).isEmpty())
             assertEquals(undone, ProjectRepository(context, database).getProject(id))
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun deletingOneCopyPreservesSharedAudioUntilTheLastProjectIsDeleted() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        val take = UUID.randomUUID().toString()
+        val path = "recordings/$take/000000000000.pcm"
+        val file = File(context.filesDir, path)
+        try {
+            file.parentFile!!.mkdirs()
+            file.writeBytes(ByteArray(40))
+            val repository = ProjectRepository(context, database)
+            val project = repository.createProject("First")
+            repository.beginTake(project.id, take, TakeKind.RECORDING)
+            val complete = repository.commitTake(project.id, take, listOf(PcmChunk(path, 20)), emptyList())
+            val copy = repository.restoreProject(complete, "Second")
+            repository.deleteProject(project.id)
+            assertNull(repository.getProject(project.id))
+            assertTrue(file.isFile)
+            assertEquals(listOf(copy.id), repository.observeProjectSummaries().first().map { it.id })
+            repository.deleteProject(copy.id)
+            assertTrue(!file.exists())
+        } finally {
+            file.delete()
+            file.parentFile?.delete()
+            database.close()
+        }
+    }
+
+    @Test
+    fun preRecordingSampleIsLinkedOnlyToItsTakeAndAddsNoBookTime() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        try {
+            val repository = ProjectRepository(context, database)
+            val id = repository.createProject("Samples").id
+            repository.beginTake(id, "tone", TakeKind.ROOM_TONE)
+            val sampled = repository.commitTake(id, "tone", listOf(PcmChunk("sample.pcm", 144000)), emptyList())
+            assertEquals(0L, sampled.durationFrames)
+            repository.beginTake(id, "voice", TakeKind.RECORDING, "tone")
+            val first = repository.commitTake(id, "voice", listOf(PcmChunk("voice.pcm", 200)), emptyList())
+            assertEquals("tone", first.takes.last().roomToneTakeId)
+            assertEquals(200L, first.durationFrames)
+            val next = repository.beginTake(id, "next", TakeKind.RECORDING)
+            assertNull(next.takes.last().roomToneTakeId)
         } finally {
             database.close()
         }

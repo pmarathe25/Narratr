@@ -8,7 +8,6 @@ import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sin
 
-private const val TARGET_LUFS = -19.0
 private const val CEILING_DBTP = -2.0
 internal const val LIMIT_BLOCK = SAMPLE_RATE / 50
 
@@ -23,7 +22,7 @@ data class MasteringProfile internal constructor(
     internal val correction: Float,
 )
 
-internal fun measureMastering(render: ((FloatArray, Int) -> Unit) -> Unit): MasteringProfile {
+internal fun measureMastering(targetLufs: Double = -19.0, render: ((FloatArray, Int) -> Unit) -> Unit): MasteringProfile {
     val original = measure(render)
     val ceiling = amplitude(CEILING_DBTP - 0.02)
     if (!original.lufs.isFinite()) {
@@ -32,14 +31,14 @@ internal fun measureMastering(render: ((FloatArray, Int) -> Unit) -> Unit): Mast
             original.lufs, original.lufs, decibels(original.peak * gain), gain.toFloat(), false, 1f,
         )
     }
-    var gainDb = TARGET_LUFS - original.lufs
+    var gainDb = targetLufs - original.lufs
     val initialGain = amplitude(gainDb)
     if (original.peak * initialGain <= ceiling) {
         return MasteringProfile(
-            original.lufs, TARGET_LUFS, decibels(original.peak * initialGain), initialGain.toFloat(), false, 1f,
+            original.lufs, targetLufs, decibels(original.peak * initialGain), initialGain.toFloat(), false, 1f,
         )
     }
-    var profile = MasteringProfile(original.lufs, TARGET_LUFS, CEILING_DBTP, initialGain.toFloat(), true, 1f)
+    var profile = MasteringProfile(original.lufs, targetLufs, CEILING_DBTP, initialGain.toFloat(), true, 1f)
     // Measure the time-varying limiter and compensate if limiting moves integrated loudness.
     // The final constant correction covers intersample peaks after changing limiter gain.
     for (attempt in 0..1) {
@@ -55,8 +54,8 @@ internal fun measureMastering(render: ((FloatArray, Int) -> Unit) -> Unit): Mast
             outputPeakDbtp = decibels(limited.peak * correction),
             correction = correction.toFloat(),
         )
-        if (!outputLufs.isFinite() || abs(TARGET_LUFS - outputLufs) <= 0.15 || attempt == 1) break
-        gainDb += (TARGET_LUFS - outputLufs).coerceIn(-6.0, 6.0)
+        if (!outputLufs.isFinite() || abs(targetLufs - outputLufs) <= 0.15 || attempt == 1) break
+        gainDb += (targetLufs - outputLufs).coerceIn(-6.0, 6.0)
         profile = profile.copy(gain = amplitude(gainDb).toFloat(), correction = 1f)
     }
     return profile

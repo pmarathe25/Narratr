@@ -48,6 +48,41 @@ class WaveformGestureTest {
         compose.onNodeWithText("Back to live").assertExists()
     }
 
+    @Test fun rulerSelectsInEitherDirectionWithoutSeekingOrHolding() {
+        val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
+        val window = WaveWindow(SAMPLE_RATE * 2L, SAMPLE_RATE * 8L)
+        var selected by mutableStateOf<Selection?>(null)
+        compose.setContent {
+            Column {
+                Waveform(ProjectSnapshot("p", "Passage"), remember { WaveformCache(AudioRenderer(files)) },
+                    window, window.end, 0, null, emptyList(), false, selected,
+                    { error("Unexpected scrub") }, { error("Unexpected seek") }, {}, { selected = it })
+            }
+        }
+        val ruler = compose.onNodeWithContentDescription("Timeline ruler")
+        for ((from, to) in listOf(.25f to .75f, .75f to .25f)) {
+            compose.runOnIdle { selected = null }
+            ruler.performTouchInput {
+                down(Offset(width * from, centerY))
+                moveTo(Offset(width * to, centerY))
+                up()
+            }
+            compose.runOnIdle { assertEquals(Selection(window.frame(.25f), window.frame(.75f)), selected) }
+        }
+        ruler.performTouchInput {
+            down(Offset(width * .75f + 1f, centerY))
+            moveTo(Offset(width * .875f, centerY))
+            up()
+        }
+        compose.runOnIdle { assertEquals(Selection(window.frame(.25f), window.frame(.875f)), selected) }
+        ruler.performTouchInput {
+            down(Offset(width * .25f - 1f, centerY))
+            moveTo(Offset(width * .125f, centerY))
+            up()
+        }
+        compose.runOnIdle { assertEquals(Selection(window.frame(.125f), window.frame(.875f)), selected) }
+    }
+
     @Test fun pinchStaysAnchoredAcrossMovesAndScrubCommitsOnLift() {
         val book = ProjectSnapshot("book", "Book")
         val capture = CaptureState(book.id, "take", CaptureMode.Append, CapturePhase.Recording,

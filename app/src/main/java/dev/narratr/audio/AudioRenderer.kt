@@ -2,6 +2,7 @@ package dev.narratr.audio
 
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
+import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourceTake
@@ -51,7 +52,7 @@ class AudioRenderer(private val filesDir: File) {
         emit: (ShortArray, Int) -> Unit,
     ) {
         RenderSession(filesDir, book, true, checkActive).use { session ->
-            val profile = session.scanMastering()
+            val profile = book.timeline.normalizationLufs?.let { session.scanMastering() }
             onMeasured()
             session.renderPcm(0, book.durationFrames, profile, emit)
         }
@@ -75,6 +76,7 @@ class AudioRenderer(private val filesDir: File) {
             session.render((start - context).coerceAtLeast(0), start, surroundings::accept)
             session.render(endExclusive, endExclusive + minOf(context, book.durationFrames - endExclusive), surroundings::accept)
             val excerpt = 15L * SAMPLE_RATE
+            session.useSectionAt(start)
             session.source(retake, 0, minOf(retake.frameCount, excerpt), replacement::accept)
             if (retake.frameCount > excerpt) {
                 session.source(retake, maxOf(excerpt, retake.frameCount - excerpt), retake.frameCount, replacement::accept)
@@ -91,11 +93,16 @@ class AudioRenderer(private val filesDir: File) {
 private class RenderSession(
     filesDir: File,
     book: ProjectSnapshot,
-    cleaned: Boolean,
+    private val cleaned: Boolean,
     private val checkActive: () -> Unit,
 ) : AutoCloseable {
     private val files = PcmFiles(filesDir, book.takes)
-    private val cleanup = book.timeline.cleanup.takeIf { cleaned && (it.rumbleHz > 0 || it.noiseReduction > 0) }
+    private val timeline = book.timeline
+    private val sectionBoundaries = if (cleaned && timeline.sections.any { it.cleanup != null })
+        timeline.sections.map { it.frame }.toLongArray() else LongArray(0)
+    private var cleanup = effectiveCleanup(timeline.cleanup)
+    private fun effectiveCleanup(settings: CleanupSettings) =
+        settings.takeIf { cleaned && (it.automatic || it.rumbleHz > 0 || it.noiseReduction > 0) }
     private val roomProfiles = mutableMapOf<String, DoubleArray?>()
     private val automaticProfiles = mutableMapOf<String, DoubleArray?>()
     private val spans = book.timeline.spans
@@ -123,7 +130,7 @@ private class RenderSession(
     private var tempo: Tempo? = null
     private var tempoSpan = -1
 
-    fun scanMastering(): MasteringProfile = measureMastering { emit -> render(0, duration, emit) }
+    fun scanMastering(): MasteringProfile = measureMastering(timeline.normalizationLufs ?: -19.0) { emit -> render(0, duration, emit) }
 
     fun renderPcm(start: Long, end: Long, mastering: MasteringProfile?, emit: (ShortArray, Int) -> Unit) {
         val buffer by lazy(LazyThreadSafetyMode.NONE) { ShortArray(AUDIO_BLOCK) }
@@ -155,6 +162,38 @@ private class RenderSession(
     }
 
     fun render(start: Long, end: Long, emit: (FloatArray, Int) -> Unit, raw: ((ShortArray, Int) -> Unit)? = null) {
+        var cursor = start
+        while (cursor < end) {
+            val section = sectionIndex(cursor)
+            useSection(section)
+            val stop = minOf(end, sectionBoundaries.getOrNull(section + 1) ?: end)
+            renderSection(cursor, stop, emit, raw)
+            cursor = stop
+        }
+    }
+
+    private fun sectionIndex(frame: Long): Int {
+        var low = 0
+        var high = sectionBoundaries.size
+        while (low < high) {
+            val mid = low + (high - low) / 2
+            if (sectionBoundaries[mid] <= frame) low = mid + 1 else high = mid
+        }
+        return low - 1
+    }
+
+    fun useSectionAt(frame: Long) = useSection(sectionIndex(frame))
+
+    private fun useSection(index: Int) {
+        val next = effectiveCleanup(timeline.sections.getOrNull(index)?.cleanup ?: timeline.cleanup)
+        if (next == cleanup) return
+        cleanup = next
+        roomProfiles.clear()
+        automaticProfiles.clear()
+        tempoSpan = -1
+    }
+
+    private fun renderSection(start: Long, end: Long, emit: (FloatArray, Int) -> Unit, raw: ((ShortArray, Int) -> Unit)?) {
         var cursor = start
         var index = firstJoinAfter(start)
         while (cursor < end && index < joins.size) {
@@ -240,29 +279,36 @@ private class RenderSession(
 
     private fun noiseProfile(take: SourceTake): DoubleArray? {
         val settings = cleanup ?: return null
-        if (settings.noiseReduction == 0.0) return null
+        if (!settings.automatic && settings.noiseReduction == 0.0) return null
         val roomToneId = take.roomToneTakeId
         if (roomToneId != null) {
             if (roomToneId in roomProfiles) return roomProfiles[roomToneId]
             val tone = files[roomToneId]
             val end = minOf(tone.frameCount, 15L * SAMPLE_RATE)
-            return measureNoise(tone, 0, end, settings.rumbleHz).also { roomProfiles[roomToneId] = it }
+            // A chair movement or a tap during the sample should not set the level for a whole take.
+            val profile = if (settings.automatic) quietProfile(tone, end, settings.rumbleHz, percentile = 0.5)
+                else measureNoise(tone, 0, end, settings.rumbleHz)
+            roomProfiles[roomToneId] = profile
+            return profile
         }
         if (take.id in automaticProfiles) return automaticProfiles[take.id]
-        val frameCount = take.frameCount
-        val sampleFrames = SAMPLE_RATE / 20L
-        val lastSample = (frameCount - sampleFrames).coerceAtLeast(0)
-        val starts = (0..15).map { lastSample / 15 * it }.distinct()
-        val measurements = starts.mapNotNull { start ->
-            measureNoise(take, start, start + minOf(sampleFrames, frameCount - start), settings.rumbleHz)
-        }
-        // Use quiet excerpts to estimate a floor, with a cap to protect continuous speech.
+        // Cap the estimate when there is no room sample to protect takes containing continuous speech.
         val ceilings = doubleArrayOf(0.013, 0.009, 0.006)
-        val profile = if (measurements.isEmpty()) null else DoubleArray(3) { band ->
-            measurements.map { it[band] }.sorted()[measurements.size / 5].coerceAtMost(ceilings[band])
+        val profile = quietProfile(take, take.frameCount, settings.rumbleHz, percentile = 0.2)?.also { floor ->
+            for (band in floor.indices) floor[band] = floor[band].coerceAtMost(ceilings[band])
         }
         automaticProfiles[take.id] = profile
         return profile
+    }
+
+    private fun quietProfile(take: SourceTake, duration: Long, rumbleHz: Double, percentile: Double): DoubleArray? {
+        val sampleFrames = minOf(SAMPLE_RATE / 20L, duration)
+        val last = duration - sampleFrames
+        val starts = (0..15).map { last / 15 * it }.distinct()
+        val measurements = starts.mapNotNull { measureNoise(take, it, it + sampleFrames, rumbleHz) }
+        if (measurements.isEmpty()) return null
+        val rank = (measurements.size * percentile).toInt()
+        return DoubleArray(3) { band -> measurements.map { it[band] }.sorted()[rank] }
     }
 
     private fun measureNoise(take: SourceTake, start: Long, end: Long, rumbleHz: Double): DoubleArray? {

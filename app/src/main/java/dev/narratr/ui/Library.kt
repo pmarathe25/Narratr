@@ -1,5 +1,7 @@
 package dev.narratr.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -24,12 +26,18 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,19 +54,36 @@ import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun Library(
     books: List<ProjectSummary>?,
     capture: CaptureState,
+    exportingId: String?,
+    onDelete: (String) -> Unit,
+    onSettings: () -> Unit,
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
     onDrive: () -> Unit,
 ) {
+    var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val activeId = capture.projectId.takeIf { capture.isActive }
+    val interrupted = capture.mode == CaptureMode.Append && capture.phase == CapturePhase.Interrupted
+    val featuredId = activeId ?: capture.projectId.takeIf { interrupted }
+    val ordered = remember(books, featuredId) { books.orEmpty().sortedBy { it.id != featuredId } }
+    books?.find { it.id == deletingId && it.id != activeId && it.id != exportingId }?.let { book ->
+        ConfirmDialog("Delete audiobook?", "Delete “${book.title}” and its recordings from this device? This cannot be undone.",
+            "Delete", { deletingId = null }) {
+            deletingId = null
+            onDelete(book.id)
+        }
+    }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 20.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(R.drawable.ic_narratr), null, Modifier.size(30.dp), tint = Color.Unspecified)
             Spacer(Modifier.width(9.dp))
             Text("Narratr", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = Paper)
+            TextButton(onClick = onSettings) { Text("Settings") }
             TextButton(onClick = onDrive) { Text("Drive backups") }
         }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
@@ -74,36 +99,59 @@ internal fun Library(
                         Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = Muted)
                 }
             }
-            itemsIndexed(books.orEmpty(), key = { _, book -> book.id }) { index, book ->
+            itemsIndexed(ordered, key = { _, book -> book.id }) { index, book ->
                 val recent = index == 0
-                Surface(onClick = { onOpen(book.id) }, shape = RoundedCornerShape(if (recent) 20.dp else 10.dp),
+                val live = capture.takeIf { it.projectId == book.id && it.isActive }
+                val wasInterrupted = interrupted && capture.projectId == book.id
+                val canDelete = live == null && book.id != exportingId
+                Surface(shape = RoundedCornerShape(if (recent) 20.dp else 10.dp),
                     color = if (recent) Panel else Background, modifier = Modifier.fillMaxWidth()) {
-                    Row(Modifier.padding(horizontal = if (recent) 14.dp else 4.dp,
-                        vertical = if (recent) 16.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        BookCover(book.id, Modifier.width(if (recent) 86.dp else 50.dp).aspectRatio(.72f))
-                        Column(Modifier.weight(1f).padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (recent) Text("Latest project", style = MaterialTheme.typography.labelMedium, color = Accent)
-                            Text(book.title, style = if (recent) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleMedium,
-                                maxLines = 3, overflow = TextOverflow.Ellipsis, color = Paper)
-                            val live = capture.takeIf { it.projectId == book.id && it.mode == CaptureMode.Append && it.isActive }
-                            val summary = if (live != null) {
-                                val phase = when (live.phase) {
-                                    CapturePhase.Paused -> "Paused"
-                                    CapturePhase.Saving -> "Saving"
-                                    CapturePhase.Starting -> "Starting"
-                                    else -> "Recording"
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f).combinedClickable(
+                            onClick = { onOpen(book.id) },
+                            onClickLabel = if (live != null) "Return to recording" else "Open audiobook",
+                            onLongClickLabel = "Delete project",
+                            onLongClick = if (canDelete) ({ deletingId = book.id }) else null,
+                        ).padding(horizontal = if (recent) 14.dp else 4.dp,
+                            vertical = if (recent) 16.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            BookCover(book.id, Modifier.width(if (recent) 86.dp else 50.dp).aspectRatio(.72f))
+                            Column(Modifier.weight(1f).padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (recent) Text(when {
+                                    live != null -> "Return to recording"
+                                    wasInterrupted -> "Recording interrupted"
+                                    else -> "Latest project"
+                                }, style = MaterialTheme.typography.labelMedium, color = if (wasInterrupted) RecordingRed else Accent)
+                                Text(book.title, style = if (recent) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleMedium,
+                                    maxLines = 3, overflow = TextOverflow.Ellipsis, color = Paper)
+                                val summary = if (live != null) {
+                                    val subject = when (live.mode) {
+                                        is CaptureMode.RoomTone -> "Background sample"
+                                        CaptureMode.Retake -> "Replacement"
+                                        else -> "Narration"
+                                    }
+                                    val phase = when (live.phase) {
+                                        CapturePhase.Paused -> "paused"
+                                        CapturePhase.Saving -> "saving"
+                                        CapturePhase.Starting -> "starting"
+                                        else -> "recording"
+                                    }
+                                    "$subject $phase  ·  ${clock(live.capturedFrames)}"
+                                } else if (book.id == exportingId) {
+                                    "Exporting MP3"
+                                } else {
+                                    val count = book.sectionCount
+                                    "${clock(book.durationFrames)}  ·  $count ${if (count == 1) "section" else "sections"}"
                                 }
-                                "$phase  ·  ${clock(maxOf(book.durationFrames, live.positionFrames))}"
-                            } else {
-                                val count = book.sectionCount
-                                "${clock(book.durationFrames)}  ·  $count ${if (count == 1) "section" else "sections"}"
+                                Text(summary, color = if (live != null) RecordingRed else Muted, style = MaterialTheme.typography.bodyMedium)
                             }
-                            Text(summary, color = if (live != null) RecordingRed else Muted, style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (canDelete) IconButton(onClick = { deletingId = book.id }) {
+                            Icon(painterResource(R.drawable.ic_delete_project), "Delete ${book.title}", tint = Muted)
                         }
                     }
                 }
                 if (recent) Spacer(Modifier.height(9.dp))
-                else if (index < books.orEmpty().lastIndex) HorizontalDivider(color = FineLine)
+                else if (index < ordered.lastIndex) HorizontalDivider(color = FineLine)
             }
         }
         Button(onClick = onCreate, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp).heightIn(min = 52.dp)) {

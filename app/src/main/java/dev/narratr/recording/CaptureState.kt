@@ -5,7 +5,7 @@ import dev.narratr.data.Section
 sealed interface CaptureMode {
     data object Append : CaptureMode
     data object Retake : CaptureMode
-    data class RoomTone(val recordingTakeId: String) : CaptureMode
+    data class RoomTone(val recordingTakeId: String? = null) : CaptureMode
 }
 
 enum class CaptureCommand { PauseResume, NewSection, Finish, Cancel }
@@ -22,6 +22,7 @@ data class CaptureState(
     val message: String? = null,
     val peaks: LivePeaks? = null,
     val sections: List<Section> = emptyList(),
+    val roomToneTakeId: String? = null,
 ) {
     val positionFrames: Long get() = startFrame + capturedFrames
     val isActive: Boolean get() = when (phase) {

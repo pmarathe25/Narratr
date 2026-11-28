@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +22,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -42,11 +45,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.backup.DriveBackupDialog
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.TakeKind
@@ -58,12 +62,12 @@ import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
 
-private val CaptureRequestSaver = Saver<CaptureMode?, String>(
+internal val CaptureRequestSaver = Saver<CaptureMode?, String>(
     save = { mode ->
         when (mode) {
             CaptureMode.Append -> "append"
             CaptureMode.Retake -> "retake"
-            is CaptureMode.RoomTone -> "tone:${mode.recordingTakeId}"
+            is CaptureMode.RoomTone -> "tone:${mode.recordingTakeId.orEmpty()}"
             null -> null
         }
     },
@@ -71,7 +75,7 @@ private val CaptureRequestSaver = Saver<CaptureMode?, String>(
         when (token) {
             "append" -> CaptureMode.Append
             "retake" -> CaptureMode.Retake
-            else -> CaptureMode.RoomTone(token.substringAfter(':'))
+            else -> CaptureMode.RoomTone(token.substringAfter(':').ifEmpty { null })
         }
     },
 )
@@ -82,8 +86,9 @@ internal fun NarratrApp(model: StudioModel) {
     val notice by model.notice.collectAsStateWithLifecycle()
     val capture by RecordingService.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
-    var driveOpen by rememberSaveable { mutableStateOf(false) }
-    var newProject by rememberSaveable { mutableStateOf(false) }
+    var driveOpen by rememberSaveable(selected) { mutableStateOf(false) }
+    var settingsOpen by rememberSaveable(selected) { mutableStateOf(false) }
+    var newProject by rememberSaveable(selected) { mutableStateOf(false) }
     var exportProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     fun finishExport(destination: ExportDestination?) {
         val projectId = exportProjectId ?: return
@@ -97,7 +102,7 @@ internal fun NarratrApp(model: StudioModel) {
         finishExport(uri?.let { ExportDestination.Sections(it) })
     }
     fun chooseExport(book: ProjectSnapshot, sections: Boolean) {
-        if (exportProjectId != null) return
+        if (exportProjectId != null || model.exporting.value != null) return
         exportProjectId = book.id
         model.prepareExport(book)
         try {
@@ -123,9 +128,13 @@ internal fun NarratrApp(model: StudioModel) {
             val id = selected
             if (id == null) {
                 val books by model.library.collectAsStateWithLifecycle(initialValue = null)
+                val exporting by model.exporting.collectAsStateWithLifecycle()
                 Library(
                     books,
                     capture,
+                    exporting?.projectId,
+                    onDelete = model::deleteProject,
+                    onSettings = { settingsOpen = true },
                     onOpen = model::open,
                     onCreate = { newProject = true },
                     onDrive = { driveOpen = true },
@@ -146,6 +155,7 @@ internal fun NarratrApp(model: StudioModel) {
         }
     }
 
+    if (settingsOpen) RecordingSettings(model) { settingsOpen = false }
     if (newProject) {
         TextEntryDialog(
             title = "New audiobook",
@@ -169,7 +179,26 @@ internal fun NarratrApp(model: StudioModel) {
     }
 }
 
-internal data class CaptureLauncher(val launch: (CaptureMode) -> Unit, val pending: CaptureMode?)
+@Composable
+internal fun RecordingSettings(model: StudioModel, onDismiss: () -> Unit) {
+    val enabled by model.promptForRoomTone.collectAsStateWithLifecycle()
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Recording settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().toggleable(value = enabled, role = Role.Switch, onValueChange = model::setPromptForRoomTone),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("Ask for a background sample before recording", Modifier.weight(1f))
+                    Switch(checked = enabled, onCheckedChange = null)
+                }
+                Text("Record three seconds of room sound before each new take to match cleanup to your surroundings.", color = Muted)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } })
+}
+
+internal data class CaptureLauncher(val launch: (CaptureMode, String?, String) -> Unit, val pending: CaptureMode?)
 
 @Composable
 internal fun rememberCaptureLauncher(
@@ -177,13 +206,17 @@ internal fun rememberCaptureLauncher(
     model: StudioModel,
 ): CaptureLauncher {
     val context = LocalContext.current
+    val activity = LocalActivity.current
     var pending by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
+    var toneId by rememberSaveable { mutableStateOf<String?>(null) }
+    var takeId by rememberSaveable { mutableStateOf(java.util.UUID.randomUUID().toString()) }
+    var microphoneDenied by rememberSaveable { mutableStateOf(false) }
     var askedForNotifications by rememberSaveable { mutableStateOf(false) }
 
     fun launch(mode: CaptureMode) {
         try {
             model.stopPlayback()
-            RecordingService.start(context, projectId, mode)
+            RecordingService.start(context, projectId, mode, toneId, takeId)
         } catch (failure: Exception) {
             model.report(failure.message ?: "Recording could not start.")
         }
@@ -217,15 +250,55 @@ internal fun rememberCaptureLauncher(
 
     val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val mode = pending
-        if (granted && mode != null) withMicrophone(mode)
-        else {
-            pending = null
-            model.report("Allow microphone access to record in Narratr.")
+        if (mode != null) {
+            microphoneDenied = !granted
+            if (granted) withMicrophone(mode)
         }
     }
+    if (microphoneDenied && pending != null) {
+        val canAskAgain = activity?.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) == true
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+            val mode = pending
+            if (mode != null && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                microphoneDenied = false
+                withMicrophone(mode)
+            }
+        }
+        fun cancelRequest() {
+            microphoneDenied = false
+            pending = null
+            toneId?.let { unusedSample ->
+                model.action { RecordingService.discardDraft(context, projectId, unusedSample) }
+            }
+            toneId = null
+        }
+        AlertDialog(
+            onDismissRequest = ::cancelRequest,
+            title = { Text("Allow microphone access") },
+            text = { Text(if (canAskAgain) "Narratr needs the microphone to record this take."
+                else "In Android Settings, choose Permissions, then Microphone. Return to Narratr to continue recording.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (canAskAgain) {
+                        microphoneDenied = false
+                        microphone.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                        } catch (_: ActivityNotFoundException) {
+                            model.report("Open Narratr’s app permissions in Android Settings.")
+                        }
+                    }
+                }) { Text(if (canAskAgain) "Allow microphone" else "Open Settings") }
+            },
+            dismissButton = { TextButton(onClick = ::cancelRequest) { Text("Cancel") } },
+        )
+    }
 
-    return CaptureLauncher(launch = launch@ { mode ->
-        if (pending != null) return@launch
+    return CaptureLauncher(launch = launch@ { mode, sample, id ->
+        if (pending != null || RecordingService.state.value.isActive) return@launch
+        toneId = sample
+        takeId = id
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             withMicrophone(mode)
         } else {
@@ -254,39 +327,6 @@ internal fun rememberOpenPdf(model: StudioModel): () -> Unit {
         }
     }
     return { pdf.launch("application/pdf") }
-}
-
-@Composable
-internal fun RecordingMenuItems(
-    book: ProjectSnapshot,
-    capture: CaptureState,
-    model: StudioModel,
-    dismiss: () -> Unit,
-    openPdf: () -> Unit,
-) {
-    val context = LocalContext.current
-    var floatingEnabled by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        floatingEnabled = Settings.canDrawOverlays(context)
-    }
-    if (capture.projectId == book.id && capture.isActive && capture.mode == CaptureMode.Append) {
-        DropdownMenuItem(text = { Text("Open PDF") }, onClick = {
-            dismiss()
-            openPdf()
-        })
-    }
-    if (!floatingEnabled && (!capture.isActive || capture.mode == CaptureMode.Append)) {
-        DropdownMenuItem(text = { Text("Floating controls") }, onClick = {
-            dismiss()
-            try {
-                context.startActivity(
-                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
-                )
-            } catch (_: ActivityNotFoundException) {
-                model.report("This phone manages floating controls in Settings.")
-            }
-        })
-    }
 }
 
 @Composable

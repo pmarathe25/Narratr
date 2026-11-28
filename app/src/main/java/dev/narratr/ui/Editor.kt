@@ -1,5 +1,6 @@
 package dev.narratr.ui
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,27 +21,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.unit.sp
-import dev.narratr.R
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,7 +44,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -62,10 +54,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.unit.sp
+import dev.narratr.data.TakeKind
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.narratr.R
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.ReviewFlag
 import dev.narratr.data.Section
@@ -74,8 +76,11 @@ import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
+import java.util.UUID
 
-private enum class Tool { GoTo, Range, Tempo, Retake, Cleanup, Section, Flag, Export }
+private enum class Tool { GoTo, Range, Tempo, Volume, Retake, Cleanup, Section, Flag, Normalize, Settings, Overlay }
+
+private enum class EditorPage(val label: String) { Record("Recording"), Edit("Edit & master"), Export("Export") }
 
 private val SelectionSaver = Saver<Selection?, LongArray>(
     save = { selection -> selection?.let { longArrayOf(it.start, it.end) } },
@@ -99,7 +104,8 @@ internal fun Editor(
     }
     val live = capture.takeIf { it.projectId == id && it.isActive }
     val separateTake = live != null && live.mode != CaptureMode.Append
-    val displayBook = if (separateTake) remember(id) { ProjectSnapshot(id, book.title) } else book
+    val emptyTimeline = remember(id, book.title) { ProjectSnapshot(id, book.title) }
+    val displayBook = if (separateTake) emptyTimeline else book
     val timeline = displayBook.timeline
     val total = maxOf(remember(timeline.spans) { timeline.durationFrames }, live?.positionFrames ?: 0)
     val sections = remember(timeline.sections, live?.sections) {
@@ -108,13 +114,17 @@ internal fun Editor(
     val active by model.listening.collectAsStateWithLifecycle()
     val exporting by model.exporting.collectAsStateWithLifecycle()
     val playing = active?.takeIf { it.projectId == id && !it.preview }
+    var reviewTakeId by rememberSaveable { mutableStateOf<String?>(null) }
     var tool by rememberSaveable { mutableStateOf<Tool?>(null) }
     var sectionToEdit by remember { mutableStateOf<Section?>(null) }
+    var showFlags by rememberSaveable { mutableStateOf(false) }
+    val viewingFlags = showFlags && timeline.flags.isNotEmpty()
     var flagToRemove by remember { mutableStateOf<ReviewFlag?>(null) }
-    var selection by rememberSaveable(book.timeline.spans, stateSaver = SelectionSaver) { mutableStateOf(null) }
+    val bookDuration = remember(book.timeline.spans) { book.durationFrames }
+    var selection by rememberSaveable(id, bookDuration, stateSaver = SelectionSaver) { mutableStateOf(null) }
     var zoom by rememberSaveable { mutableLongStateOf(DEFAULT_WINDOW) }
-    var cursor by key(id, live?.takeId) { rememberSaveable(timeline.spans) { mutableStateOf<Long?>(null) } }
-    var following by key(id, live?.takeId) { rememberSaveable { mutableStateOf(true) } }
+    var cursor by rememberSaveable(id, live?.takeId, timeline.spans) { mutableStateOf<Long?>(null) }
+    var following by rememberSaveable(id, live?.takeId) { mutableStateOf(true) }
     val inspecting = live != null && !following
     val position = (if (live != null && following) total else playing?.frame ?: cursor ?: timeline.listeningFrame)
         .coerceIn(0L, total)
@@ -124,10 +134,82 @@ internal fun Editor(
         else left.coerceIn(0L, if (live == null) (total - width).coerceAtLeast(0) else total)
     val window = WaveWindow(start, width)
     val cache = remember { WaveformCache(model.renderer) }
-    val canEdit = !capture.isActive && exporting == null
+    val projectExport = exporting?.takeIf { it.projectId == id }
+    val canEdit = !capture.isActive && projectExport == null
     val (startRecording, captureRequest) = rememberCaptureLauncher(id, model)
     val openPdf = rememberOpenPdf(model)
-    var menu by remember { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf(if (projectExport != null) EditorPage.Export else EditorPage.Record) }
+    val recordingScroll = rememberLazyListState()
+    val editingScroll = rememberLazyListState()
+    val recoveredTake = remember(book.takes) {
+        book.takes.lastOrNull { it.kind == TakeKind.RECORDING && it.finished }?.takeIf { it.interrupted }?.id
+    }
+    val savedTake = capture.takeId.takeIf {
+        capture.projectId == id && capture.mode == CaptureMode.Append &&
+            capture.phase == CapturePhase.Finished && capture.capturedFrames > 0
+    } ?: recoveredTake.takeIf { !capture.isActive }
+    val reviewFrame = remember(book.timeline.spans, savedTake) {
+        savedTake?.let { takeId ->
+            var frame = 0L
+            for (span in book.timeline.spans) {
+                if (span.takeId == takeId) return@remember frame
+                frame += span.frameCount
+            }
+            null
+        }
+    }
+    val availableSections = remember(book.timeline.sections, bookDuration) {
+        book.timeline.sections.filterIndexed { i, section ->
+            section.frame < (book.timeline.sections.getOrNull(i + 1)?.frame ?: bookDuration)
+        }
+    }
+    var targetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var wholeBook by rememberSaveable { mutableStateOf(false) }
+    val target = if (wholeBook) null else availableSections.find { it.id == targetId } ?: availableSections.firstOrNull()
+    val targetEnd = target?.let { availableSections.getOrNull(availableSections.indexOf(it) + 1)?.frame } ?: bookDuration
+    val targetRange = Selection(target?.frame ?: 0, targetEnd)
+    var effectRange by rememberSaveable(stateSaver = SelectionSaver) { mutableStateOf(null) }
+    val askForSample by model.promptForRoomTone.collectAsStateWithLifecycle()
+    var preparing by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
+    var sampleId by rememberSaveable { mutableStateOf<String?>(null) }
+    var useOverlay by rememberSaveable { mutableStateOf(false) }
+    var overlayTake by rememberSaveable { mutableStateOf<String?>(null) }
+    val activity = LocalActivity.current
+    val context = LocalContext.current
+
+    fun launchTake(mode: CaptureMode, sample: String?) {
+        val takeId = UUID.randomUUID().toString()
+        if (mode == CaptureMode.Retake) selection?.let { rememberRetakeRange(context, id, takeId, book, it) }
+        if (mode == CaptureMode.Append && useOverlay) overlayTake = takeId
+        useOverlay = false
+        preparing = null
+        sampleId = null
+        startRecording(mode, sample, takeId)
+    }
+    fun requestTake(mode: CaptureMode) {
+        if (askForSample) {
+            model.stopPlayback()
+            sampleId = null
+            preparing = mode
+        } else launchTake(mode, null)
+    }
+    fun record(overlay: Boolean) {
+        selection = null
+        page = EditorPage.Record
+        useOverlay = overlay
+        requestTake(CaptureMode.Append)
+    }
+    fun discardSample() {
+        val draft = book.takes.firstOrNull { it.id == sampleId && it.finished }
+        if (draft != null) model.action { RecordingService.discardDraft(context, id, draft.id) }
+        sampleId = null
+    }
+    LaunchedEffect(live?.phase, live?.takeId, overlayTake) {
+        if (overlayTake != null && live?.takeId == overlayTake && live?.phase == CapturePhase.Recording) {
+            overlayTake = null
+            activity?.moveTaskToBack(true)
+        }
+    }
     fun scrub(frame: Long) {
         if (playing != null) model.stopPlayback(savePosition = false)
         if (live != null && following) {
@@ -141,6 +223,12 @@ internal fun Editor(
         if (reveal && frame !in start..window.end) left = (frame - width / 2).coerceAtLeast(0)
         if (live == null) model.remember(id, frame.coerceIn(0L, total))
     }
+    fun goToMarker(frame: Long) {
+        selection = null
+        seek(frame, true)
+        if (page == EditorPage.Edit) editingScroll.requestScrollToItem(if (bookDuration > 0L) 1 else 0)
+        else recordingScroll.requestScrollToItem(0)
+    }
     LaunchedEffect(playing != null) {
         if (playing != null) cursor = null
     }
@@ -151,39 +239,51 @@ internal fun Editor(
     val currentSection = sections.lastOrNull { it.frame <= position }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Audiobooks", tint = Accent) }
-            Text(book.title, Modifier.weight(1f).padding(vertical = 8.dp), color = Paper,
-                style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Box {
-                IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Project tools") }
-                DropdownMenu(menu, { menu = false }) {
-                    fun choose(next: Tool) {
-                        menu = false
-                        tool = next
-                    }
-                    if (total > 0) {
-                        MenuAction("Go to time") { choose(Tool.GoTo) }
-                        if (canEdit) {
-                            MenuAction("Set range") { choose(Tool.Range) }
-                            MenuAction("Add review flag") { choose(Tool.Flag) }
-                            MenuAction("Audio cleanup") { choose(Tool.Cleanup) }
-                            MenuAction("Export MP3") { choose(Tool.Export) }
-                        }
-                    }
-                    if (canEdit && book.undo.isNotEmpty()) MenuAction("Undo last edit") {
-                        menu = false
-                        model.stopPlayback()
-                        model.action { model.repository.undo(id) }
-                    }
-                    RecordingMenuItems(book, capture, model, { menu = false }, openPdf)
-                    MenuAction("Drive backup") {
-                        menu = false
-                        onDrive()
-                    }
-                }
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Audiobooks", tint = Accent)
+            }
+            Text(book.title, Modifier.weight(1f).padding(vertical = 8.dp), color = Paper, style = MaterialTheme.typography.titleLarge,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            IconButton(enabled = canEdit && book.undo.isNotEmpty(), onClick = {
+                model.stopPlayback()
+                model.action { model.repository.undo(id) }
+            }) { Icon(painterResource(R.drawable.ic_undo), "Undo") }
+            IconButton(enabled = canEdit && book.redo.isNotEmpty(), onClick = {
+                model.stopPlayback()
+                model.action { model.repository.redo(id) }
+            }) { Icon(painterResource(R.drawable.ic_redo), "Redo") }
+        }
+        if (capture.isActive && live == null) capture.projectId?.let { activeBook ->
+            TextButton(onClick = { model.open(activeBook) }) { Text("Return to recording in another audiobook") }
+        }
+        TabRow(selectedTabIndex = page.ordinal) {
+            EditorPage.entries.forEach { entry ->
+                Tab(selected = page == entry, onClick = {
+                    if (entry == EditorPage.Export) model.stopPlayback()
+                    page = entry
+                }, text = { Text(entry.label) })
             }
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
+        if (page == EditorPage.Export) {
+            ExportPage(Modifier.weight(1f), book, enabled = canEdit, recording = capture.isActive,
+                sectionCount = availableSections.size, model = model, onRecord = { record(false) },
+                onExport = { sectionsOnly -> onExport(book, sectionsOnly) }, onDrive = onDrive)
+        } else if (page == EditorPage.Edit && bookDuration == 0L && live == null) {
+            Column(Modifier.weight(1f).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (capture.isActive) "Recording in another audiobook" else "Record narration to begin editing.", color = Muted)
+                Button(enabled = canEdit, onClick = { record(false) }) { Text("Record narration") }
+            }
+        } else LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+            state = if (page == EditorPage.Edit) editingScroll else recordingScroll,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
+            if (page == EditorPage.Edit && bookDuration > 0L) item {
+                MasteringControls(availableSections, target, targetRange.length > 0, canEdit, book.timeline.normalizationLufs,
+                    onSelect = { targetId = it; wholeBook = it == null },
+                    onCleanup = { tool = Tool.Cleanup },
+                    onTempo = { effectRange = targetRange; tool = Tool.Tempo },
+                    onVolume = { effectRange = targetRange; tool = Tool.Volume },
+                    onNormalize = { tool = Tool.Normalize })
+            }
             item {
                 MaterialTheme(colorScheme = meterColors) {
                     Surface(shape = RoundedCornerShape(20.dp), color = MeterFace, contentColor = MeterInk) {
@@ -198,20 +298,34 @@ internal fun Editor(
                                 live != null -> "Recording"
                                 playing != null -> "Playing"
                                 total == 0L -> "Ready to record"
+                                reviewFrame != null && page == EditorPage.Record -> if (savedTake == recoveredTake) "Recovered take" else "Take saved"
                                 else -> "Playhead"
                             }
-                            Row(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                 Box(Modifier.size(8.dp).background(if (live?.phase == CapturePhase.Recording) MeterLive else MeterMuted, CircleShape))
                                 Text(status, color = MeterMuted, style = MaterialTheme.typography.labelLarge)
                                 Spacer(Modifier.weight(1f))
-                                if (inspecting) TextButton(onClick = { following = true; cursor = null }) {
+                                if (reviewFrame != null && page == EditorPage.Record && canEdit) TextButton(onClick = {
+                                    seek(reviewFrame, true)
+                                    selection = null
+                                    targetId = availableSections.lastOrNull { it.frame <= reviewFrame }?.id
+                                    wholeBook = false
+                                    editingScroll.requestScrollToItem(0)
+                                    page = EditorPage.Edit
+                                }) { Text("Review take") }
+                                if (inspecting) TextButton(modifier = Modifier.height(40.dp), onClick = { following = true; cursor = null }) {
                                     Text("Back to live")
                                 }
                             }
                             Text(clock(position, true).dropLast(2), color = MeterInk,
-                                style = MaterialTheme.typography.displaySmall.copy(fontSize = 44.sp, lineHeight = 50.sp,
-                                    fontFeatureSettings = "tnum", letterSpacing = (-2).sp),
-                                modifier = Modifier.padding(bottom = 10.dp))
+                                style = MaterialTheme.typography.displaySmall.copy(fontSize = 44.sp, lineHeight = 50.sp, fontFeatureSettings = "tnum"), modifier = Modifier.padding(bottom = 12.dp))
+                            if (canEdit && total > 0) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (selection == null) "Drag the ruler to select audio" else "Drag either end to adjust", Modifier.weight(1f), color = MeterMuted,
+                                        style = MaterialTheme.typography.bodySmall)
+                                    TextButton(onClick = { tool = Tool.Range }) { Text("Set range") }
+                                }
+                            }
                             Waveform(displayBook, cache, window, total, position, live, sections, live != null && following,
                                 selection = selection.takeUnless { separateTake },
                                 onScrub = ::scrub,
@@ -223,70 +337,104 @@ internal fun Editor(
                                     left = next.start
                                 },
                                 onSelect = if (!canEdit) null else { range ->
-                                    if (playing != null) model.stopPlayback()
+                                    if (playing != null) model.stopPlayback(savePosition = false)
+                                    cursor = range.start
                                     selection = range
                                 })
-                            if (canEdit) selection?.let {
+                            if (canEdit) selection?.let { range ->
                                 FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    TextButton(onClick = { tool = Tool.Range }) { Text("${clock(it.start)}–${clock(it.end)}") }
-                                    TextButton(onClick = { tool = Tool.Tempo }) { Text("Tempo") }
-                                    TextButton(onClick = { tool = Tool.Retake }) { Text("Retake") }
+                                    TextButton(onClick = { tool = Tool.Range }) { Text("${clock(range.start, true)}–${clock(range.end, true)}") }
+                                    TextButton(onClick = { effectRange = range; tool = Tool.Tempo }) { Text("Selection tempo") }
+                                    TextButton(onClick = { effectRange = range; tool = Tool.Volume }) { Text("Selection volume") }
+                                    TextButton(onClick = { reviewTakeId = null; tool = Tool.Retake }) { Text("Replace") }
+                                    TextButton(onClick = {
+                                        selection = null
+                                        model.stopPlayback()
+                                        model.action { model.repository.removeRange(id, range.start, range.end) }
+                                    }) { Text("Remove") }
                                     IconButton(onClick = { selection = null }) { Icon(Icons.Default.Close, "Clear range") }
                                 }
                             }
                         }
                     }
                 }
+                if (projectExport == null) SavedRetakeButton(book, capture) { range, takeId ->
+                    model.stopPlayback()
+                    selection = range
+                    reviewTakeId = takeId
+                    page = EditorPage.Edit
+                    tool = Tool.Retake
+                }
                 RecordingNotice(book, capture)
-                if (capture.isActive && live == null) Text("Recording in another audiobook", color = Muted)
-                exporting?.let { status ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CircularProgressIndicator(Modifier.size(20.dp))
-                        Text(status.label, Modifier.weight(1f))
-                        TextButton(onClick = model::cancelExport) { Text("Cancel") }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (page == EditorPage.Record) {
+                        TextButton(onClick = { tool = Tool.Settings }) { Text("Recording settings") }
+                        if (live?.mode == CaptureMode.Append) TextButton(onClick = openPdf) { Text("Open PDF") }
                     }
-                    status.fraction?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
+                    if (total > 0) TextButton(onClick = { tool = Tool.GoTo }) { Text("Go to time") }
+                    if (canEdit && total > 0) TextButton(onClick = { tool = Tool.Flag }) { Text("Add review flag") }
                 }
             }
             if (!separateTake) item {
-                Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Sections", style = MaterialTheme.typography.titleLarge)
-                    Text(sections.size.toString(), Modifier.padding(start = 8.dp), color = Muted,
-                        style = MaterialTheme.typography.labelLarge)
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (timeline.flags.isEmpty()) {
+                        Text("Sections", style = MaterialTheme.typography.titleLarge)
+                        Text(sections.size.toString(), color = Muted, style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        FilterChip(selected = !viewingFlags, onClick = { showFlags = false },
+                            label = { Text("Sections (${sections.size})") })
+                        FilterChip(selected = viewingFlags, onClick = { showFlags = true },
+                            label = { Text("Review flags (${timeline.flags.size})") })
+                    }
                     Spacer(Modifier.weight(1f))
-                    if (canEdit && total > 0) IconButton(onClick = { tool = Tool.Section }) {
-                        Icon(Icons.Default.Add, "Add section")
+                    if (canEdit && total > 0) IconButton(onClick = { tool = if (viewingFlags) Tool.Flag else Tool.Section }) {
+                        Icon(Icons.Default.Add, if (viewingFlags) "Add flag" else "Add section")
                     }
                 }
             }
-            items(if (live == null) sections else sections.asReversed(), key = { "section-${it.id}" }) { section ->
-                MarkerRow(section.title, section.frame, section.id == currentSection?.id, { seek(section.frame, true) },
-                    "Edit ${section.title}", false, if (canEdit) ({ sectionToEdit = section }) else null)
-            }
-            if (timeline.flags.isNotEmpty()) {
-                item { Text("Review flags", Modifier.padding(top = 18.dp, bottom = 4.dp), style = MaterialTheme.typography.titleLarge) }
+            if (viewingFlags) {
                 items(timeline.flags, key = { "flag-${it.id}" }) { flag ->
-                    MarkerRow(flag.label, flag.frame, false, { seek(flag.frame, true) },
-                        "Remove ${flag.label}", true, if (canEdit) ({ flagToRemove = flag }) else null)
+                    MarkerRow(flag.label, flag.frame, false, { goToMarker(flag.frame) },
+                        "Remove ${flag.label}", isFlag = true, onAction = if (canEdit) ({ flagToRemove = flag }) else null)
+                }
+            } else {
+                items(if (live == null) sections else sections.asReversed(), key = { "section-${it.id}" }) { section ->
+                    MarkerRow(section.title, section.frame, section.id == currentSection?.id, { goToMarker(section.frame) },
+                        "Edit ${section.title}", isFlag = false, onAction = if (canEdit) ({ sectionToEdit = section }) else null)
                 }
             }
         }
         HorizontalDivider(color = FineLine)
-        RecorderTransport(
+        projectExport?.let { status ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CircularProgressIndicator(Modifier.size(20.dp))
+                Text(status.label, Modifier.weight(1f))
+                TextButton(onClick = model::cancelExport, enabled = !status.canceling) { Text("Cancel") }
+            }
+            status.fraction?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
+        }
+        if (page == EditorPage.Record || live != null) RecorderTransport(
             live, inspecting = inspecting, hasAudio = total > 0, playing = playing != null, canRecord = canEdit, canPlay = !capture.isActive,
             onPlay = {
                 if (playing != null) model.stopPlayback()
                 else model.play(book, if (position == total) 0 else position, total, true, false)
             },
-            onRecord = {
-                selection = null
-                startRecording(CaptureMode.Append)
-            },
-        )
+            onRecord = { record(false) },
+            onOverlay = { tool = Tool.Overlay },
+        ) else if (page == EditorPage.Edit && total > 0) {
+            TextButton(enabled = !capture.isActive, onClick = {
+                if (playing != null) model.stopPlayback()
+                else {
+                    val range = selection ?: Selection(0, total)
+                    model.play(book, position.takeIf { it in range.start until range.end } ?: range.start, range.end, true, false)
+                }
+            }) { Text(if (playing != null) "Pause" else if (selection != null) "Play selection" else "Play") }
+        }
     }
 
     fun closeTool() {
-        if (active?.preview == true) model.stopPlayback()
+        if (model.listening.value?.preview == true) model.stopPlayback()
         tool = null
     }
 
@@ -300,19 +448,28 @@ internal fun Editor(
             selection = it
             closeTool()
         }
-        Tool.Tempo -> selection?.let { selected ->
+        Tool.Tempo -> effectRange?.let { selected ->
             TempoDialog(book, selected, model, ::closeTool) {
                 selection = null
                 closeTool()
             }
         }
+        Tool.Volume -> effectRange?.let { range ->
+            VolumeDialog(book, range, model, ::closeTool)
+        }
         Tool.Retake -> selection?.let { selected ->
-            RetakeDialog(book, selected, capture, captureRequest == CaptureMode.Retake, model, startRecording, ::closeTool) {
+            RetakeDialog(book, selected, capture, captureRequest == CaptureMode.Retake || preparing == CaptureMode.Retake, model, ::requestTake, ::closeTool, initialDraftId = reviewTakeId) {
                 selection = null
                 closeTool()
             }
         }
-        Tool.Cleanup -> CleanupDialog(book, position, model, startRecording, ::closeTool)
+        Tool.Cleanup -> CleanupDialog(book, target, targetRange, model, ::closeTool)
+        Tool.Normalize -> NormalizationDialog(book.timeline.normalizationLufs, ::closeTool) { lufs ->
+            model.action { model.repository.setNormalization(id, lufs) }
+            closeTool()
+        }
+        Tool.Settings -> RecordingSettings(model, ::closeTool)
+        Tool.Overlay -> OverlayDialog(live?.mode == CaptureMode.Append, { record(true) }, ::closeTool, model::report)
         Tool.Section -> SectionEntryDialog(position, total, ::closeTool) { title, frame ->
             model.action { model.repository.addSection(id, title, frame) }
             closeTool()
@@ -321,13 +478,6 @@ internal fun Editor(
             model.action { model.repository.addFlag(id, label, frame) }
             closeTool()
         }
-        Tool.Export -> ExportDialog(::closeTool, wholeBook = {
-            closeTool()
-            onExport(book, false)
-        }, sections = {
-            closeTool()
-            onExport(book, true)
-        })
         null -> Unit
     }
 
@@ -358,11 +508,39 @@ internal fun Editor(
             model.action { model.repository.removeFlag(id, flag.id) }
         }
     }
-}
-
-@Composable
-private fun MenuAction(label: String, onClick: () -> Unit) {
-    DropdownMenuItem(text = { Text(label) }, onClick = onClick)
+    preparing?.let { mode ->
+        val sample = book.takes.find { it.id == sampleId }
+        val ready = sample?.finished == true && !sample.interrupted && sample.frameCount >= RecordingService.BACKGROUND_SAMPLE_FRAMES
+        val sampling = live?.takeIf { it.takeId == sampleId && it.mode == CaptureMode.RoomTone() }
+        val waitingForSample = sampleId != null && capture.takeId == sampleId &&
+            capture.phase == CapturePhase.Finished && capture.capturedFrames == RecordingService.BACKGROUND_SAMPLE_FRAMES && !ready
+        val busy = captureRequest != null || capture.isActive || waitingForSample
+        BackgroundSampleDialog(mode, sampling, ready, busy,
+            error = if (sampleId != null && !ready && !busy) {
+                when {
+                    capture.projectId == id && capture.mode is CaptureMode.RoomTone && capture.takeId == sampleId && capture.message != null -> capture.message
+                    capture.projectId == id && capture.mode is CaptureMode.RoomTone && capture.phase == CapturePhase.Finished && capture.takeId == null ->
+                        "Background sample discarded. Try again or skip it for this take."
+                    else -> "Sample unavailable. Try again or skip it for this take."
+                }
+            } else null,
+            onSample = {
+                discardSample()
+                val next = UUID.randomUUID().toString()
+                sampleId = next
+                startRecording(CaptureMode.RoomTone(), null, next)
+            },
+            onStart = {
+                val tone = sampleId.takeIf { ready }
+                if (tone == null) discardSample()
+                launchTake(mode, tone)
+            },
+            onDismiss = {
+                discardSample()
+                preparing = null
+                useOverlay = false
+            })
+    }
 }
 
 @Composable
@@ -401,12 +579,20 @@ private fun RecorderTransport(
     canPlay: Boolean,
     onPlay: () -> Unit,
     onRecord: () -> Unit,
+    onOverlay: () -> Unit,
 ) {
     val context = LocalContext.current
     val recordable = live?.phase == CapturePhase.Recording || live?.phase == CapturePhase.Paused
     FlowRow(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (canRecord || live?.mode == CaptureMode.Append) {
+            TextButton(onClick = onOverlay) {
+                Icon(painterResource(R.drawable.ic_floating_controls), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (live == null) "Record with overlay" else "Show overlay")
+            }
+        }
         if (live != null) {
             if (live.mode == CaptureMode.Append) Button(
                 onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
@@ -422,7 +608,7 @@ private fun RecorderTransport(
             ) { Text("Discard") }
             val paused = live.phase == CapturePhase.Paused
             TransportIcon(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause,
-                if (paused) "Resume" else "Pause", recordable) { RecordingService.command(context, CaptureCommand.PauseResume) }
+                if (paused) "Resume recording" else "Pause recording", recordable) { RecordingService.command(context, CaptureCommand.PauseResume) }
             TextButton(onClick = { RecordingService.command(context, CaptureCommand.Finish) },
                 enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = RecordingRed)) {
@@ -432,12 +618,12 @@ private fun RecorderTransport(
             }
         } else {
             if (hasAudio) TransportIcon(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
-                if (playing) "Pause" else "Play", canPlay, onPlay)
+                if (playing) "Pause playback" else "Play", canPlay, onPlay)
             Button(onClick = onRecord, enabled = canRecord, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = RecordingRed, contentColor = Background)) {
                 Box(Modifier.size(12.dp).background(Background, CircleShape))
                 Spacer(Modifier.width(9.dp))
-                Text("Record")
+                Text(if (hasAudio) "Record more" else "Record")
             }
         }
     }

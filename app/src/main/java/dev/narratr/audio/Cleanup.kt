@@ -4,6 +4,7 @@ import dev.narratr.data.CleanupSettings
 import dev.narratr.data.SAMPLE_RATE
 import kotlin.math.PI
 import kotlin.math.exp
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -19,7 +20,12 @@ internal fun pcm16(sample: Float): Short =
  */
 internal class Cleanup(settings: CleanupSettings, roomFloor: DoubleArray?) {
     private val rumble = RumbleFilter(settings.rumbleHz)
-    private val fraction = settings.noiseReduction.coerceIn(0.0, 1.0)
+    // Ease off in quiet rooms. Increase attenuation as the measured noise floor rises.
+    private val fraction = if (settings.automatic) {
+        val power = roomFloor?.sumOf { it * it } ?: 0.0
+        val levelDb = 10 * log10(power.coerceAtLeast(1e-12))
+        0.85 * ((levelDb + 65) / 30).coerceIn(0.0, 1.0)
+    } else settings.noiseReduction
     private val bands = NoiseBands()
     private val envelope = DoubleArray(3)
     private val gain = DoubleArray(3) { 1.0 }

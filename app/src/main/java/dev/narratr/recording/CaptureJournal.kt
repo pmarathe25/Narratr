@@ -252,7 +252,7 @@ internal class CaptureJournal private constructor(
                 val mode = when (kind) {
                     TakeKind.RECORDING -> CaptureMode.Append
                     TakeKind.RETAKE -> CaptureMode.Retake
-                    TakeKind.ROOM_TONE -> CaptureMode.RoomTone(getString("recordingTakeId"))
+                    TakeKind.ROOM_TONE -> CaptureMode.RoomTone(if (isNull("recordingTakeId")) null else getString("recordingTakeId"))
                 }
                 val cues = getJSONArray("cues")
                 Metadata(
