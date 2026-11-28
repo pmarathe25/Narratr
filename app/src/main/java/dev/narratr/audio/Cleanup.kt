@@ -23,7 +23,9 @@ internal class Cleanup(settings: CleanupSettings, roomFloor: DoubleArray?) {
     private val bands = NoiseBands()
     private val envelope = DoubleArray(3)
     private val gain = DoubleArray(3) { 1.0 }
-    private val floor = roomFloor ?: doubleArrayOf(0.0016, 0.0012, 0.0008)
+    private val noisePower = (roomFloor ?: doubleArrayOf(0.0016, 0.0012, 0.0008)).let { floor ->
+        DoubleArray(3) { band -> max(floor[band] * floor[band], 1e-12) }
+    }
 
     fun process(sample: Float): Float {
         val filtered = rumble.process(sample.toDouble())
@@ -35,8 +37,8 @@ internal class Cleanup(settings: CleanupSettings, roomFloor: DoubleArray?) {
             val power = value * value
             val smooth = if (power > envelope[band]) 0.994 else 0.9993
             envelope[band] = smooth * envelope[band] + (1 - smooth) * power
-            val noisePower = max(floor[band] * floor[band], 1e-12)
-            val noiseShare = min(1.0, noisePower * 2.25 / max(noisePower, envelope[band]))
+            val floor = noisePower[band]
+            val noiseShare = min(1.0, floor * 2.25 / max(floor, envelope[band]))
             val target = 1.0 - 0.94 * fraction * noiseShare
             val response = if (target > gain[band]) 0.985 else 0.9985
             gain[band] = response * gain[band] + (1 - response) * target

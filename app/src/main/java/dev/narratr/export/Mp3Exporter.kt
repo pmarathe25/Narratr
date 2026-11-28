@@ -11,7 +11,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 sealed interface ExportDestination {
-    data class WholeBook(val uri: Uri) : ExportDestination
+    data class WholeBook(val uri: Uri, val createdByPicker: Boolean = false) : ExportDestination
     data class Sections(val treeUri: Uri) : ExportDestination
 }
 
@@ -25,24 +25,21 @@ class Mp3Exporter(context: Context) {
         sections: List<ExportSection> = emptyList(),
         renderMastered: suspend (emit: (ShortArray, Int) -> Unit) -> Unit,
     ): List<Uri> = withContext(Dispatchers.IO) {
-        require(totalFrames > 0) { "Record narration before exporting." }
-        val treeRoot = when (destination) {
-            is ExportDestination.WholeBook -> null
-            is ExportDestination.Sections -> DocumentsContract.buildDocumentUriUsingTree(
-                destination.treeUri,
-                DocumentsContract.getTreeDocumentId(destination.treeUri),
-            )
-        }
-        val ranges = if (treeRoot == null) {
-            listOf(Mp3Range(totalFrames, null))
-        } else {
-            sectionMp3Ranges(totalFrames, sections)
-        }
         val resolver = appContext.contentResolver
         val uris = mutableListOf<Uri>()
         val exportContext = currentCoroutineContext()
+        val buffer = ByteArray(64 * 1024)
 
         try {
+            require(totalFrames > 0) { "Record narration before exporting." }
+            val treeRoot = when (destination) {
+                is ExportDestination.WholeBook -> null
+                is ExportDestination.Sections -> DocumentsContract.buildDocumentUriUsingTree(
+                    destination.treeUri,
+                    DocumentsContract.getTreeDocumentId(destination.treeUri),
+                )
+            }
+            val ranges = if (treeRoot == null) listOf(Mp3Range(totalFrames, null)) else sectionMp3Ranges(totalFrames, sections)
             encodeMp3(appContext.cacheDir, totalFrames, ranges, renderMastered) { file, name ->
                 val uri = when (destination) {
                     is ExportDestination.WholeBook -> destination.uri
@@ -55,7 +52,6 @@ class Mp3Exporter(context: Context) {
                     ?: throw IOException("Could not open the selected export destination.")
                 output.use {
                     file.inputStream().use { input ->
-                        val buffer = ByteArray(64 * 1024)
                         while (true) {
                             exportContext.ensureActive()
                             val count = input.read(buffer)
@@ -67,15 +63,17 @@ class Mp3Exporter(context: Context) {
             }
             uris.toList()
         } catch (error: Exception) {
-            if (destination is ExportDestination.Sections) {
-                for (uri in uris.asReversed()) {
-                    try {
-                        if (!DocumentsContract.deleteDocument(resolver, uri)) {
-                            error.addSuppressed(IOException("Could not remove an incomplete export."))
-                        }
-                    } catch (cleanupError: Exception) {
-                        error.addSuppressed(cleanupError)
+            val incomplete = when (destination) {
+                is ExportDestination.Sections -> uris.asReversed()
+                is ExportDestination.WholeBook -> if (destination.createdByPicker) listOf(destination.uri) else emptyList()
+            }
+            for (uri in incomplete) {
+                try {
+                    if (!DocumentsContract.deleteDocument(resolver, uri)) {
+                        error.addSuppressed(IOException("Could not remove an incomplete export."))
                     }
+                } catch (cleanupError: Exception) {
+                    error.addSuppressed(cleanupError)
                 }
             }
             throw error

@@ -4,6 +4,8 @@ import android.net.Network
 import android.net.Uri
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -23,6 +25,8 @@ internal data class DriveFile(
     val sha256: String?,
     val canAddChildren: Boolean,
     val properties: Map<String, String>,
+    val parents: Set<String>,
+    val trashed: Boolean,
 )
 
 internal data class DriveAccount(val permissionId: String, val email: String?)
@@ -45,6 +49,7 @@ internal class DriveClient(
     private val openConnection: ((URL) -> HttpURLConnection)? = null,
 ) {
     private var token = initialToken
+    private val uploadBuffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(UPLOAD_BLOCK) }
 
     suspend fun account(): DriveAccount {
         val user = json(url(DRIVE, "about", "fields" to "user(permissionId,emailAddress)")).getJSONObject("user")
@@ -52,16 +57,15 @@ internal class DriveClient(
     }
 
     suspend fun metadata(id: String): DriveFile? = request(
-        url(DRIVE, "files/${Uri.encode(id)}", "fields" to FILE_FIELDS, "supportsAllDrives" to "true"),
+        url(DRIVE, "files/${Uri.encode(id)}", "fields" to "$FILE_FIELDS,parents,trashed", "supportsAllDrives" to "true"),
         accepted = setOf(200, 404),
     ) { connection, status -> if (status == 404) null else connection.readJson().toDriveFile() }
 
-    suspend fun files(folder: String, vararg properties: Pair<String, String>): List<DriveFile> {
+    fun files(folder: String, vararg properties: Pair<String, String>): Flow<DriveFile> = flow {
         val filters = properties.joinToString("") { (key, value) ->
             " and appProperties has { key='${queryLiteral(key)}' and value='${queryLiteral(value)}' }"
         }
         val query = "'${queryLiteral(folder)}' in parents and trashed=false$filters"
-        val result = mutableListOf<DriveFile>()
         var pageToken: String? = null
         do {
             val page = json(url(
@@ -70,10 +74,9 @@ internal class DriveClient(
                 "supportsAllDrives" to "true", "includeItemsFromAllDrives" to "true",
             ))
             val files = page.optJSONArray("files") ?: JSONArray()
-            for (index in 0 until files.length()) result += files.getJSONObject(index).toDriveFile()
+            for (index in 0 until files.length()) emit(files.getJSONObject(index).toDriveFile())
             pageToken = page.optString("nextPageToken").ifBlank { null }
         } while (pageToken != null)
-        return result
     }
 
     suspend fun generateId(): String = json(
@@ -122,19 +125,19 @@ internal class DriveClient(
     suspend fun upload(session: String, file: File, total: Long, start: Long): UploadProgress {
         var offset = start
         RandomAccessFile(file, "r").use { source ->
-            val buffer = ByteArray(UPLOAD_BLOCK)
+            val buffer = uploadBuffer
+            source.seek(start)
             while (offset < total) {
                 val count = minOf(buffer.size.toLong(), total - offset).toInt()
-                source.seek(offset)
                 source.readFully(buffer, 0, count)
                 when (val progress = uploadRequest(
-                    session, "bytes $offset-${offset + count - 1}/$total",
-                    if (count == buffer.size) buffer else buffer.copyOf(count),
+                    session, "bytes $offset-${offset + count - 1}/$total", buffer, count,
                 )) {
                     is UploadProgress.Partial -> {
                         if (progress.offset <= offset || progress.offset > offset + count) {
                             throw IOException("Drive returned an invalid upload offset.")
                         }
+                        if (progress.offset != offset + count) source.seek(progress.offset)
                         offset = progress.offset
                     }
                     else -> return progress
@@ -144,13 +147,18 @@ internal class DriveClient(
         throw IOException("Drive did not confirm the uploaded file.")
     }
 
-    private suspend fun uploadRequest(session: String, contentRange: String, bytes: ByteArray): UploadProgress {
+    private suspend fun uploadRequest(
+        session: String,
+        contentRange: String,
+        bytes: ByteArray,
+        count: Int = bytes.size,
+    ): UploadProgress {
         val endpoint = URL(session)
         check(endpoint.protocol == "https" && endpoint.host == "www.googleapis.com") {
             "Drive returned an invalid upload URL."
         }
         return request(
-            session, method = "PUT", headers = mapOf("Content-Range" to contentRange), payload = bytes,
+            session, method = "PUT", headers = mapOf("Content-Range" to contentRange), payload = bytes, payloadSize = count,
             accepted = setOf(200, 201, 308, 404, 410),
         ) { connection, status ->
             when (status) {
@@ -168,11 +176,10 @@ internal class DriveClient(
         }
     }
 
-    suspend fun download(id: String, consumer: suspend (InputStream) -> Unit) {
+    suspend fun <T> download(id: String, consumer: suspend (InputStream) -> T): T =
         request(url(DRIVE, "files/${Uri.encode(id)}", "alt" to "media", "supportsAllDrives" to "true")) { connection, _ ->
             connection.inputStream.use { consumer(it) }
         }
-    }
 
     private suspend fun json(url: String): JSONObject = request(url) { connection, _ -> connection.readJson() }
 
@@ -181,6 +188,7 @@ internal class DriveClient(
         method: String = "GET",
         headers: Map<String, String> = emptyMap(),
         payload: ByteArray? = null,
+        payloadSize: Int = payload?.size ?: 0,
         accepted: Set<Int> = setOf(200),
         read: suspend (HttpURLConnection, Int) -> T,
     ): T {
@@ -198,15 +206,20 @@ internal class DriveClient(
                 headers.forEach(connection::setRequestProperty)
                 if (payload != null) {
                     connection.doOutput = true
-                    connection.setFixedLengthStreamingMode(payload.size)
-                    connection.outputStream.use { it.write(payload) }
+                    connection.setFixedLengthStreamingMode(payloadSize)
+                    connection.outputStream.use { it.write(payload, 0, payloadSize) }
                 }
                 val status = connection.responseCode
                 if (status in accepted) return read(connection, status)
                 val buffer = ByteArray(4096)
                 val response = connection.errorStream?.use { stream ->
-                    val count = stream.read(buffer)
-                    if (count > 0) buffer.decodeToString(endIndex = count) else ""
+                    var size = 0
+                    while (size < buffer.size) {
+                        val count = stream.read(buffer, size, buffer.size - size)
+                        if (count < 0) break
+                        size += count
+                    }
+                    buffer.decodeToString(endIndex = size)
                 }.orEmpty()
                 DriveHttpException(status, response)
             } finally {
@@ -229,6 +242,10 @@ internal class DriveClient(
             sha256 = optString("sha256Checksum").ifBlank { null },
             canAddChildren = optJSONObject("capabilities")?.optBoolean("canAddChildren") == true,
             properties = appProperties.keys().asSequence().associateWith(appProperties::getString),
+            parents = optJSONArray("parents")?.let { array ->
+                (0 until array.length()).mapTo(mutableSetOf(), array::getString)
+            }.orEmpty(),
+            trashed = optBoolean("trashed"),
         )
     }
 
@@ -250,4 +267,13 @@ internal class DriveClient(
 }
 
 internal fun sha256(): MessageDigest = MessageDigest.getInstance("SHA-256")
-internal fun ByteArray.hexDigest(): String = joinToString("") { "%02x".format(it) }
+internal fun ByteArray.hexDigest(): String {
+    val digits = "0123456789abcdef"
+    return String(CharArray(size * 2).also { hex ->
+        for (index in indices) {
+            val byte = this[index].toInt() and 0xff
+            hex[index * 2] = digits[byte ushr 4]
+            hex[index * 2 + 1] = digits[byte and 0x0f]
+        }
+    })
+}

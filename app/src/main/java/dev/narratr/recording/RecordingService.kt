@@ -21,6 +21,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
@@ -33,11 +34,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -93,7 +96,15 @@ class RecordingService : Service() {
             val incoming = Channel<Signal>(Channel.UNLIMITED)
             commands = incoming
             overlay = RecordingOverlay(this) { incoming.trySend(Signal.Control(it)) }
-            captureJob = scope.launch { capture(active, incoming) }
+            captureJob = scope.launch { capture(active, incoming) }.also { job ->
+                job.invokeOnCompletion { failure ->
+                    if (failure != null) mutableState.update { current ->
+                        if (current.takeId == active.takeId && current.isActive) {
+                            current.copy(phase = CapturePhase.Interrupted, message = "Recording stopped unexpectedly.")
+                        } else current
+                    }
+                }
+            }
         } else if (intent != null) {
             val command = CaptureCommand.entries.firstOrNull { it.name == intent.action }
             if (command != null) commands?.trySend(Signal.Control(command))
@@ -156,6 +167,7 @@ class RecordingService : Service() {
             val samples = ShortArray(SAMPLE_RATE / 50)
             val bytes = ByteArray(samples.size * 2)
             var publishedFrames = 0L
+            var lastAudioAt = SystemClock.elapsedRealtime()
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val activeMic = microphone
@@ -172,6 +184,7 @@ class RecordingService : Service() {
                         CaptureCommand.PauseResume -> {
                             if (activeMic == null) {
                                 microphone = openMicrophone(incoming)
+                                lastAudioAt = SystemClock.elapsedRealtime()
                                 updateControls(current.copy(phase = CapturePhase.Recording, capturedFrames = pending.capturedFrames))
                             } else {
                                 activeMic.close()
@@ -188,8 +201,16 @@ class RecordingService : Service() {
                         }
                     }
                     null -> if (activeMic != null) {
-                        val count = activeMic.record.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
-                        if (count <= 0) throw IOException("The microphone stopped delivering audio.")
+                        val count = activeMic.record.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
+                        val now = SystemClock.elapsedRealtime()
+                        if (count < 0 || (count == 0 && now - lastAudioAt >= MICROPHONE_STALL_MS)) {
+                            throw IOException("The microphone stopped delivering audio.")
+                        }
+                        if (count == 0) {
+                            delay(10)
+                            continue
+                        }
+                        lastAudioAt = now
                         pending.write(samples, count, bytes)
                         if (pending.capturedFrames - publishedFrames >= SAMPLE_RATE / 4) {
                             publishedFrames = pending.capturedFrames
@@ -415,6 +436,7 @@ class RecordingService : Service() {
         private const val INTERRUPTED_NOTIFICATION_ID = 2002
         private const val EXTRA_TAKE = "take_id"
         private const val ACTION_START = "dev.narratr.recording.START"
+        private const val MICROPHONE_STALL_MS = 3_000L
         private val DIRECT_EXECUTOR = Executor(Runnable::run)
         private val mutableState = MutableStateFlow(CaptureState())
         private val storageLock = Mutex()
@@ -457,9 +479,7 @@ class RecordingService : Service() {
                 try {
                     val paths = draft.chunks.map { it.relativePath }.toSet()
                     val directory = CaptureJournal.ownedFinishedDirectory(context.filesDir, takeId, paths) ?: return@withLock
-                    val shared = repository.listProjects().any { project ->
-                        project.takes.any { take -> take.chunks.any { it.relativePath in paths } }
-                    }
+                    val shared = repository.referencesAudio(paths)
                     if (!shared) {
                         for (path in paths) File(directory, path.substringAfterLast('/')).delete()
                         if (!directory.delete()) Log.w(TAG, "Could not remove discarded replacement $takeId")

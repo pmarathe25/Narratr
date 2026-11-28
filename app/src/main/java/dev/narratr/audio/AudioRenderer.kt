@@ -7,6 +7,8 @@ import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TimelineSpan
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -28,45 +30,32 @@ class AudioRenderer(private val filesDir: File) {
     ) {
         require(start in 0..endExclusive && endExclusive <= book.durationFrames)
         if (start == endExclusive) return
-        val buffer = ShortArray(AUDIO_BLOCK)
         val active = {
             checkActive()
             if (Thread.currentThread().isInterrupted) throw InterruptedException("Audio rendering stopped")
         }
         RenderSession(filesDir, book, cleaned, active).use { session ->
-            val limitFrames = mastering?.takeIf { it.useLimiter }?.let { LIMIT_BLOCK.toLong() } ?: 0L
-            val alignedStart = if (limitFrames == 0L) start else
-                (start / limitFrames * limitFrames - limitFrames * 2).coerceAtLeast(0)
-            val alignedEnd = if (limitFrames == 0L || endExclusive == book.durationFrames) endExclusive else
-                endExclusive + minOf(
-                    book.durationFrames - endExclusive,
-                    2 * limitFrames - endExclusive % limitFrames,
-                )
-            var position = alignedStart
-            val output: (FloatArray, Int) -> Unit = { samples, count ->
-                val next = position + count
-                val from = (start - position).coerceIn(0, count.toLong()).toInt()
-                val to = (endExclusive - position).coerceIn(0, count.toLong()).toInt()
-                if (from < to) {
-                    val correction = mastering?.correction ?: 1f
-                    for (index in from until to) buffer[index - from] = pcm16(samples[index] * correction)
-                    emit(buffer, to - from)
-                }
-                position = next
-            }
-            val master = mastering?.let { MasteringStream(it, output) }
-            session.render(alignedStart, alignedEnd, master?.let { it::accept } ?: output)
-            master?.finish()
+            session.renderPcm(start, endExclusive, mastering, emit)
         }
     }
 
     /** Measure the assembled, cleaned book once and reuse this profile for every export mode. */
     fun scanMastering(book: ProjectSnapshot, checkActive: () -> Unit = {}): MasteringProfile =
-        measureMastering { emit ->
-            RenderSession(filesDir, book, true, checkActive).use {
-                it.render(0, book.durationFrames, emit)
-            }
+        RenderSession(filesDir, book, true, checkActive).use { it.scanMastering() }
+
+    /** Keep source layouts, buffers, and cleanup profiles across every pass of one export. */
+    internal fun renderMastered(
+        book: ProjectSnapshot,
+        checkActive: () -> Unit,
+        onMeasured: () -> Unit,
+        emit: (ShortArray, Int) -> Unit,
+    ) {
+        RenderSession(filesDir, book, true, checkActive).use { session ->
+            val profile = session.scanMastering()
+            onMeasured()
+            session.renderPcm(0, book.durationFrames, profile, emit)
         }
+    }
 
     /** Match the replacement to active speech in the surrounding six seconds. */
     fun estimateRetakeGain(
@@ -101,7 +90,7 @@ class AudioRenderer(private val filesDir: File) {
 @OptIn(UnstableApi::class)
 private class RenderSession(
     filesDir: File,
-    private val book: ProjectSnapshot,
+    book: ProjectSnapshot,
     cleaned: Boolean,
     private val checkActive: () -> Unit,
 ) : AutoCloseable {
@@ -113,10 +102,11 @@ private class RenderSession(
     private val starts = LongArray(spans.size + 1).apply {
         spans.forEachIndexed { index, span -> this[index + 1] = Math.addExact(this[index], span.frameCount) }
     }
+    private val duration = starts.last()
     private val joins = book.timeline.joins.sortedBy { it.frame }.let { sorted ->
         sorted.mapIndexedNotNull { index, join ->
             val previous = sorted.getOrNull(index - 1)?.frame ?: 0L
-            val next = sorted.getOrNull(index + 1)?.frame ?: book.durationFrames
+            val next = sorted.getOrNull(index + 1)?.frame ?: duration
             val left = (join.frame - previous) / if (index == 0) 1L else 2L
             val right = (next - join.frame) / if (index == sorted.lastIndex) 1L else 2L
             val width = minOf(join.fadeFrames, left, right, SAMPLE_RATE / 2L)
@@ -124,20 +114,57 @@ private class RenderSession(
         }
     }
     private val intermediate = ShortArray(AUDIO_BLOCK)
+    private val sourceBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
+    private val fadeBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
+    private val tempoInput by lazy(LazyThreadSafetyMode.NONE) {
+        ByteBuffer.allocateDirect(AUDIO_BLOCK * 2).order(ByteOrder.nativeOrder())
+    }
+    private var fadeSamples = FloatArray(0)
     private var tempo: Tempo? = null
     private var tempoSpan = -1
 
-    fun render(start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
+    fun scanMastering(): MasteringProfile = measureMastering { emit -> render(0, duration, emit) }
+
+    fun renderPcm(start: Long, end: Long, mastering: MasteringProfile?, emit: (ShortArray, Int) -> Unit) {
+        val buffer by lazy(LazyThreadSafetyMode.NONE) { ShortArray(AUDIO_BLOCK) }
+        if (mastering?.useLimiter != true) {
+            val gain = (mastering?.gain ?: 1f) * (mastering?.correction ?: 1f)
+            render(start, end, { samples, count ->
+                val pcm = buffer
+                for (index in 0 until count) pcm[index] = pcm16(samples[index] * gain)
+                emit(pcm, count)
+            }, raw = emit.takeIf { gain == 1f })
+            return
+        }
+
+        val block = LIMIT_BLOCK.toLong()
+        var position = ((start / block - 2).coerceAtLeast(0)) * block
+        val alignedEnd = end + minOf(duration - end, 2 * block - end % block)
+        val limiter = MasteringStream(mastering.gain) { samples, count ->
+            val from = (start - position).coerceIn(0, count.toLong()).toInt()
+            val to = (end - position).coerceIn(0, count.toLong()).toInt()
+            if (from < to) {
+                val pcm = buffer
+                for (index in from until to) pcm[index - from] = pcm16(samples[index] * mastering.correction)
+                emit(pcm, to - from)
+            }
+            position += count
+        }
+        render(position, alignedEnd, limiter::accept)
+        limiter.finish()
+    }
+
+    fun render(start: Long, end: Long, emit: (FloatArray, Int) -> Unit, raw: ((ShortArray, Int) -> Unit)? = null) {
         var cursor = start
         var index = firstJoinAfter(start)
         while (cursor < end && index < joins.size) {
             val join = joins[index++]
             if (join.start >= end) break
-            if (cursor < join.start) base(cursor, join.start, emit)
+            if (cursor < join.start) base(cursor, join.start, raw, emit)
             fade(join, maxOf(cursor, join.start), minOf(end, join.end), emit)
             cursor = join.end
         }
-        if (cursor < end) base(cursor, end, emit)
+        if (cursor < end) base(cursor, end, raw, emit)
     }
 
     private fun firstJoinAfter(frame: Long): Int {
@@ -150,7 +177,7 @@ private class RenderSession(
         return low
     }
 
-    private fun base(start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
+    private fun base(start: Long, end: Long, raw: ((ShortArray, Int) -> Unit)? = null, emit: (FloatArray, Int) -> Unit) {
         var cursor = start
         while (cursor < end) {
             val index = intervalAt(starts, cursor)
@@ -159,6 +186,19 @@ private class RenderSession(
             val localStart = cursor - starts[index]
             val stop = minOf(end, starts[index + 1])
             val localEnd = stop - starts[index]
+            if (raw != null && cleanup == null && span.rate == 1.0 && span.gainDb == 0.0) {
+                var sourceFrame = span.sourceStart + localStart
+                val sourceEnd = span.sourceStart + localEnd
+                while (sourceFrame < sourceEnd) {
+                    checkActive()
+                    val count = minOf(AUDIO_BLOCK.toLong(), sourceEnd - sourceFrame).toInt()
+                    files.read(take, sourceFrame, intermediate, count)
+                    raw(intermediate, count)
+                    sourceFrame += count
+                }
+                cursor = stop
+                continue
+            }
             val gain = 10.0.pow(span.gainDb / 20).toFloat()
             val adjusted: (FloatArray, Int) -> Unit = { samples, count ->
                 if (gain != 1f) for (i in 0 until count) samples[i] *= gain
@@ -180,7 +220,7 @@ private class RenderSession(
     fun source(take: SourceTake, start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
         if (start == end) return
         val processor = cleanup?.let { Cleanup(it, noiseProfile(take)) }
-        val values = FloatArray(AUDIO_BLOCK)
+        val values = sourceBuffer
         // Warm filter and envelope state from preceding source samples on a seek.
         var cursor = if (processor == null) start else (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
         while (cursor < end) {
@@ -246,12 +286,14 @@ private class RenderSession(
             sourceAt = { span.sourceAt(it) - span.sourceStart },
             // A high-pass filter can overshoot before Sonic's PCM16 conversion.
             inputScale = if (cleanup == null) 1f else 0.5f,
+            inputBuffer = tempoInput,
         ) { from, to, sink ->
             source(take, span.sourceStart + from, span.sourceStart + to, sink)
         }
 
     private fun fade(join: Join, start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
-        val samples = FloatArray(join.width * 2)
+        if (fadeSamples.size < join.width * 2) fadeSamples = FloatArray(join.width * 2)
+        val samples = fadeSamples
         var offset = 0
         base(join.start, join.end) { values, count ->
             values.copyInto(samples, offset, 0, count)
@@ -267,7 +309,7 @@ private class RenderSession(
         val right = maxOf(outgoing.size, fallback)
         val blendStart = join.width - left
         val blendEnd = join.width + right
-        val output = FloatArray(AUDIO_BLOCK)
+        val output = fadeBuffer
         var position = start
         while (position < end) {
             val count = minOf(AUDIO_BLOCK.toLong(), end - position).toInt()

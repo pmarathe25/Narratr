@@ -10,25 +10,18 @@ internal const val AUDIO_BLOCK = 4096
 /** Reads logical take frames across immutable PCM16-LE chunk files. */
 internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
     private val root = filesDir.canonicalFile.toPath()
-    private val layouts = takes.associate { take ->
-        take.id to LongArray(take.chunks.size + 1).apply {
-            take.chunks.forEachIndexed { index, chunk ->
-                this[index + 1] = Math.addExact(this[index], chunk.frameCount)
-            }
-        }
-    }
-    private val takesById = takes.associateBy(SourceTake::id)
+    private val takesById = takes.associate { it.id to TakeLayout(it) }
     private val bytes = ByteArray(AUDIO_BLOCK * 2)
     private var openPath: String? = null
     private var openFile: RandomAccessFile? = null
 
     operator fun get(id: String): SourceTake = requireNotNull(takesById[id]) {
         "Missing audio take $id"
-    }
+    }.take
 
     fun read(take: SourceTake, start: Long, target: ShortArray, count: Int) {
         require(start >= 0 && count in 0..minOf(target.size, AUDIO_BLOCK))
-        val starts = layouts.getValue(take.id)
+        val starts = takesById.getValue(take.id).starts
         require(start <= starts.last() - count)
         if (count == 0) return
         var index = intervalAt(starts, start)
@@ -39,8 +32,10 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
             val frames = minOf((count - offset).toLong(), starts[index + 1] - position).toInt()
             if (frames > 0) {
                 val file = file(chunk.relativePath)
-                file.seek(Math.multiplyExact(position - starts[index], 2L))
+                val byteOffset = Math.multiplyExact(position - starts[index], 2L)
+                if (relativeOffset != byteOffset) file.seek(byteOffset)
                 file.readFully(bytes, 0, frames * 2)
+                relativeOffset = byteOffset + frames * 2L
                 for (i in 0 until frames) {
                     target[offset + i] =
                         ((bytes[2 * i].toInt() and 0xff) or (bytes[2 * i + 1].toInt() shl 8)).toShort()
@@ -51,6 +46,8 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
             index++
         }
     }
+
+    private var relativeOffset = 0L
 
     private fun file(relativePath: String): RandomAccessFile {
         if (openPath == relativePath) return checkNotNull(openFile)
@@ -69,6 +66,17 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
         } finally {
             openFile = null
             openPath = null
+            relativeOffset = 0L
+        }
+    }
+
+    private class TakeLayout(val take: SourceTake) {
+        val starts by lazy(LazyThreadSafetyMode.NONE) {
+            LongArray(take.chunks.size + 1).apply {
+                take.chunks.forEachIndexed { index, chunk ->
+                    this[index + 1] = Math.addExact(this[index], chunk.frameCount)
+                }
+            }
         }
     }
 }

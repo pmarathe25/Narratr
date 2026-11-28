@@ -1,6 +1,7 @@
 package dev.narratr.data
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -29,8 +30,8 @@ data class SourceTake(
     val interrupted: Boolean = false,
     val roomToneTakeId: String? = null,
 ) {
-    val frameCount: Long
-        get() = chunks.fold(0L) { frames, chunk -> Math.addExact(frames, chunk.frameCount) }
+    @Transient
+    val frameCount: Long = chunks.fold(0L) { frames, chunk -> Math.addExact(frames, chunk.frameCount) }
 }
 
 @Serializable
@@ -47,13 +48,19 @@ data class TimelineSpan(
         require(gainDb.isFinite()) { "Gain must be finite" }
     }
 
-    val frameCount: Long get() = outputOffset(sourceEnd)
+    @Transient
+    private val divisor = (rate * RATE_SCALE).roundToLong()
+
+    // Share one rounding phase across a take so splitting a span never changes its duration.
+    @Transient
+    private val phase = ((sourceStart % divisor) * RATE_SCALE + divisor / 2) % divisor
+
+    @Transient
+    val frameCount: Long = outputOffset(sourceEnd)
 
     internal fun outputOffset(source: Long): Long {
-        val divisor = (rate * RATE_SCALE).roundToLong()
         val delta = source - sourceStart
-        // Share one rounding phase across a take so splitting a span never changes its duration.
-        val phase = ((sourceStart % divisor) * RATE_SCALE + divisor / 2) % divisor
+        if (divisor == RATE_SCALE) return delta
         return Math.addExact(
             Math.multiplyExact(delta / divisor, RATE_SCALE),
             ((delta % divisor) * RATE_SCALE + phase) / divisor,
@@ -62,6 +69,7 @@ data class TimelineSpan(
 
     internal fun sourceAt(outputFrame: Long): Long {
         val frame = outputFrame.coerceIn(0L, frameCount)
+        if (divisor == RATE_SCALE) return sourceStart + frame
         if (frame == 0L) return sourceStart
         if (frame == frameCount) return sourceEnd
         var left = sourceStart

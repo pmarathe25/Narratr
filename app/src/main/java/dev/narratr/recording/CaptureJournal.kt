@@ -152,9 +152,12 @@ internal class CaptureJournal private constructor(
         repository.beginTake(projectId, takeId, metadata.mode.takeKind)
         val chunks = files.map { PcmChunk("recordings/$takeId/${it.name}", it.length() / 2) }
         val sections = metadata.cues.map { Section(id = it.id, title = it.title, frame = it.frame.coerceAtMost(frames)) }
-        repository.commitTake(projectId, takeId, chunks, sections, interrupted = message != null)
-        val mode = metadata.mode
-        if (mode is CaptureMode.RoomTone) repository.assignRoomTone(projectId, mode.recordingTakeId, takeId)
+        repository.commitTake(
+            projectId, takeId, chunks, sections,
+            interrupted = message != null,
+            roomToneFor = (metadata.mode as? CaptureMode.RoomTone)?.recordingTakeId,
+            repairLegacyRoomToneLink = !metadata.atomicRoomToneCommit,
+        )
         manifest.delete()
         syncDirectory(directory)
         return initialState.copy(
@@ -218,12 +221,16 @@ internal class CaptureJournal private constructor(
         val completed: Boolean = false,
         val message: String? = null,
         val discard: Boolean = false,
+        val atomicRoomToneCommit: Boolean = true,
     ) {
         fun toJson() = JSONObject().apply {
             put("projectId", projectId)
             put("takeId", takeId)
             put("mode", mode.takeKind.name)
-            if (mode is CaptureMode.RoomTone) put("recordingTakeId", mode.recordingTakeId)
+            if (mode is CaptureMode.RoomTone) {
+                put("recordingTakeId", mode.recordingTakeId)
+                put("atomicRoomToneCommit", atomicRoomToneCommit)
+            }
             put("startFrame", startFrame)
             put("nextSectionNumber", nextSectionNumber)
             put("completed", completed)
@@ -260,6 +267,7 @@ internal class CaptureJournal private constructor(
                     completed = optBoolean("completed"),
                     message = if (isNull("message")) null else getString("message"),
                     discard = optBoolean("discard"),
+                    atomicRoomToneCommit = optBoolean("atomicRoomToneCommit"),
                 )
             }
         }

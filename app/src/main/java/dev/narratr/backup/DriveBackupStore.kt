@@ -5,19 +5,31 @@ import android.net.Network
 import android.util.AtomicFile
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.validateSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.time.Instant
 import java.util.UUID
 
@@ -26,6 +38,7 @@ internal data class DriveFolder(val id: String, val name: String, val account: S
 
 internal data class DriveBackupEntry(val id: String, val name: String, val modifiedAt: Instant)
 
+@OptIn(ExperimentalSerializationApi::class)
 internal class DriveBackupStore(
     private val context: Context,
     private val openConnection: ((URL) -> HttpURLConnection)? = null,
@@ -40,7 +53,7 @@ internal class DriveBackupStore(
         val drive = DriveClient(token, openConnection = openConnection)
         val account = drive.account()
         val selected = drive.metadata(id)
-        if (selected?.mimeType != DRIVE_FOLDER_MIME || !selected.canAddChildren) {
+        if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed || !selected.canAddChildren) {
             throw DriveBackupDataException("Choose a Drive folder you can add files to.")
         }
         val folder = DriveFolder(id, selected.name, account.permissionId, account.email)
@@ -56,38 +69,59 @@ internal class DriveBackupStore(
         drive.files(folder.id, KIND to SNAPSHOT).mapNotNull { file ->
             val modified = runCatching { Instant.parse(file.modifiedTime) }.getOrNull() ?: return@mapNotNull null
             DriveBackupEntry(file.id, file.name.removeSuffix(SNAPSHOT_SUFFIX), modified)
-        }.sortedByDescending { it.modifiedAt }
+        }.toList().sortedByDescending { it.modifiedAt }
     }
 
     suspend fun restore(folder: DriveFolder, id: String): String = withContext(Dispatchers.IO) {
         val drive = connect(folder)
-        val file = drive.files(folder.id, KIND to SNAPSHOT).find { it.id == id }
-            ?: throw DriveBackupDataException("This backup is no longer in the selected folder.")
+        val file = drive.metadata(id)
+        if (file == null || file.trashed || folder.id !in file.parents || file.properties[KIND] != SNAPSHOT) {
+            throw DriveBackupDataException("This backup is no longer in the selected folder.")
+        }
         if (file.byteCount !in 1..MAX_MANIFEST_BYTES) throw DriveBackupDataException("This backup manifest is invalid.")
-        val bytes = ByteArray(file.byteCount.toInt())
-        drive.download(id) { input ->
-            var offset = 0
-            while (offset < bytes.size) {
-                currentCoroutineContext().ensureActive()
-                val count = input.read(bytes, offset, bytes.size - offset)
-                if (count < 0) throw DriveBackupDataException("The backup manifest is incomplete.")
-                offset += count
+        val scope = currentCoroutineContext()
+        val manifest = drive.download(id) { input ->
+            val bounded = ManifestInput(input, file.byteCount) { scope.ensureActive() }
+            val hash = sha256()
+            val decoded = try {
+                json.decodeFromStream<BackupManifest>(DigestInputStream(bounded, hash))
+            } catch (error: IllegalArgumentException) {
+                throw DriveBackupDataException("This backup manifest is invalid.", error)
+            } catch (error: ArithmeticException) {
+                throw DriveBackupDataException("This backup manifest contains an invalid duration.", error)
             }
-            if (input.read() != -1) throw DriveBackupDataException("The backup manifest size changed.")
+            bounded.verifyComplete()
+            if (file.sha256 != null && hash.digest().hexDigest() != file.sha256) {
+                throw DriveBackupDataException("The backup manifest could not be verified.")
+            }
+            decoded
         }
-        if (file.sha256 != null && digest(bytes) != file.sha256) {
-            throw DriveBackupDataException("The backup manifest could not be verified.")
-        }
-        val manifest = json.decodeFromString<BackupManifest>(bytes.decodeToString())
         if (manifest.version != FORMAT_VERSION) throw DriveBackupDataException("This backup needs a newer version of Narratr.")
+        try {
+            validateSnapshot(manifest.project)
+        } catch (error: IllegalArgumentException) {
+            throw DriveBackupDataException("This backup contains an invalid project.", error)
+        } catch (error: ArithmeticException) {
+            throw DriveBackupDataException("This backup contains an invalid duration.", error)
+        }
         val chunkSizes = chunkSizes(manifest.project)
         if (chunkSizes.keys != manifest.audio.keys) throw DriveBackupDataException("The backup audio list is incomplete.")
-        val availableAudio = drive.files(folder.id, KIND to AUDIO, PROJECT to manifest.project.id).associateBy { it.id }
+        val missingAudio = mutableMapOf<String, BackupAudio>()
         for ((path, audio) in manifest.audio) {
-            val remote = availableAudio[audio.id]
+            val previous = missingAudio.put(audio.id, audio)
             if (audio.bytes != chunkSizes.getValue(path) || !SHA256.matches(audio.sha256) ||
-                remote?.byteCount != audio.bytes || remote.properties[CHECKSUM] != audio.sha256
-            ) throw DriveBackupDataException("A backup audio file is missing or invalid.")
+                (previous != null && previous != audio)
+            ) throw DriveBackupDataException("A backup audio file is invalid.")
+        }
+        if (missingAudio.isNotEmpty()) {
+            drive.files(folder.id, KIND to AUDIO, PROJECT to manifest.project.id).firstOrNull { remote ->
+                val audio = missingAudio.remove(remote.id) ?: return@firstOrNull false
+                if (remote.byteCount != audio.bytes || remote.properties[CHECKSUM] != audio.sha256 ||
+                    (remote.sha256 != null && remote.sha256 != audio.sha256)
+                ) throw DriveBackupDataException("A backup audio file is invalid.")
+                missingAudio.isEmpty()
+            }
+            if (missingAudio.isNotEmpty()) throw DriveBackupDataException("A backup audio file is missing.")
         }
 
         val relativeDir = "takes/restored-${UUID.randomUUID()}"
@@ -95,6 +129,7 @@ internal class DriveBackupStore(
         if (!directory.mkdirs()) throw IOException("Could not create storage for the restored project.")
         var committed = false
         try {
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             val paths = mutableMapOf<String, String>()
             for ((index, path) in chunkSizes.keys.withIndex()) {
                 currentCoroutineContext().ensureActive()
@@ -106,7 +141,6 @@ internal class DriveBackupStore(
                 drive.download(audio.id) { input ->
                     target.outputStream().use { fileOutput ->
                         val output = fileOutput.buffered()
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val count = input.read(buffer)
@@ -129,7 +163,7 @@ internal class DriveBackupStore(
             val copy = source.copy(takes = source.takes.map { take ->
                 take.copy(chunks = take.chunks.map { chunk -> chunk.copy(relativePath = paths.getValue(chunk.relativePath)) })
             })
-            currentCoroutineContext().ensureActive()
+            verifyFolder(folder)
             withContext(NonCancellable) {
                 val result = ProjectRepository.open(context).restoreProject(copy, title = "${copy.title} (restored)")
                 committed = true
@@ -152,27 +186,30 @@ internal class DriveBackupStore(
         val directory = File(context.noBackupFilesDir, "drive/${digest("${folder.account}/${folder.id}/$projectId".encodeToByteArray())}")
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create the backup journal.")
         val journal = UploadJournal(directory)
-        val published = drive.files(folder.id, KIND to SNAPSHOT, PROJECT to projectId)
-            .mapNotNull { it.properties[KEY] }.toMutableSet()
         var project = journal.plan() ?: current
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         snapshot@ while (true) {
-            val key = digest(json.encodeToString(project).encodeToByteArray())
-            if (key !in published) {
-                journal.savePlan(project)
+            val key = journal.savePlan(project)
+            if (drive.files(folder.id, KIND to SNAPSHOT, PROJECT to projectId, KEY to key).firstOrNull() == null) {
                 val chunks = chunkSizes(project)
-                val remoteAudio = drive.files(folder.id, KIND to AUDIO, PROJECT to projectId)
-                    .mapNotNull { file -> file.properties[KEY]?.let { it to file } }.toMap()
+                val pathsByKey by lazy(LazyThreadSafetyMode.NONE) {
+                    chunks.entries.associate { (path, bytes) -> digest("$path:$bytes".encodeToByteArray()) to path }
+                }
+                val existingAudio = mutableMapOf<String, BackupAudio>()
+                drive.files(folder.id, KIND to AUDIO, PROJECT to projectId).collect { remote ->
+                    val path = pathsByKey[remote.properties[KEY]]
+                    val checksum = remote.properties[CHECKSUM]
+                    if (path != null && remote.byteCount == chunks.getValue(path) && checksum != null &&
+                        SHA256.matches(checksum) && (remote.sha256 == null || remote.sha256 == checksum)
+                    ) existingAudio[path] = BackupAudio(remote.id, remote.byteCount, checksum)
+                }
                 val audio = linkedMapOf<String, BackupAudio>()
                 report(0, chunks.size)
                 for ((path, bytes) in chunks) {
                     verifyFolder(folder)
-                    val audioKey = digest("$path:$bytes".encodeToByteArray())
-                    val present = remoteAudio[audioKey]
-                    val existingChecksum = present?.properties?.get(CHECKSUM)
-                    if (present != null && present.byteCount == bytes && existingChecksum != null &&
-                        SHA256.matches(existingChecksum) && (present.sha256 == null || present.sha256 == existingChecksum)
-                    ) {
-                        audio[path] = BackupAudio(present.id, bytes, existingChecksum)
+                    val existing = existingAudio.remove(path)
+                    if (existing != null) {
+                        audio[path] = existing
                     } else {
                         val file = localMedia(path)
                         if (!file.isFile || file.length() != bytes) {
@@ -186,7 +223,8 @@ internal class DriveBackupStore(
                             }
                             throw DriveBackupDataException("A project's audio file is missing or incomplete.")
                         }
-                        val checksum = hashFile(file)
+                        val checksum = hashFile(file, buffer)
+                        val audioKey = digest("$path:$bytes".encodeToByteArray())
                         val uploaded = upload(
                             drive, journal, folder, file, "$audioKey.pcm", "application/octet-stream",
                             mapOf(KIND to AUDIO, PROJECT to projectId, KEY to audioKey, CHECKSUM to checksum),
@@ -197,15 +235,18 @@ internal class DriveBackupStore(
                     if (audio.size == chunks.size || audio.size % 10 == 0) report(audio.size, chunks.size)
                 }
 
-                val manifest = json.encodeToString(BackupManifest(FORMAT_VERSION, project, audio)).encodeToByteArray()
-                if (manifest.size.toLong() > MAX_MANIFEST_BYTES) throw DriveBackupDataException("This project has too much edit history for a single Drive backup.")
                 val localManifest = File(directory, "manifest.json")
-                localManifest.writeBytes(manifest)
+                val hash = sha256()
+                DigestOutputStream(localManifest.outputStream().buffered(), hash).use {
+                    json.encodeToStream(BackupManifest(FORMAT_VERSION, project, audio), it)
+                }
+                if (localManifest.length() > MAX_MANIFEST_BYTES) {
+                    throw DriveBackupDataException("This project has too much edit history for a single Drive backup.")
+                }
                 val name = project.title.take(150).ifBlank { "Untitled audiobook" } + SNAPSHOT_SUFFIX
                 // The manifest is the sole publication marker. Uploads in progress never appear in the restore list.
                 upload(drive, journal, folder, localManifest, name, "application/json",
-                    mapOf(KIND to SNAPSHOT, PROJECT to projectId, KEY to key), digest(manifest))
-                published += key
+                    mapOf(KIND to SNAPSHOT, PROJECT to projectId, KEY to key), hash.digest().hexDigest())
             }
             journal.clear()
             if (project == current) return
@@ -240,7 +281,7 @@ internal class DriveBackupStore(
     ): DriveFile {
         val key = properties.getValue(KEY)
         val bytes = file.length()
-        var attempt = journal.ticket()?.takeIf { it.key == key }
+        var attempt = journal.ticket(key)
             ?: UploadTicket(key, drive.generateId(), null).also(journal::saveTicket)
         repeat(2) {
             verifyFolder(folder)
@@ -265,9 +306,13 @@ internal class DriveBackupStore(
                 is DriveClient.UploadProgress.Complete -> {
                     val remote = status.file
                     if (remote.id != attempt.id || remote.byteCount != bytes ||
-                        (remote.sha256 != null && remote.sha256 != checksum) || remote.properties[KEY] != key
-                    ) throw DriveBackupDataException("Google Drive could not verify an uploaded backup file.")
-                    journal.clearTicket()
+                        (remote.sha256 != null && remote.sha256 != checksum) ||
+                        properties.any { (name, value) -> remote.properties[name] != value }
+                    ) {
+                        journal.clearTicket(key)
+                        throw DriveBackupDataException("Google Drive could not verify an uploaded backup file.")
+                    }
+                    journal.clearTicket(key)
                     return remote
                 }
                 DriveClient.UploadProgress.Expired -> {
@@ -288,10 +333,9 @@ internal class DriveBackupStore(
         return file
     }
 
-    private suspend fun hashFile(file: File): String {
+    private suspend fun hashFile(file: File, buffer: ByteArray): String {
         val hash = sha256()
         file.inputStream().use { source ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val count = source.read(buffer)
@@ -317,31 +361,54 @@ internal class DriveBackupStore(
 
     private class UploadJournal(private val directory: File) {
         private val plan = AtomicFile(File(directory, "pending-snapshot.json"))
-        private val ticket = AtomicFile(File(directory, "upload-ticket.json"))
+        private val legacyTicket = AtomicFile(File(directory, "upload-ticket.json"))
+        private val tickets = File(directory, "uploads")
 
         fun plan(): ProjectSnapshot? = read(plan)
-        fun ticket(): UploadTicket? = read(ticket)
-        fun savePlan(project: ProjectSnapshot) = write(plan, json.encodeToString(project))
-        fun saveTicket(upload: UploadTicket) = write(ticket, json.encodeToString(upload))
-        fun clearTicket() = ticket.delete()
+        fun ticket(key: String): UploadTicket? = read<UploadTicket>(ticketFile(key))?.takeIf { it.key == key }
+            ?: read<UploadTicket>(legacyTicket)?.takeIf { it.key == key }
+        fun savePlan(project: ProjectSnapshot): String {
+            val hash = sha256()
+            write(plan) { output -> json.encodeToStream(project, DigestOutputStream(output, hash)) }
+            return hash.digest().hexDigest()
+        }
+
+        private fun ticketFile(key: String) = AtomicFile(File(tickets, "$key.json"))
+
+        fun saveTicket(upload: UploadTicket) {
+            if (!tickets.isDirectory && !tickets.mkdirs()) throw IOException("Could not save the upload session.")
+            write(ticketFile(upload.key)) { it.write(json.encodeToString(upload).encodeToByteArray()) }
+        }
+
+        fun clearTicket(key: String) {
+            ticketFile(key).delete()
+            if (read<UploadTicket>(legacyTicket)?.key == key) legacyTicket.delete()
+        }
+
         fun clear() {
-            clearTicket()
+            legacyTicket.delete()
+            tickets.deleteRecursively()
             plan.delete()
             File(directory, "manifest.json").delete()
         }
 
         private inline fun <reified T> read(file: AtomicFile): T? = try {
-            json.decodeFromString(file.readFully().decodeToString())
+            file.openRead().use { json.decodeFromStream<T>(it) }
         } catch (_: FileNotFoundException) {
+            null
+        } catch (_: SerializationException) {
+            // A damaged journal can be replaced from the current project and verified Drive files.
+            file.delete()
             null
         }
 
-        private fun write(file: AtomicFile, data: String) {
+        private fun write(file: AtomicFile, encode: (OutputStream) -> Unit) {
             val stream = file.startWrite()
             try {
-                stream.write(data.encodeToByteArray())
+                encode(stream)
+                stream.fd.sync()
                 file.finishWrite(stream)
-            } catch (error: IOException) {
+            } catch (error: Exception) {
                 file.failWrite(stream)
                 throw error
             }
@@ -365,8 +432,38 @@ internal class DriveBackupStore(
     }
 }
 
+private class ManifestInput(
+    private val input: InputStream,
+    private var remaining: Long,
+    private val checkActive: () -> Unit,
+) : InputStream() {
+    override fun read(): Int {
+        checkActive()
+        if (remaining == 0L) return -1
+        val value = input.read()
+        if (value < 0) throw DriveBackupDataException("The backup manifest is incomplete.")
+        remaining--
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
+        checkActive()
+        if (count == 0) return 0
+        if (remaining == 0L) return -1
+        val read = input.read(buffer, offset, minOf(remaining, count.toLong()).toInt())
+        if (read < 0) throw DriveBackupDataException("The backup manifest is incomplete.")
+        remaining -= read
+        return read
+    }
+
+    fun verifyComplete() {
+        checkActive()
+        if (remaining != 0L || input.read() != -1) throw DriveBackupDataException("The backup manifest size changed.")
+    }
+}
+
 internal class DriveSelectionChanged : Exception("The selected Drive folder changed.")
-internal class DriveBackupDataException(message: String) : IOException(message)
+internal class DriveBackupDataException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 @Serializable
 private data class BackupManifest(val version: Int, val project: ProjectSnapshot, val audio: Map<String, BackupAudio>)

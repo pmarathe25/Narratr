@@ -6,7 +6,6 @@ import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import dev.narratr.data.SAMPLE_RATE
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 private const val TEMPO_WINDOW = 12L * SAMPLE_RATE
 private const val TEMPO_FADE = SAMPLE_RATE / 100
@@ -24,13 +23,18 @@ internal class Tempo(
     private val editedFrames: Long,
     private val sourceAt: (Long) -> Long,
     private val inputScale: Float,
+    private val inputBuffer: ByteBuffer,
     private val read: (Long, Long, (FloatArray, Int) -> Unit) -> Unit,
 ) {
     private var previous: Window? = null
     private var current: Window? = null
+    private val buffer = FloatArray(AUDIO_BLOCK)
+    private val processor = SonicAudioProcessor().apply {
+        setSpeed(rate.toFloat())
+        configure(AudioProcessor.AudioFormat(SAMPLE_RATE, 1, C.ENCODING_PCM_16BIT))
+    }
 
     fun render(start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
-        val buffer = FloatArray(AUDIO_BLOCK)
         var position = start
         while (position < end) {
             val block = position / TEMPO_WINDOW
@@ -58,21 +62,22 @@ internal class Tempo(
 
     private fun window(index: Long): Window {
         current?.takeIf { it.index == index }?.let { return it }
-        previous?.takeIf { it.index == index }?.let { return it }
+        previous?.takeIf { it.index == index }?.let {
+            previous = current
+            current = it
+            return it
+        }
         val blockStart = index * TEMPO_WINDOW
         val start = (blockStart - TEMPO_CONTEXT).coerceAtLeast(0)
         val end = blockStart + minOf(editedFrames - blockStart, TEMPO_WINDOW + TEMPO_CONTEXT)
         val sourceStart = sourceBoundary(start)
         val sourceEnd = sourceBoundary(end).coerceIn(sourceStart + 1, sourceFrames)
         val expected = (end - start).toInt()
-        var samples = ShortArray(expected + AUDIO_BLOCK)
+        var samples = previous?.samples?.takeIf { it.size >= expected + AUDIO_BLOCK }
+            ?: ShortArray(expected + AUDIO_BLOCK)
         var size = 0
-        val processor = SonicAudioProcessor().apply {
-            setSpeed(rate.toFloat())
-            setPitch(1.0f)
-            configure(AudioProcessor.AudioFormat(SAMPLE_RATE, 1, C.ENCODING_PCM_16BIT))
-            flush()
-        }
+        processor.flush()
+        val active = processor.isActive
         fun drain() {
             val output = processor.output.asShortBuffer()
             val count = output.remaining()
@@ -80,20 +85,19 @@ internal class Tempo(
             output.get(samples, size, count)
             size += count
         }
-        val buffer = ByteBuffer.allocateDirect(AUDIO_BLOCK * 2).order(ByteOrder.nativeOrder())
         read(sourceStart, sourceEnd) { values, count ->
-            if (processor.isActive) {
-                buffer.clear()
-                for (frame in 0 until count) buffer.putShort(pcm16(values[frame] * inputScale))
-                buffer.flip()
-                processor.queueInput(buffer)
+            if (active) {
+                inputBuffer.clear()
+                for (frame in 0 until count) inputBuffer.putShort(pcm16(values[frame] * inputScale))
+                inputBuffer.flip()
+                processor.queueInput(inputBuffer)
                 drain()
             } else {
                 if (size + count > samples.size) samples = samples.copyOf(maxOf(size + count, samples.size * 2))
                 for (frame in 0 until count) samples[size++] = pcm16(values[frame] * inputScale)
             }
         }
-        if (processor.isActive) {
+        if (active) {
             processor.queueEndOfStream()
             drain()
         }
@@ -117,7 +121,7 @@ internal class Tempo(
         val index: Long,
         private val start: Long,
         private val expected: Int,
-        private val samples: ShortArray,
+        val samples: ShortArray,
         private val size: Int,
         private val outputGain: Float,
     ) {

@@ -46,13 +46,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.narratr.backup.DriveBackupDialog
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.ProjectSummary
 import dev.narratr.data.TakeKind
+import dev.narratr.export.ExportDestination
+import dev.narratr.export.wholeBookMp3Name
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
@@ -80,12 +84,34 @@ private val CaptureRequestSaver = Saver<CaptureMode?, String>(
 @Composable
 internal fun NarratrApp(model: StudioModel) {
     val selected by model.projectId.collectAsStateWithLifecycle()
-    val books by model.library.collectAsStateWithLifecycle(initialValue = emptyList())
     val notice by model.notice.collectAsStateWithLifecycle()
     val capture by RecordingService.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var driveOpen by rememberSaveable { mutableStateOf(false) }
     var newProject by rememberSaveable { mutableStateOf(false) }
+    var exportProjectId by rememberSaveable { mutableStateOf<String?>(null) }
+    fun finishExport(destination: ExportDestination?) {
+        val projectId = exportProjectId ?: return
+        exportProjectId = null
+        model.finishExportSelection(projectId, destination)
+    }
+    val wholeFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mpeg")) { uri ->
+        finishExport(uri?.let { ExportDestination.WholeBook(it, createdByPicker = true) })
+    }
+    val sectionFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        finishExport(uri?.let { ExportDestination.Sections(it) })
+    }
+    fun chooseExport(book: ProjectSnapshot, sections: Boolean) {
+        if (exportProjectId != null) return
+        exportProjectId = book.id
+        model.prepareExport(book)
+        try {
+            if (sections) sectionFolder.launch(null) else wholeFile.launch(wholeBookMp3Name(book.title))
+        } catch (error: ActivityNotFoundException) {
+            finishExport(null)
+            model.report("The file picker could not open on this device.")
+        }
+    }
 
     LaunchedEffect(notice) {
         val message = notice ?: return@LaunchedEffect
@@ -101,6 +127,7 @@ internal fun NarratrApp(model: StudioModel) {
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
             val id = selected
             if (id == null) {
+                val books by model.library.collectAsStateWithLifecycle(initialValue = null)
                 Library(
                     books,
                     capture,
@@ -111,13 +138,13 @@ internal fun NarratrApp(model: StudioModel) {
             } else {
                 key(id) {
                     val selectedFlow = remember(id) { model.repository.observeProject(id) }
-                    val book by selectedFlow.collectAsStateWithLifecycle(initialValue = books.firstOrNull { it.id == id })
+                    val book by selectedFlow.collectAsStateWithLifecycle(initialValue = null)
                     val current = book
                     BackHandler { model.open(null) }
                     if (current == null) {
                         Text("Opening project…", Modifier.padding(24.dp), color = Muted)
                     } else {
-                        Editor(current, capture, model, { model.open(null) }, { driveOpen = true })
+                        Editor(current, capture, model, { model.open(null) }, { driveOpen = true }, ::chooseExport)
                     }
                 }
             }
@@ -149,7 +176,7 @@ internal fun NarratrApp(model: StudioModel) {
 
 @Composable
 private fun Library(
-    books: List<ProjectSnapshot>,
+    books: List<ProjectSummary>?,
     capture: CaptureState,
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
@@ -182,7 +209,9 @@ private fun Library(
                 Button(onClick = onCreate) { Text("New audiobook") }
             }
         }
-        if (books.isEmpty()) {
+        if (books == null) {
+            item { Text("Opening library…", color = Muted) }
+        } else if (books.isEmpty()) {
             item {
                 Surface(shape = RoundedCornerShape(18.dp), color = Panel) {
                     Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -196,7 +225,7 @@ private fun Library(
                 }
             }
         }
-        items(books, key = { it.id }) { book ->
+        items(books.orEmpty(), key = { it.id }) { book ->
             Surface(onClick = { onOpen(book.id) }, shape = RoundedCornerShape(16.dp), color = Panel) {
                 Row(
                     Modifier.fillMaxWidth().padding(16.dp),
@@ -204,8 +233,8 @@ private fun Library(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(book.title, style = MaterialTheme.typography.titleLarge)
-                        val sections = book.timeline.sections.size
+                        Text(book.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val sections = book.sectionCount
                         Text(
                             if (capture.isActive && capture.projectId == book.id) "Recording session active"
                             else "${clock(book.durationFrames)}  ·  $sections ${if (sections == 1) "section" else "sections"}",
@@ -220,11 +249,13 @@ private fun Library(
     }
 }
 
+internal data class CaptureLauncher(val launch: (CaptureMode) -> Unit, val pending: CaptureMode?)
+
 @Composable
 internal fun rememberCaptureLauncher(
     projectId: String,
     model: StudioModel,
-): (CaptureMode) -> Unit {
+): CaptureLauncher {
     val context = LocalContext.current
     var pending by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
     var askedForNotifications by rememberSaveable { mutableStateOf(false) }
@@ -273,14 +304,15 @@ internal fun rememberCaptureLauncher(
         }
     }
 
-    return { mode ->
+    return CaptureLauncher(launch = launch@ { mode ->
+        if (pending != null) return@launch
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             withMicrophone(mode)
         } else {
             pending = mode
             microphone.launch(Manifest.permission.RECORD_AUDIO)
         }
-    }
+    }, pending = pending)
 }
 
 @Composable

@@ -2,9 +2,10 @@ Narratr uses the LAME 3.100 MP3 encoder (https://lame.sourceforge.io/).
 LAME is bundled as the shared library libmp3lame.so under the GNU Library
 General Public License. A copy of the license is in LAME.txt.
 
-Unmodified upstream encoder sources and the Android build configuration
-are in app/src/main/cpp/lame in the Narratr source distribution. The
-upstream release archive has SHA-256
+The encoder sources and Android build configuration are in
+app/src/main/cpp/lame in the Narratr source distribution. Narratr changed
+the bit mask in VbrTag.c on 2026-11-28 to avoid undefined signed shifts.
+The upstream release archive has SHA-256
 ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
 and is available from the LAME site or from
 https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz.

@@ -27,24 +27,26 @@ internal fun sectionMp3Ranges(totalFrames: Long, sections: List<ExportSection>):
 }
 
 private fun safeMp3Title(title: String, fallback: String): String {
-    // Preserve Unicode characters while limiting bytes for folders backed by filesystems.
-    val sanitized = title.map { character ->
-        if (character.isISOControl() || character in "/\\:*?\"<>|") '_' else character
-    }.joinToString("").trim { it.isWhitespace() || it == '.' }
-    var offset = 0
-    var bytes = 0
-    while (offset < sanitized.length) {
-        val codePoint = sanitized.codePointAt(offset)
-        val byteCount = when {
-            codePoint <= 0x7f -> 1
-            codePoint <= 0x7ff -> 2
-            codePoint <= 0xffff -> 3
-            else -> 4
+    val sanitized = buildString(120) {
+        var offset = 0
+        var bytes = 0
+        while (offset < title.length) {
+            val start = offset
+            val codePoint = title.codePointAt(start)
+            offset += Character.charCount(codePoint)
+            val character = title[start]
+            val unsafe = character.isISOControl() || character in "/\\:*?\"<>|"
+            if (isEmpty() && !unsafe && (character.isWhitespace() || character == '.')) continue
+            val byteCount = when {
+                unsafe || codePoint <= 0x7f -> 1
+                codePoint <= 0x7ff -> 2
+                codePoint <= 0xffff -> 3
+                else -> 4
+            }
+            if (bytes + byteCount > 120) break
+            if (unsafe) append('_') else append(title, start, offset)
+            bytes += byteCount
         }
-        if (bytes + byteCount > 120) break
-        bytes += byteCount
-        offset += Character.charCount(codePoint)
     }
-    return sanitized.substring(0, offset).trimEnd { it.isWhitespace() || it == '.' }
-        .ifEmpty { fallback }
+    return sanitized.trimEnd { it.isWhitespace() || it == '.' }.ifEmpty { fallback }
 }

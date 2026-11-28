@@ -19,6 +19,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -28,6 +29,71 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class DriveRecoveryTest {
+    @Test
+    fun verificationFailureCanReuploadAudioAndMovedSnapshotsCannotBeRestored() = runBlocking<Unit> {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val preferencesKey = "drive-test-${UUID.randomUUID()}"
+        val context = object : ContextWrapper(target) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(if (name == "drive-backup") preferencesKey else name, mode)
+        }
+        val repository = ProjectRepository.open(target)
+        val project = repository.createProject("Verified audio")
+        val directory = File(context.filesDir, "takes/test-${project.id}").apply { mkdirs() }
+        val path = "takes/${directory.name}/clip.pcm"
+        File(context.filesDir, path).writeBytes(ByteArray(32))
+        val fake = FakeDrive()
+        val store = DriveBackupStore(context, fake::connection) { "token" }
+        try {
+            repository.beginTake(project.id, "take", TakeKind.RETAKE)
+            repository.commitTake(project.id, "take", listOf(PcmChunk(path, 16)), emptyList())
+            val folder = store.choose(FakeDrive.FOLDER, "token")
+            fake.corruptNextUpload = true
+            try {
+                store.publish(folder, project.id, network = null) { _, _ -> }
+                throw AssertionError("Drive's checksum differs")
+            } catch (expected: DriveBackupDataException) {
+                assertTrue(expected.message.orEmpty().contains("verify"))
+            }
+            assertTrue(store.list(folder).isEmpty())
+            store.publish(folder, project.id, network = null) { _, _ -> }
+            val published = store.list(folder).single()
+            fake.move(published.id)
+            try {
+                store.restore(folder, published.id)
+                throw AssertionError("The manifest moved out of the selected folder")
+            } catch (expected: DriveBackupDataException) {
+                assertTrue(expected.message.orEmpty().contains("folder"))
+            }
+        } finally {
+            repository.discardTake(project.id, "take")
+            directory.deleteRecursively()
+            target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun fragmentedRateLimitResponseRemainsRetryable() = runBlocking<Unit> {
+        val client = DriveClient("token", openConnection = { endpoint -> object : HttpURLConnection(endpoint) {
+            override fun connect() = Unit
+            override fun disconnect() = Unit
+            override fun usingProxy() = false
+            override fun getResponseCode() = 403
+            override fun getErrorStream() = object : ByteArrayInputStream(
+                """{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}""".encodeToByteArray(),
+            ) {
+                override fun read(bytes: ByteArray, offset: Int, count: Int): Int =
+                    super.read(bytes, offset, minOf(4, count))
+            }
+        } })
+        try {
+            client.account()
+            throw AssertionError("Drive returned a rate limit")
+        } catch (expected: DriveHttpException) {
+            assertTrue(expected.retryable)
+        }
+    }
+
     @Test
     fun interruptedUploadPreservesOldSnapshotAndResumesBeforeEditableRestore() = runBlocking<Unit> {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
@@ -80,6 +146,9 @@ class DriveRecoveryTest {
 
         val restartedStore = DriveBackupStore(context, fake::connection) { "token" }
         assertEquals(folder, restartedStore.selection())
+        // Drive can omit an earlier upload from a listing. Replacing that small file must
+        // preserve the later file's session and the first block Drive already accepted.
+        fake.omitFirstAudioInNextListing = true
         restartedStore.publish(folder, original.id, network = null) { _, _ -> }
         val backups = restartedStore.list(folder)
         assertEquals(2, backups.size)
@@ -132,8 +201,14 @@ class DriveRecoveryTest {
         private val sessions = mutableMapOf<String, Upload>()
         private var nextId = 1
         var interruptNextAudioBlock = false
+        var corruptNextUpload = false
+        var omitFirstAudioInNextListing = false
         var largeFileSessionCount = 0
         val largeFileUploadOffsets = mutableListOf<Long>()
+
+        fun move(id: String) {
+            files.getValue(id).metadata.put("parents", JSONArray().put("elsewhere"))
+        }
 
         fun connection(endpoint: URL): HttpURLConnection = object : HttpURLConnection(endpoint) {
             private val body = ByteArrayOutputStream()
@@ -162,7 +237,11 @@ class DriveRecoveryTest {
                 val matches = files.values.filter { file -> filters.all { (key, value) ->
                     file.metadata.getJSONObject("appProperties").optString(key) == value
                 } }
-                return json(JSONObject().put("files", JSONArray(matches.map { it.metadata })))
+                val listed = if (omitFirstAudioInNextListing && ("narratrKind" to "audio-v1") in filters) {
+                    omitFirstAudioInNextListing = false
+                    matches.drop(1)
+                } else matches
+                return json(JSONObject().put("files", JSONArray(listed.map { it.metadata })))
             }
             if (uri.path == "/upload/drive/v3/files" && method == "POST") {
                 val metadata = JSONObject(body.decodeToString())
@@ -192,6 +271,10 @@ class DriveRecoveryTest {
                 }
                 if (session.bytes.size() < total) return partial(session)
                 val bytes = session.bytes.toByteArray()
+                if (corruptNextUpload) {
+                    corruptNextUpload = false
+                    bytes[0] = bytes[0].inc()
+                }
                 val metadata = session.metadata.put("size", bytes.size.toString())
                     .put("sha256Checksum", sha256().digest(bytes).hexDigest())
                     .put("modifiedTime", "2026-11-27T18:00:00.000Z")

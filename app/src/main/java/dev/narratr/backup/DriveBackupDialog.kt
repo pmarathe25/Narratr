@@ -100,8 +100,8 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         }
         folder = store.choose(id, token)
         refresh++
-        ProjectRepository.open(context).listProjects().forEach {
-            DriveBackup.enqueueAutomatic(context, it.id)
+        ProjectRepository.open(context).listProjectIds().forEach { projectId ->
+            DriveBackup.enqueueAutomatic(context, projectId)
         }
     }
 

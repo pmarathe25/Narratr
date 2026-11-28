@@ -26,12 +26,12 @@ import kotlinx.coroutines.withContext
 internal class StudioModel(app: Application) : AndroidViewModel(app) {
     val repository = ProjectRepository.open(app)
     val renderer = AudioRenderer(app.filesDir)
-    val library = repository.observeProjects()
+    val library = repository.observeProjectSummaries()
 
     private val selectedProject = MutableStateFlow<String?>(null)
     val projectId: StateFlow<String?> = selectedProject.asStateFlow()
 
-    private val playbackEngine = TimelinePlayback(renderer)
+    private val playbackEngine = TimelinePlayback(app, renderer)
     private var playbackGeneration = 0L
     private val mutableListening = MutableStateFlow<PlaybackStatus?>(null)
     val listening = mutableListening.asStateFlow()
@@ -84,6 +84,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
                 start = start,
                 endExclusive = end,
                 cleaned = cleaned,
+                transient = preview,
                 onPosition = { frame ->
                     viewModelScope.launch {
                         if (playbackGeneration == generation) {
@@ -138,29 +139,33 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun export(book: ProjectSnapshot, destination: ExportDestination) {
-        if (exportJob?.isActive == true) return
+        if (exportJob?.isCompleted == false) return
         stopPlayback()
+        val totalFrames = book.durationFrames
         mutableExport.value = ExportStatus("Measuring loudness", null)
         exportJob = viewModelScope.launch {
             try {
                 val context = getApplication<Application>()
                 val files: List<Uri> = Mp3Exporter(context).export(
                     destination = destination,
-                    totalFrames = book.durationFrames,
+                    totalFrames = totalFrames,
                     sections = book.timeline.sections.map { ExportSection(it.title, it.frame) },
                 ) { emit ->
                     withContext(Dispatchers.IO) {
                         val scope = currentCoroutineContext()
-                        val profile = renderer.scanMastering(book, checkActive = { scope.ensureActive() })
-                        mutableExport.value = ExportStatus("Encoding MP3", 0f)
                         var encoded = 0L
-                        renderer.render(book, mastering = profile, checkActive = { scope.ensureActive() }) { data, count ->
+                        var lastReported = 0L
+                        val reportInterval = maxOf(SAMPLE_RATE / 5L, totalFrames / 200)
+                        renderer.renderMastered(
+                            book, checkActive = { scope.ensureActive() },
+                            onMeasured = { mutableExport.value = ExportStatus("Encoding MP3", 0f) },
+                        ) { data, count ->
                             emit(data, count)
                             encoded += count
-                            mutableExport.value = ExportStatus(
-                                "Encoding MP3",
-                                (encoded.toDouble() / book.durationFrames).toFloat().coerceIn(0f, 1f),
-                            )
+                            if (encoded - lastReported >= reportInterval || encoded == totalFrames) {
+                                lastReported = encoded
+                                mutableExport.value = ExportStatus("Encoding MP3", (encoded.toDouble() / totalFrames).toFloat())
+                            }
                         }
                     }
                 }

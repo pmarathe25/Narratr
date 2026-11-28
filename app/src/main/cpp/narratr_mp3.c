@@ -3,6 +3,21 @@
 
 #include "lame.h"
 
+// Matches MAX_ENCODE_FRAMES and the output capacity in LameMp3.kt.
+#define MAX_PCM_FRAMES 8192
+#define MP3_BUFFER_SIZE 18000
+
+static jint copy_output(JNIEnv *env, jbyteArray target, const unsigned char *buffer, int size)
+{
+    if (size > (*env)->GetArrayLength(env, target)) {
+        return -1;
+    }
+    if (size > 0) {
+        (*env)->SetByteArrayRegion(env, target, 0, size, (const jbyte *)buffer);
+    }
+    return size;
+}
+
 JNIEXPORT jlong JNICALL
 Java_dev_narratr_export_LameNative_create(JNIEnv *env, jobject object)
 {
@@ -32,54 +47,40 @@ Java_dev_narratr_export_LameNative_encode(JNIEnv *env, jobject object,
                                          jlong handle, jshortArray pcm,
                                          jint offset, jint count, jbyteArray mp3)
 {
-    jsize mp3_size = (*env)->GetArrayLength(env, mp3);
-    jshort *samples = (*env)->GetShortArrayElements(env, pcm, NULL);
-    if (samples == NULL) {
+    jsize pcm_size = (*env)->GetArrayLength(env, pcm);
+    if (offset < 0 || count < 0 || count > MAX_PCM_FRAMES || offset > pcm_size - count) {
         return -1;
     }
-    jbyte *output = (*env)->GetByteArrayElements(env, mp3, NULL);
-    if (output == NULL) {
-        (*env)->ReleaseShortArrayElements(env, pcm, samples, JNI_ABORT);
+    jshort samples[MAX_PCM_FRAMES];
+    (*env)->GetShortArrayRegion(env, pcm, offset, count, samples);
+    if ((*env)->ExceptionCheck(env)) {
         return -1;
     }
 
+    unsigned char output[MP3_BUFFER_SIZE];
     lame_t encoder = (lame_t)(intptr_t)handle;
-    int size = lame_encode_buffer(encoder, samples + offset, NULL, count,
-                                  (unsigned char *)output, mp3_size);
-    (*env)->ReleaseByteArrayElements(env, mp3, output, size > 0 ? 0 : JNI_ABORT);
-    (*env)->ReleaseShortArrayElements(env, pcm, samples, JNI_ABORT);
-    return size;
+    int size = lame_encode_buffer(encoder, samples, NULL, count, output, sizeof(output));
+    return copy_output(env, mp3, output, size);
 }
 
 JNIEXPORT jint JNICALL
 Java_dev_narratr_export_LameNative_flush(JNIEnv *env, jobject object,
                                         jlong handle, jbyteArray mp3)
 {
-    jsize mp3_size = (*env)->GetArrayLength(env, mp3);
-    jbyte *output = (*env)->GetByteArrayElements(env, mp3, NULL);
-    if (output == NULL) {
-        return -1;
-    }
+    unsigned char output[MP3_BUFFER_SIZE];
     int size = lame_encode_flush((lame_t)(intptr_t)handle,
-                                 (unsigned char *)output, mp3_size);
-    (*env)->ReleaseByteArrayElements(env, mp3, output, size > 0 ? 0 : JNI_ABORT);
-    return size;
+                                 output, sizeof(output));
+    return copy_output(env, mp3, output, size);
 }
 
 JNIEXPORT jint JNICALL
 Java_dev_narratr_export_LameNative_tag(JNIEnv *env, jobject object,
                                       jlong handle, jbyteArray mp3)
 {
-    jsize mp3_size = (*env)->GetArrayLength(env, mp3);
-    jbyte *output = (*env)->GetByteArrayElements(env, mp3, NULL);
-    if (output == NULL) {
-        return -1;
-    }
+    unsigned char output[MP3_BUFFER_SIZE];
     size_t size = lame_get_lametag_frame((lame_t)(intptr_t)handle,
-                                       (unsigned char *)output, (size_t)mp3_size);
-    (*env)->ReleaseByteArrayElements(env, mp3, output,
-                                    size > 0 && size <= (size_t)mp3_size ? 0 : JNI_ABORT);
-    return size <= (size_t)mp3_size ? (jint)size : -1;
+                                       output, sizeof(output));
+    return size <= sizeof(output) ? copy_output(env, mp3, output, (int)size) : -1;
 }
 
 JNIEXPORT void JNICALL

@@ -3,6 +3,7 @@ package dev.narratr.recording
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.data.ProjectRepository
+import dev.narratr.data.PcmChunk
 import dev.narratr.data.TakeKind
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -16,6 +17,34 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RecordingRecoveryTest {
+    @Test
+    fun replayedRoomToneJournalKeepsTheNewerAssignment() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = ProjectRepository.open(context)
+        val project = repository.createProject("Room-tone recovery")
+        repository.beginTake(project.id, "narration", TakeKind.RECORDING)
+        repository.commitTake(project.id, "narration", listOf(PcmChunk("audio/narration.pcm", 10)), emptyList())
+
+        suspend fun recordTone(): CaptureJournal {
+            val takeId = UUID.randomUUID().toString()
+            val state = CaptureState(project.id, takeId, CaptureMode.RoomTone("narration"))
+            val journal = CaptureJournal.create(context.filesDir, state, 1)
+            journal.write(shortArrayOf(1, 2), 2, ByteArray(4))
+            journal.finish(message = null, cancel = false)
+            return journal
+        }
+
+        val first = recordTone()
+        val replay = CaptureJournal.read(first.directory)
+        first.publish(repository)
+        assertEquals(first.takeId, repository.getProject(project.id)?.takes?.first()?.roomToneTakeId)
+
+        val second = recordTone()
+        second.publish(repository)
+        replay.publish(repository)
+        assertEquals(second.takeId, repository.getProject(project.id)?.takes?.first()?.roomToneTakeId)
+    }
+
     @Test
     fun interruptedChunksAndSectionRecoverExactlyOnceBeforeNextAppend() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

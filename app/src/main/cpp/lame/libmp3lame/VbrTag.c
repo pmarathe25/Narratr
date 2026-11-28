@@ -251,7 +251,8 @@ IsVbrTag(const unsigned char *buf)
     return (isTag0 || isTag1);
 }
 
-#define SHIFT_IN_BITS_VALUE(x,n,v) ( x = (x << (n)) | ( (v) & ~(-1 << (n)) ) )
+/* Narratr, 2026-11-28: use an unsigned mask to avoid shifting a negative value. */
+#define SHIFT_IN_BITS_VALUE(x,n,v) ( x = (x << (n)) | ((v) & ((1u << (n)) - 1u)) )
 
 static void
 setLameTagFrameHeader(lame_internal_flags const *gfc, unsigned char *buffer)

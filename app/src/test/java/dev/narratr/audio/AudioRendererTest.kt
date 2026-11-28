@@ -25,6 +25,40 @@ class AudioRendererTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun unchangedPcmIsExactAcrossBlocksAndFileBoundaries() {
+        val first = ShortArray(AUDIO_BLOCK + 21) { (it * 113).toShort() }
+        val second = ShortArray(AUDIO_BLOCK + 7) { (-it * 231).toShort() }
+        first[0] = Short.MIN_VALUE
+        second[0] = Short.MAX_VALUE
+        val take1 = source(temporary.root, "first", first.size) { first[it] }
+        val take2 = source(temporary.root, "second", second.size) { second[it] }
+        val take = take1.copy(chunks = take1.chunks + take2.chunks)
+        val book = ProjectSnapshot("project", "Chunks", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+        ))
+        val renderer = AudioRenderer(temporary.root)
+        val expected = first + second
+        assertArrayEquals(expected, rendered(renderer, book))
+        assertArrayEquals(expected.copyOfRange(3, expected.size - 5), rendered(renderer, book, 3, take.frameCount - 5))
+    }
+
+    @Test
+    fun tempoWindowReuseKeepsSeeksIdenticalToASingleRender() {
+        val root = temporary.root
+        val take = source(root, "tempo", 32 * SAMPLE_RATE) { frame ->
+            tone(frame, 200 + frame / SAMPLE_RATE, 8_000)
+        }
+        val book = ProjectSnapshot("project", "Tempo", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount, rate = 0.8)),
+        ))
+        val renderer = AudioRenderer(root)
+        val full = rendered(renderer, book)
+        val start = 36 * SAMPLE_RATE - 5_000
+        val end = start + 20_000
+        assertArrayEquals(full.copyOfRange(start, end), rendered(renderer, book, start.toLong(), end.toLong()))
+    }
+
+    @Test
     fun retakeCrossfadesBothJoinsWithForwardSourceHandles() {
         val root = temporary.root
         val original = source(root, "original", 1_200) { (it * 10).toShort() }
@@ -87,6 +121,16 @@ class AudioRendererTest {
         val renderer = AudioRenderer(root)
         val profile = renderer.scanMastering(book)
         val mastered = rendered(renderer, book, profile = profile)
+        val streamed = ShortArray(mastered.size)
+        var measured = false
+        var written = 0
+        renderer.renderMastered(book, checkActive = {}, onMeasured = { measured = true }) { samples, count ->
+            assertTrue(measured)
+            samples.copyInto(streamed, written, 0, count)
+            written += count
+        }
+        assertEquals(mastered.size, written)
+        assertArrayEquals(mastered, streamed)
         val meter = LoudnessMeter()
         val peak = TruePeakMeter()
         for (sample in mastered) {

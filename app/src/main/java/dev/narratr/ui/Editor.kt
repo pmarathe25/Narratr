@@ -1,7 +1,5 @@
 package dev.narratr.ui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -44,8 +42,7 @@ import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.ReviewFlag
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
-import dev.narratr.export.ExportDestination
-import dev.narratr.export.wholeBookMp3Name
+import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CaptureState
 import kotlin.math.roundToLong
 
@@ -64,10 +61,11 @@ internal fun Editor(
     model: StudioModel,
     onBack: () -> Unit,
     onDrive: () -> Unit,
+    onExport: (ProjectSnapshot, Boolean) -> Unit,
 ) {
     val id = book.id
-    val total = book.durationFrames
     val timeline = book.timeline
+    val total = remember(timeline.spans) { timeline.durationFrames }
     val active by model.listening.collectAsStateWithLifecycle()
     val exporting by model.exporting.collectAsStateWithLifecycle()
     val playing = active?.takeIf { it.projectId == id && !it.preview }
@@ -84,13 +82,7 @@ internal fun Editor(
     val end = start + viewport
     val cachedWaveform = remember { WaveformCache(model.renderer) }
     val canEdit = !capture.isActive && exporting == null
-    val startRecording = rememberCaptureLauncher(id, model)
-    val wholeFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mpeg")) { uri ->
-        model.finishExportSelection(id, uri?.let { ExportDestination.WholeBook(it) })
-    }
-    val sectionFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        model.finishExportSelection(id, uri?.let { ExportDestination.Sections(it) })
-    }
+    val (startRecording, captureRequest) = rememberCaptureLauncher(id, model)
 
     fun seek(frame: Long, reveal: Boolean = false) {
         model.stopPlayback()
@@ -108,11 +100,10 @@ internal fun Editor(
         viewportStart = (center - newViewport / 2).coerceIn(0L, total - newViewport)
     }
 
-    LaunchedEffect(playing?.frame, viewport, maximumStart) {
-        val frame = playing?.frame ?: return@LaunchedEffect
-        if (frame < start || frame > end) {
-            viewportStart = (frame - viewport / 8).coerceIn(0L, maximumStart)
-        }
+    val frameOutsideViewport = playing?.frame?.takeIf { it !in start..end }
+    LaunchedEffect(frameOutsideViewport, viewport, maximumStart) {
+        val frame = frameOutsideViewport ?: return@LaunchedEffect
+        viewportStart = (frame - viewport / 8).coerceIn(0L, maximumStart)
     }
     LazyColumn(
         Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 18.dp),
@@ -194,7 +185,9 @@ internal fun Editor(
                                 Text("Window starts at ${clock((it.toDouble() * maximumStart).roundToLong())}", color = Muted)
                             }
                         }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    }
+                    if (total > 0 || book.undo.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        if (total > 0) {
                             Button(
                                 enabled = !capture.isActive,
                                 onClick = {
@@ -213,14 +206,14 @@ internal fun Editor(
                                     }
                                 },
                             ) { Text("Flag playhead") }
-                            TextButton(
-                                enabled = canEdit && book.undo.isNotEmpty(),
-                                onClick = {
-                                    model.stopPlayback()
-                                    model.action { model.repository.undo(id) }
-                                },
-                            ) { Text("Undo") }
                         }
+                        TextButton(
+                            enabled = canEdit && book.undo.isNotEmpty(),
+                            onClick = {
+                                model.stopPlayback()
+                                model.action { model.repository.undo(id) }
+                            },
+                        ) { Text("Undo") }
                     }
                     selection?.let { selected ->
                         HorizontalDivider(color = FineLine)
@@ -309,7 +302,7 @@ internal fun Editor(
             }
         }
         Tool.Retake -> selection?.let { selected ->
-            RetakeDialog(book, selected, capture, model, startRecording, ::closeTool) {
+            RetakeDialog(book, selected, capture, captureRequest == CaptureMode.Retake, model, startRecording, ::closeTool) {
                 selection = null
                 closeTool()
             }
@@ -325,12 +318,10 @@ internal fun Editor(
         }
         Tool.Export -> ExportDialog(::closeTool, wholeBook = {
             closeTool()
-            model.prepareExport(book)
-            wholeFile.launch(wholeBookMp3Name(book.title))
+            onExport(book, false)
         }, sections = {
             closeTool()
-            model.prepareExport(book)
-            sectionFolder.launch(null)
+            onExport(book, true)
         })
         null -> Unit
     }
@@ -342,7 +333,7 @@ internal fun Editor(
             confirmLabel = "Save",
             initial = section.title,
             onDismiss = { sectionToEdit = null },
-            extra = if (section.frame == 0L) null else {
+            extra = if (section.id == timeline.sections.firstOrNull()?.id) null else {
                 {
                     TextButton(onClick = {
                         sectionToEdit = null

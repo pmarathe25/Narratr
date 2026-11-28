@@ -44,7 +44,7 @@ internal fun measureMastering(render: ((FloatArray, Int) -> Unit) -> Unit): Mast
     // The final constant correction covers intersample peaks after changing limiter gain.
     for (attempt in 0..1) {
         val limited = measure { emit ->
-            val limiter = MasteringStream(profile, emit)
+            val limiter = MasteringStream(profile.gain, emit)
             render(limiter::accept)
             limiter.finish()
         }
@@ -78,7 +78,7 @@ private fun measure(render: ((FloatArray, Int) -> Unit) -> Unit): Measurement {
 private data class Measurement(val lufs: Double, val peak: Double)
 
 internal class MasteringStream(
-    private val profile: MasteringProfile,
+    private val gain: Float,
     private val emit: (FloatArray, Int) -> Unit,
 ) {
     private var next = FloatArray(LIMIT_BLOCK)
@@ -91,15 +91,8 @@ internal class MasteringStream(
     private val limit = amplitude(CEILING_DBTP - 0.55).toFloat()
 
     fun accept(samples: FloatArray, count: Int) {
-        if (!profile.useLimiter) {
-            if (profile.gain != 1f) {
-                for (index in 0 until count) samples[index] *= profile.gain
-            }
-            emit(samples, count)
-            return
-        }
         for (index in 0 until count) {
-            val value = samples[index] * profile.gain
+            val value = samples[index] * gain
             next[nextSize++] = value
             nextPeak = maxOf(nextPeak, abs(value))
             if (nextSize == next.size) pushBlock()
@@ -107,7 +100,6 @@ internal class MasteringStream(
     }
 
     fun finish() {
-        if (!profile.useLimiter) return
         if (nextSize > 0) pushBlock()
         emitPending(1f)
         pendingSize = 0

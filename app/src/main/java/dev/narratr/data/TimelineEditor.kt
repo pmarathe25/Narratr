@@ -127,11 +127,18 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
             cursor = end
         }
     }
-    private val byTake = placed.groupBy { it.span.takeId }
+    private val byTake by lazy(LazyThreadSafetyMode.NONE) { placed.groupBy { it.span.takeId } }
     val duration: Long = placed.lastOrNull()?.end ?: 0L
 
-    private fun containing(frame: Long): PlacedSpan? =
-        placed.firstOrNull { frame < it.end } ?: placed.lastOrNull()
+    private fun containing(frame: Long): PlacedSpan? {
+        var low = 0
+        var high = placed.size
+        while (low < high) {
+            val middle = low + (high - low) / 2
+            if (frame < placed[middle].end) high = middle else low = middle + 1
+        }
+        return placed.getOrNull(low) ?: placed.lastOrNull()
+    }
 
     fun anchorAt(frame: Long): SourcePosition? {
         val position = containing(frame) ?: return null
@@ -151,9 +158,7 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
         val position = takeSpans.firstOrNull { anchor.sourceFrame in it.span.sourceStart until it.span.sourceEnd }
             ?: takeSpans.lastOrNull { anchor.sourceFrame == it.span.sourceEnd }
             ?: return null
-        val localFrame = position.span.outputOffset(anchor.sourceFrame)
-        val adjustment = if (position.span.rate == anchor.referenceRate) anchor.outputAdjustment else 0L
-        return position.start + (localFrame + adjustment).coerceIn(0L, position.span.frameCount)
+        return position.start + position.span.anchoredOffset(anchor)
     }
 
     fun mapFrame(from: TimelineLayout, frame: Long): Long = when (frame) {
@@ -172,6 +177,10 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
             val span = position.span
             val sourceCuts = cuts.filter { it > position.start && it < position.end }
                 .map { span.sourceAt(it - position.start) }
+            if (sourceCuts.isEmpty()) {
+                add(position)
+                continue
+            }
             val boundaries = (listOf(span.sourceStart) + sourceCuts + span.sourceEnd).distinct()
             for ((start, end) in boundaries.zipWithNext()) {
                 add(PlacedSpan(
@@ -184,6 +193,26 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
     }
 
     data class PlacedSpan(val span: TimelineSpan, val start: Long, val end: Long)
+}
+
+/** Resolve one anchor without building an index for a historical edit. */
+internal fun List<TimelineSpan>.frameOf(anchor: SourcePosition): Long? {
+    var start = 0L
+    var lastMatchingEnd: Long? = null
+    for (span in this) {
+        if (span.takeId == anchor.takeId) {
+            if (anchor.sourceFrame in span.sourceStart until span.sourceEnd) return start + span.anchoredOffset(anchor)
+            if (anchor.sourceFrame == span.sourceEnd) lastMatchingEnd = start + span.anchoredOffset(anchor)
+        }
+        start += span.frameCount
+    }
+    return lastMatchingEnd
+}
+
+private fun TimelineSpan.anchoredOffset(anchor: SourcePosition): Long {
+    val offset = outputOffset(anchor.sourceFrame)
+    if (rate != anchor.referenceRate) return offset
+    return offset + anchor.outputAdjustment.coerceIn(-offset, frameCount - offset)
 }
 
 internal fun List<TimelineSpan>.coalesced(): List<TimelineSpan> = buildList {

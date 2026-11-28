@@ -11,6 +11,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private const val MAX_ENCODE_FRAMES = 8192
+private const val STAGED_MP3_PREFIX = "narratr-export-"
+private const val STAGED_MP3_SUFFIX = ".mp3"
+private val stagedMp3Name = Regex("${STAGED_MP3_PREFIX}[0-9]+\\.mp3")
 
 // LAME 3.100 rewrites shared quantization tables when an encoder is initialized.
 private val encoderLock = Mutex()
@@ -28,6 +31,9 @@ internal suspend fun encodeMp3(
         require(range.endFrame > precedingEnd)
         precedingEnd = range.endFrame
     }
+    // No encoder is active under this lock, so a leftover stage belongs to a stopped process.
+    cacheDir.listFiles { _, name -> stagedMp3Name.matches(name) }
+        ?.forEach { if (it.isFile) it.delete() }
     val exportContext = currentCoroutineContext()
     var position = 0L
     var rangeIndex = 0
@@ -108,7 +114,7 @@ private class StagedMp3 private constructor(
 
     companion object {
         fun create(cacheDir: File): StagedMp3 {
-            val file = File.createTempFile("narratr-export-", ".mp3", cacheDir)
+            val file = File.createTempFile(STAGED_MP3_PREFIX, STAGED_MP3_SUFFIX, cacheDir)
             try {
                 val encoder = LameNative.create()
                 if (encoder == 0L) throw IOException("Could not initialize the LAME MP3 encoder.")

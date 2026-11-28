@@ -3,9 +3,35 @@ package dev.narratr.data
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class TimelineEditorTest {
+    @Test
+    fun restoreValidatesMarkerKeysAndOrderingAcrossUndoAndPendingSections() {
+        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 100)))
+        val opening = Section("intro", "Introduction", 0)
+        val chapter = Section("next", "Next", 20)
+        val flag = ReviewFlag("check", "Listen", 10)
+        val state = TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, 100)),
+            sections = listOf(opening, chapter),
+            flags = listOf(flag),
+        )
+        val project = ProjectSnapshot("book", "Book", listOf(take), state)
+        validateSnapshot(project)
+        for (invalid in listOf(
+            state.copy(sections = listOf(opening, chapter, opening.copy(frame = 30))),
+            state.copy(sections = listOf(opening, chapter, Section("early", "Earlier", 10))),
+            state.copy(flags = listOf(flag, flag.copy(frame = 15))),
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { validateSnapshot(project.copy(undo = listOf(invalid))) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateSnapshot(project.copy(pendingSections = listOf(PendingTakeSection(take.id, chapter))))
+        }
+    }
+
     @Test
     fun changeTempoAcrossChunksKeepsMarkersAndTheOriginalTake() {
         val start = seconds(7 * 3600)

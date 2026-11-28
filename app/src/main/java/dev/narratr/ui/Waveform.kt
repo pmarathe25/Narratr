@@ -1,6 +1,5 @@
 package dev.narratr.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -25,8 +24,12 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -52,22 +55,38 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
         book.id, book.timeline.spans, book.timeline.joins, book.timeline.cleanup, book.takes, start, end,
     )
 
-    suspend fun load(book: ProjectSnapshot, key: WindowKey, start: Long, end: Long): FloatArray {
+    suspend fun load(book: ProjectSnapshot, key: WindowKey): FloatArray {
         synchronized(windows) { windows[key] }?.let { return it }
+        val start = key.start
+        val end = key.end
         if (end <= start) return FloatArray(PEAK_COUNT)
         val peaks = withContext(Dispatchers.Default) {
             val scope = currentCoroutineContext()
             val result = FloatArray(PEAK_COUNT)
-            val framesPerBin = (end - start).toDouble() / PEAK_COUNT
+            val duration = end - start
+            val whole = duration / PEAK_COUNT
+            val remainder = duration % PEAK_COUNT
+            val boundaries = LongArray(PEAK_COUNT) { index ->
+                val bins = index + 1
+                whole * bins + (remainder * bins + PEAK_COUNT - 1) / PEAK_COUNT
+            }
             var relativeFrame = 0L
+            var bin = 0
+            var peak = 0
             renderer.render(book, start, end, checkActive = { scope.ensureActive() }) { samples, count ->
-                for (index in 0 until count) {
-                    val bin = (relativeFrame / framesPerBin).toInt().coerceAtMost(PEAK_COUNT - 1)
-                    val level = abs(samples[index].toInt()) / 32768f
-                    if (level > result[bin]) result[bin] = level
-                    relativeFrame++
+                var offset = 0
+                while (offset < count) {
+                    val frames = (boundaries[bin] - relativeFrame).coerceIn(0L, (count - offset).toLong()).toInt()
+                    for (index in offset until offset + frames) peak = maxOf(peak, abs(samples[index].toInt()))
+                    offset += frames
+                    relativeFrame += frames
+                    if (relativeFrame >= boundaries[bin] && bin < result.lastIndex) {
+                        result[bin++] = peak / 32768f
+                        peak = 0
+                    }
                 }
             }
+            result[bin] = peak / 32768f
             result
         }
         synchronized(windows) { windows[key] = peaks }
@@ -99,11 +118,13 @@ internal fun Waveform(
     onSelect: (Selection) -> Unit,
 ) {
     val length = (end - start).coerceAtLeast(1L)
-    val key = cache.key(book, start, end)
+    val key = remember(book.id, book.timeline.spans, book.timeline.joins, book.timeline.cleanup, book.takes, start, end) {
+        cache.key(book, start, end)
+    }
     var wave by remember(key) { mutableStateOf(WaveformData()) }
     LaunchedEffect(key) {
         wave = try {
-            WaveformData(peaks = cache.load(book, key, start, end))
+            WaveformData(peaks = cache.load(book, key))
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -112,6 +133,11 @@ internal fun Waveform(
     }
     val seek by rememberUpdatedState(onSeek)
     val select by rememberUpdatedState(onSelect)
+    val currentPlayhead = rememberUpdatedState(playhead)
+    val currentSelection = rememberUpdatedState(selection)
+    val peaks = wave.peaks
+    val sections = book.timeline.sections
+    val flags = book.timeline.flags
     val shape = RoundedCornerShape(14.dp)
     Box(
         Modifier
@@ -120,7 +146,7 @@ internal fun Waveform(
             .clip(shape)
             .background(Background),
     ) {
-        Canvas(
+        Box(
             Modifier.fillMaxSize()
                 .semantics {
                     contentDescription =
@@ -150,67 +176,84 @@ internal fun Waveform(
                             select(Selection.between(anchor, frame(x)))
                         }
                     }
-                },
-        ) {
-            fun x(frame: Long) = ((frame - start).toDouble() / length * size.width).toFloat()
-            selection?.let {
-                val left = x(it.start).coerceIn(0f, size.width)
-                val right = x(it.end).coerceIn(0f, size.width)
-                if (right > left) {
-                    drawRect(Accent.copy(alpha = .15f), Offset(left, 0f), Size(right - left, size.height))
-                    for (frame in listOf(it.start, it.end)) {
-                        if (frame in start..end) {
-                            drawLine(Accent, Offset(x(frame), 0f), Offset(x(frame), size.height), 2.dp.toPx())
+                }
+                .drawWithCache {
+                    val width = size.width
+                    val height = size.height
+                    val mid = height / 2
+                    val markerWidth = 2.dp.toPx()
+                    fun x(frame: Long) = ((frame - start).toDouble() / length * width).toFloat()
+
+                    val grid = Path().apply {
+                        repeat(5) { step ->
+                            val position = width * (step / 4f)
+                            moveTo(position, 0f)
+                            lineTo(position, height)
                         }
                     }
-                }
-            }
-            val mid = size.height / 2
-            repeat(5) { step ->
-                val position = size.width * (step / 4f)
-                drawLine(FineLine.copy(alpha = .55f), Offset(position, 0f), Offset(position, size.height))
-            }
-            drawLine(FineLine, Offset(0f, mid), Offset(size.width, mid))
-            wave.peaks?.let { peaks ->
-                val spacing = size.width / peaks.size
-                for (index in peaks.indices) {
-                    val position = (index + .5f) * spacing
-                    val level = (peaks[index] * mid * .94f).coerceAtLeast(0.55f)
-                    drawLine(
-                        Paper.copy(alpha = .65f),
-                        Offset(position, mid - level),
-                        Offset(position, mid + level),
-                        spacing.coerceAtLeast(.7f),
-                    )
-                }
-            }
-            for (section in book.timeline.sections) {
-                if (section.frame in start..end) {
-                    val position = x(section.frame)
-                    drawLine(MarkerBlue, Offset(position, 0f), Offset(position, 19.dp.toPx()), 2.dp.toPx())
-                }
-            }
-            for (flag in book.timeline.flags) {
-                if (flag.frame in start..end) {
-                    val position = x(flag.frame)
-                    drawCircle(RecordingRed, 3.5.dp.toPx(), Offset(position, size.height - 9.dp.toPx()))
-                }
-            }
-            if (end > start && playhead in start..end) {
-                val position = x(playhead).coerceIn(2.dp.toPx(), (size.width - 2.dp.toPx()).coerceAtLeast(2.dp.toPx()))
-                drawLine(Accent, Offset(position, 1.dp.toPx()), Offset(position, size.height), 2.dp.toPx())
-                drawCircle(Accent, 4.dp.toPx(), Offset(position, 5.dp.toPx()))
-            }
-        }
+                    val spacing = if (peaks == null) 0f else width / peaks.size
+                    val waveform = peaks?.let {
+                        Path().apply {
+                            for (index in it.indices) {
+                                val position = (index + .5f) * spacing
+                                val level = (it[index] * mid * .94f).coerceAtLeast(.55f)
+                                moveTo(position, mid - level)
+                                lineTo(position, mid + level)
+                            }
+                        }
+                    }
+                    val sectionMarkers = Path().apply {
+                        val bottom = 19.dp.toPx()
+                        for (section in sections) if (section.frame in start..end) {
+                            val position = x(section.frame)
+                            moveTo(position, 0f)
+                            lineTo(position, bottom)
+                        }
+                    }
+                    val flagMarkers = Path().apply {
+                        val radius = 3.5.dp.toPx()
+                        val y = height - 9.dp.toPx()
+                        for (flag in flags) if (flag.frame in start..end) {
+                            val position = x(flag.frame)
+                            addOval(Rect(position - radius, y - radius, position + radius, y + radius))
+                        }
+                    }
+                    val gridStroke = Stroke()
+                    val waveformStroke = Stroke(spacing.coerceAtLeast(.7f))
+                    val markerStroke = Stroke(markerWidth)
+                    onDrawBehind {
+                        currentSelection.value?.let {
+                            val left = x(it.start).coerceIn(0f, width)
+                            val right = x(it.end).coerceIn(0f, width)
+                            if (right > left) {
+                                drawRect(Accent.copy(alpha = .15f), Offset(left, 0f), Size(right - left, height))
+                                if (it.start in start..end) drawLine(Accent, Offset(left, 0f), Offset(left, height), markerWidth)
+                                if (it.end in start..end) drawLine(Accent, Offset(right, 0f), Offset(right, height), markerWidth)
+                            }
+                        }
+                        drawPath(grid, FineLine.copy(alpha = .55f), style = gridStroke)
+                        drawLine(FineLine, Offset(0f, mid), Offset(width, mid))
+                        if (waveform != null) drawPath(waveform, Paper.copy(alpha = .65f), style = waveformStroke)
+                        drawPath(sectionMarkers, MarkerBlue, style = markerStroke)
+                        drawPath(flagMarkers, RecordingRed)
+                        val frame = currentPlayhead.value
+                        if (end > start && frame in start..end) {
+                            val position = x(frame).coerceIn(markerWidth, (width - markerWidth).coerceAtLeast(markerWidth))
+                            drawLine(Accent, Offset(position, 1.dp.toPx()), Offset(position, height), markerWidth)
+                            drawCircle(Accent, 4.dp.toPx(), Offset(position, 5.dp.toPx()))
+                        }
+                    }
+                },
+        )
         when {
-            book.durationFrames == 0L -> Text(
+            end == start -> Text(
                 "Your recording will appear here",
                 modifier = Modifier.align(Alignment.Center),
                 color = Muted,
                 style = MaterialTheme.typography.bodyMedium,
             )
             wave.error != null -> Text(wave.error.orEmpty(), Modifier.align(Alignment.Center), color = RecordingRed)
-            wave.peaks == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+            peaks == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
     }
     Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {

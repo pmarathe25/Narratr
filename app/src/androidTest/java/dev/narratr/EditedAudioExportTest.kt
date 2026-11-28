@@ -81,9 +81,12 @@ class EditedAudioExportTest {
 
             val sections = edited.sections.map { ExportSection(it.title, it.frame) }
             val output = mutableListOf<Pair<String, Long>>()
+            val abandoned = File.createTempFile("narratr-export-", ".mp3", folder).apply { writeText("incomplete") }
             encodeMp3(folder, book.durationFrames, sectionMp3Ranges(book.durationFrames, sections), render) { file, name ->
                 output += requireNotNull(name) to decodedLength(file)
             }
+            assertFalse(abandoned.exists())
+            assertTrue(whole.isFile)
             assertEquals(listOf("001 - Beginning.mp3", "002 - Middle.mp3", "003 - Ending.mp3"), output.map { it.first })
             assertEquals(listOf(19 * second / 2, 15 * second / 2, 2 * second), output.map { it.second })
         } finally {

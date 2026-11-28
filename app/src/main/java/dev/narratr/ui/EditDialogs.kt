@@ -46,7 +46,7 @@ import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -311,6 +311,7 @@ internal fun RetakeDialog(
     book: ProjectSnapshot,
     range: Selection,
     capture: CaptureState,
+    permissionPending: Boolean,
     model: StudioModel,
     onStart: (CaptureMode) -> Unit,
     onDismiss: () -> Unit,
@@ -347,23 +348,21 @@ internal fun RetakeDialog(
         }.getOrNull() else null
     }
 
-    LaunchedEffect(capture.phase, capture.takeId, capture.projectId, awaiting) {
-        if (awaiting && capture.projectId == book.id && capture.mode == CaptureMode.Retake &&
-            (capture.takeId != baseline || capture.phase == CapturePhase.Failed)
-        ) {
-            if (capture.phase == CapturePhase.Finished || capture.phase == CapturePhase.Interrupted) {
-                draftId = capture.takeId
-                awaiting = false
-            } else if (capture.phase == CapturePhase.Failed) {
-                awaiting = false
-            }
+    LaunchedEffect(capture.phase, capture.projectId, capture.mode, capture.takeId, awaiting, permissionPending) {
+        if (!awaiting || permissionPending) return@LaunchedEffect
+        // The permission callback can start the service before the collected state catches up.
+        val current = RecordingService.state.value
+        if (current.projectId == book.id && current.mode == CaptureMode.Retake && current.takeId != baseline) {
+            if (current.isActive) return@LaunchedEffect
+            if (current.phase == CapturePhase.Finished || current.phase == CapturePhase.Interrupted) draftId = current.takeId
         }
+        awaiting = false
     }
     LaunchedEffect(replacement?.id) {
         gain = null
         if (replacement != null) {
             gain = try {
-                withContext(Dispatchers.IO) {
+                runInterruptible(Dispatchers.IO) {
                     model.renderer.estimateRetakeGain(book, range.start, range.end, replacement)
                 }
             } catch (cancellation: CancellationException) {
@@ -459,7 +458,7 @@ internal fun RetakeDialog(
                             }) { Text(if (previewing) "Stop lead-in" else "Play lead-in") }
                         }
                         Button(
-                            enabled = heardLeadIn && !previewing && !capture.isActive,
+                            enabled = heardLeadIn && !previewing && !capture.isActive && !awaiting,
                             onClick = {
                                 baseline = capture.takeId
                                 awaiting = true

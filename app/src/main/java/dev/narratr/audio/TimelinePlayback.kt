@@ -1,13 +1,26 @@
 package dev.narratr.audio
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.SystemClock
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 /** Playback of an immutable project or tentative edit. Callbacks run on the playback thread. */
-class TimelinePlayback(private val renderer: AudioRenderer) {
+class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
+    private val audioManager = checkNotNull(context.getSystemService(AudioManager::class.java))
+    private val outputLock = ReentrantLock()
+    private val attributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
     @Volatile private var worker: Thread? = null
 
     @Synchronized
@@ -16,6 +29,7 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
         start: Long,
         endExclusive: Long = book.durationFrames,
         cleaned: Boolean = true,
+        transient: Boolean = false,
         onPosition: (Long) -> Unit = {},
         onDone: (Throwable?) -> Unit = {},
     ) {
@@ -25,8 +39,15 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
             val self = Thread.currentThread()
             val failure = runCatching {
                 if (start < endExclusive) {
-                    play(book, start, endExclusive, cleaned) { frame ->
-                        if (worker === self) onPosition(frame)
+                    outputLock.lockInterruptibly()
+                    try {
+                        withAudioFocus(transient) {
+                            play(book, start, endExclusive, cleaned) { frame ->
+                                if (worker === self) onPosition(frame)
+                            }
+                        }
+                    } finally {
+                        outputLock.unlock()
                     }
                 }
             }.exceptionOrNull()
@@ -48,6 +69,32 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
         old?.interrupt()
     }
 
+    private fun withAudioFocus(transient: Boolean, play: () -> Unit) {
+        val playback = Thread.currentThread()
+        val focusLost = AtomicBoolean()
+        val request = AudioFocusRequest.Builder(
+            if (transient) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT else AudioManager.AUDIOFOCUS_GAIN,
+        ).setAudioAttributes(attributes)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener { change ->
+                if (change < 0) {
+                    focusLost.set(true)
+                    playback.interrupt()
+                }
+            }.build()
+        check(audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            "Audio is in use. Try playing again when it is available."
+        }
+        try {
+            play()
+        } catch (error: InterruptedException) {
+            if (focusLost.get()) throw IOException("Playback paused because another app needed audio.", error)
+            throw error
+        } finally {
+            audioManager.abandonAudioFocusRequest(request)
+        }
+    }
+
     private fun play(
         book: ProjectSnapshot,
         start: Long,
@@ -60,12 +107,7 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
         val minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, channel, encoding)
         check(minimum > 0) { "Mono 48 kHz playback is unavailable" }
         val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
+            .setAudioAttributes(attributes)
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(encoding)
@@ -84,7 +126,12 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
             var lastReported = start
             fun playedFrames(): Long {
                 val raw = track.playbackHeadPosition.toLong() and 0xffffffffL
-                if (raw < rawPrevious) wraps++
+                if (raw < rawPrevious) {
+                    if (rawPrevious - raw <= 0x80000000L) {
+                        return (wraps * 0x100000000L + rawPrevious).coerceAtMost(written)
+                    }
+                    wraps++
+                }
                 rawPrevious = raw
                 return (wraps * 0x100000000L + raw).coerceAtMost(written)
             }
@@ -99,6 +146,7 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
             onPosition(start)
             renderer.render(book, start, end, cleaned) { samples, count ->
                 var offset = 0
+                var stallStart: Long? = null
                 while (offset < count) {
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                     val amount = track.write(samples, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING)
@@ -106,17 +154,28 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
                     offset += amount
                     written += amount
                     report()
-                    if (amount == 0) Thread.sleep(8)
+                    if (amount == 0) {
+                        val now = SystemClock.elapsedRealtime()
+                        val since = stallStart ?: now.also { stallStart = it }
+                        check(now - since < STALL_TIMEOUT_MS) {
+                            "Audio output stopped accepting data"
+                        }
+                        Thread.sleep(8)
+                    } else {
+                        stallStart = null
+                    }
                 }
             }
-            var stalls = 0
             var previous = -1L
+            var lastAdvance = SystemClock.elapsedRealtime()
             while (true) {
                 val played = playedFrames()
                 if (played >= written) break
-                stalls = if (played == previous) stalls + 1 else 0
-                check(stalls < 250) { "Audio output stopped advancing" }
-                previous = played
+                if (played != previous) {
+                    lastAdvance = SystemClock.elapsedRealtime()
+                    previous = played
+                }
+                check(SystemClock.elapsedRealtime() - lastAdvance < STALL_TIMEOUT_MS) { "Audio output stopped advancing" }
                 report()
                 Thread.sleep(8)
             }
@@ -128,5 +187,9 @@ class TimelinePlayback(private val renderer: AudioRenderer) {
                 track.release()
             }
         }
+    }
+
+    private companion object {
+        const val STALL_TIMEOUT_MS = 2_000L
     }
 }
