@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -105,8 +106,9 @@ internal fun Editor(
     var flagToRemove by remember { mutableStateOf<ReviewFlag?>(null) }
     var selection by rememberSaveable(book.timeline.spans, stateSaver = SelectionSaver) { mutableStateOf(null) }
     var zoom by rememberSaveable { mutableLongStateOf(DEFAULT_WINDOW) }
-    var cursor by remember(live?.takeId, timeline.spans) { mutableStateOf<Long?>(null) }
-    var following by rememberSaveable(live?.takeId) { mutableStateOf(true) }
+    var cursor by key(id, live?.takeId) { rememberSaveable(timeline.spans) { mutableStateOf<Long?>(null) } }
+    var following by key(id, live?.takeId) { rememberSaveable { mutableStateOf(true) } }
+    val inspecting = live != null && !following
     val position = (if (live != null && following) total else playing?.frame ?: cursor ?: timeline.listeningFrame)
         .coerceIn(0L, total)
     val width = if (live != null || total == 0L) zoom else minOf(zoom, total)
@@ -132,10 +134,12 @@ internal fun Editor(
         if (reveal && frame !in start..window.end) left = (frame - width / 2).coerceAtLeast(0)
         if (live == null) model.remember(id, frame.coerceIn(0L, total))
     }
-    LaunchedEffect(playing?.frame) {
-        val frame = playing?.frame ?: return@LaunchedEffect
-        cursor = null
-        if (frame !in start..window.end) left = (frame - width / 8).coerceAtLeast(0)
+    LaunchedEffect(playing != null) {
+        if (playing != null) cursor = null
+    }
+    val frameOutsideWindow = playing?.frame?.takeIf { it !in start..window.end }
+    LaunchedEffect(frameOutsideWindow) {
+        frameOutsideWindow?.let { left = (it - width / 8).coerceAtLeast(0) }
     }
     val currentSection = sections.lastOrNull { it.frame <= position }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
@@ -178,6 +182,7 @@ internal fun Editor(
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
                         val status = when {
                             live?.phase == CapturePhase.Starting -> "Starting"
+                            inspecting -> "Inspecting audio"
                             live?.phase == CapturePhase.Paused -> "Paused"
                             live?.phase == CapturePhase.Saving -> "Saving"
                             live?.mode is CaptureMode.RoomTone -> "Recording room tone"
@@ -191,7 +196,7 @@ internal fun Editor(
                             Box(Modifier.size(8.dp).background(if (live != null) RecordingRed else Accent, CircleShape))
                             Text(status, color = Muted, style = MaterialTheme.typography.labelLarge)
                             Spacer(Modifier.weight(1f))
-                            if (live != null && !following) TextButton(modifier = Modifier.height(40.dp), onClick = { following = true; cursor = null }) {
+                            if (inspecting) TextButton(modifier = Modifier.height(40.dp), onClick = { following = true; cursor = null }) {
                                 Text("Back to live")
                             }
                         }
@@ -254,7 +259,7 @@ internal fun Editor(
         }
         HorizontalDivider(color = FineLine)
         RecorderTransport(
-            live, hasAudio = total > 0, playing = playing != null, canRecord = canEdit, canPlay = !capture.isActive,
+            live, inspecting = inspecting, hasAudio = total > 0, playing = playing != null, canRecord = canEdit, canPlay = !capture.isActive,
             onPlay = {
                 if (playing != null) model.stopPlayback()
                 else model.play(book, if (position == total) 0 else position, total, true, false)
@@ -367,6 +372,7 @@ private fun MarkerRow(title: String, frame: Long, current: Boolean, onSeek: () -
 @Composable
 private fun RecorderTransport(
     live: CaptureState?,
+    inspecting: Boolean,
     hasAudio: Boolean,
     playing: Boolean,
     canRecord: Boolean,
@@ -383,7 +389,7 @@ private fun RecorderTransport(
             if (live.mode == CaptureMode.Append) OutlinedButton(
                 onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
                 enabled = recordable, contentPadding = padding,
-            ) { Text("+ Section") }
+            ) { Text(if (inspecting) "Mark live" else "+ Section") }
             if (live.mode is CaptureMode.RoomTone) TextButton(
                 onClick = { RecordingService.command(context, CaptureCommand.Cancel) }, enabled = recordable,
             ) { Text("Discard") }

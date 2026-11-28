@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import android.view.inspector.WindowInspector
 import androidx.core.view.descendants
 import androidx.test.platform.app.InstrumentationRegistry
@@ -60,7 +61,10 @@ class RecordingOverlayTest {
                 assertTrue(strip.hasStatus("Section 2 added, 1:15"))
             }
             // The confirmation must expire even if the paused service publishes no more ticks.
-            val deadline = SystemClock.uptimeMillis() + 10000
+            val timeout = context.getSystemService(AccessibilityManager::class.java)?.getRecommendedTimeoutMillis(
+                2500, AccessibilityManager.FLAG_CONTENT_TEXT or AccessibilityManager.FLAG_CONTENT_ICONS,
+            ) ?: 2500
+            val deadline = SystemClock.uptimeMillis() + timeout + 5000
             while (onMain { strip.hasStatus("Section 2 added") } && SystemClock.uptimeMillis() < deadline) {
                 SystemClock.sleep(100)
             }

@@ -1,6 +1,5 @@
 package dev.narratr.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -14,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -44,6 +49,7 @@ import dev.narratr.data.Section
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -133,7 +139,8 @@ internal fun Waveform(
     val (start, length) = window
     val end = window.end
     // Keep the saved part of a moving live window cached while new peaks arrive.
-    val savedEnd = minOf(end, book.durationFrames, capture?.startFrame ?: Long.MAX_VALUE)
+    val savedDuration = remember(book.timeline.spans) { book.durationFrames }
+    val savedEnd = minOf(end, savedDuration, capture?.startFrame ?: Long.MAX_VALUE)
     val savedStart = if (following) (savedEnd - length).coerceAtLeast(0) else minOf(start, savedEnd)
     val key = remember(book, savedStart, savedEnd) { cache.key(book, savedStart, savedEnd) }
     var wave by remember(book.timeline.spans, book.timeline.cleanup, book.timeline.joins) { mutableStateOf<WaveformData?>(null) }
@@ -149,6 +156,17 @@ internal fun Waveform(
             }
         }
     }
+    val measured = wave
+    val loading = !failed && start < savedEnd && (measured == null || measured.start > start || measured.end < savedEnd)
+    var showLoading by remember(loading) { mutableStateOf(false) }
+    LaunchedEffect(loading) {
+        if (loading) {
+            delay(200)
+            showLoading = true
+        }
+    }
+    val currentPlayhead = rememberUpdatedState(playhead)
+    val currentSelection = rememberUpdatedState(selection)
     val currentWindow by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
     val scrub by rememberUpdatedState(onScrub)
@@ -157,7 +175,7 @@ internal fun Waveform(
     val select by rememberUpdatedState(onSelect)
 
     Box(Modifier.fillMaxWidth().height(148.dp).clip(RoundedCornerShape(12.dp)).background(Background)) {
-        Canvas(
+        Box(
             Modifier.fillMaxSize()
                 .semantics {
                     contentDescription = "Waveform, ${clock(start)} to ${clock(end)}"
@@ -226,61 +244,77 @@ internal fun Waveform(
                             }
                         } while (pressed > 0)
                     }
+                }
+                .drawWithCache {
+                    fun x(frame: Long) = ((frame - start).toDouble() / length * size.width).toFloat()
+                    val mid = size.height / 2
+                    val stride = 3.dp.toPx()
+                    val savedPath = Path()
+                    val livePath = Path()
+                    val stroke = Stroke(stride * .62f, cap = StrokeCap.Round)
+                    val saved = measured
+                    val live = capture?.peaks
+                    val columns = kotlin.math.ceil(size.width / stride).toInt()
+                    for (column in 0 until columns) {
+                        val left = window.frame(column.toFloat() / columns)
+                        val right = window.frame((column + 1f) / columns)
+                        if (left >= total) break
+                        var level = 0f
+                        val hasSaved = saved != null && right > saved.start && left < saved.end
+                        if (hasSaved && saved != null) {
+                            val scale = saved.peaks.size.toDouble() / (saved.end - saved.start)
+                            val first = ((left - saved.start) * scale).toInt().coerceAtLeast(0)
+                            val last = kotlin.math.ceil((right - saved.start) * scale).toInt().coerceAtMost(saved.peaks.size)
+                            for (i in first until last) level = maxOf(level, saved.peaks[i])
+                        }
+                        val inTake = capture != null && right > capture.startFrame
+                        if (live != null && capture != null && inTake) {
+                            val first = ((left - capture.startFrame).coerceAtLeast(0) / PEAK_FRAMES).toInt()
+                            val last = minOf(live.size.toLong(), (right - capture.startFrame + PEAK_FRAMES - 1) / PEAK_FRAMES).toInt()
+                            for (i in first until last) level = maxOf(level, live[i])
+                        }
+                        if (!hasSaved && (!inTake || live == null)) continue
+                        val height = (sqrt(level) * mid * .84f).coerceAtLeast(1.dp.toPx())
+                        val at = (column + .5f) * size.width / columns
+                        val path = if (inTake) livePath else savedPath
+                        path.moveTo(at, mid - height)
+                        path.lineTo(at, mid + height)
+                    }
+                    onDrawBehind {
+                        repeat(9) { step ->
+                            val at = size.width * step / 8
+                            drawLine(FineLine.copy(alpha = .45f), Offset(at, 0f), Offset(at, size.height))
+                        }
+                        drawLine(FineLine, Offset(0f, mid), Offset(size.width, mid))
+                        currentSelection.value?.let {
+                            val left = x(it.start).coerceIn(0f, size.width)
+                            val right = x(it.end).coerceIn(0f, size.width)
+                            if (right > left) drawRect(Accent.copy(alpha = .16f), Offset(left, 0f), Size(right - left, size.height))
+                        }
+                        drawPath(savedPath, Paper, style = stroke)
+                        drawPath(livePath, RecordingRed, style = stroke)
+                        for (section in sections) {
+                            if (section.frame in start..end) {
+                                val at = x(section.frame)
+                                drawLine(MarkerBlue, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
+                            }
+                        }
+                        for (flag in book.timeline.flags) {
+                            if (flag.frame in start..end) drawCircle(RecordingRed, 3.dp.toPx(), Offset(x(flag.frame), size.height - 8.dp.toPx()))
+                        }
+                        val playhead = currentPlayhead.value
+                        if (total > 0 && playhead in start..end) {
+                            val at = x(playhead).coerceIn(1f, (size.width - 1f).coerceAtLeast(1f))
+                            drawLine(Accent, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
+                            drawCircle(Accent, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
+                        }
+                    }
                 },
-        ) {
-            fun x(frame: Long) = ((frame - start).toDouble() / length * size.width).toFloat()
-            val mid = size.height / 2
-            val stride = 3.dp.toPx()
-            repeat(9) { step ->
-                val at = size.width * step / 8
-                drawLine(FineLine.copy(alpha = .45f), Offset(at, 0f), Offset(at, size.height))
-            }
-            drawLine(FineLine, Offset(0f, mid), Offset(size.width, mid))
-            selection?.let {
-                val left = x(it.start).coerceIn(0f, size.width)
-                val right = x(it.end).coerceIn(0f, size.width)
-                if (right > left) drawRect(Accent.copy(alpha = .16f), Offset(left, 0f), Size(right - left, size.height))
-            }
-            val saved = wave
-            val live = capture?.peaks
-            val columns = kotlin.math.ceil(size.width / stride).toInt()
-            for (column in 0 until columns) {
-                val left = window.frame(column.toFloat() / columns)
-                val right = window.frame((column + 1f) / columns)
-                if (left >= total) break
-                var level = 0f
-                if (saved != null && right > saved.start && left < saved.end) {
-                    val scale = saved.peaks.size.toDouble() / (saved.end - saved.start)
-                    val first = ((left - saved.start) * scale).toInt().coerceAtLeast(0)
-                    val last = kotlin.math.ceil((right - saved.start) * scale).toInt().coerceAtMost(saved.peaks.size)
-                    for (i in first until last) level = maxOf(level, saved.peaks[i])
-                }
-                val inTake = capture != null && right > capture.startFrame
-                if (live != null && capture != null && inTake) {
-                    val first = ((left - capture.startFrame).coerceAtLeast(0) / PEAK_FRAMES).toInt()
-                    val last = minOf(live.size.toLong(), (right - capture.startFrame + PEAK_FRAMES - 1) / PEAK_FRAMES).toInt()
-                    for (i in first until last) level = maxOf(level, live[i])
-                }
-                val height = (sqrt(level) * mid * .84f).coerceAtLeast(1.dp.toPx())
-                val at = (column + .5f) * size.width / columns
-                drawLine(if (inTake) RecordingRed else Paper, Offset(at, mid - height), Offset(at, mid + height),
-                    stride * .62f, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-            }
-            for (section in sections) {
-                if (section.frame in start..end) {
-                    val at = x(section.frame)
-                    drawLine(MarkerBlue, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
-                }
-            }
-            for (flag in book.timeline.flags) {
-                if (flag.frame in start..end) drawCircle(RecordingRed, 3.dp.toPx(), Offset(x(flag.frame), size.height - 8.dp.toPx()))
-            }
-            if (total > 0 && playhead in start..end) {
-                val at = x(playhead).coerceIn(1f, (size.width - 1f).coerceAtLeast(1f))
-                drawLine(Accent, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
-                drawCircle(Accent, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
-            }
-        }
+        )
+        if (showLoading) CircularProgressIndicator(
+            Modifier.align(Alignment.Center).size(20.dp).semantics { contentDescription = "Loading waveform" },
+            strokeWidth = 2.dp,
+        )
         if (failed) Text("Waveform unavailable", Modifier.align(Alignment.Center), color = RecordingRed)
     }
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {

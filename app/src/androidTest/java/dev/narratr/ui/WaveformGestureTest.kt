@@ -1,12 +1,17 @@
 package dev.narratr.ui
 
+import android.app.Application
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.platform.app.InstrumentationRegistry
@@ -23,6 +28,25 @@ import org.junit.Test
 
 class WaveformGestureTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun inspectingLiveAudioRestoresPositionAndMarkMode() {
+        val restore = StateRestorationTester(compose)
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val model = StudioModel(app)
+        val book = ProjectSnapshot("inspect", "Recording")
+        val capture = CaptureState(book.id, "take", CaptureMode.Append, CapturePhase.Recording,
+            capturedFrames = SAMPLE_RATE * 60L)
+        restore.setContent {
+            Editor(book, capture, model, onBack = {}, onDrive = {}, onExport = { _, _ -> })
+        }
+        val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
+        wave.performSemanticsAction(SemanticsActions.SetProgress) { it(.25f) }
+        compose.onNodeWithText("0:15.0").assertExists()
+        restore.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("0:15.0").assertExists()
+        compose.onNodeWithText("Mark live").assertExists()
+        compose.onNodeWithText("Back to live").assertExists()
+    }
 
     @Test fun pinchStaysAnchoredAcrossMovesAndScrubCommitsOnLift() {
         val book = ProjectSnapshot("book", "Book")

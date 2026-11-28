@@ -18,6 +18,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityManager
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -195,7 +196,11 @@ internal class RecordingOverlay(
             ) {
                 confirmation = marker
                 removeCallbacks(clearConfirmation)
-                postDelayed(clearConfirmation, 2500L)
+                val accessibility = windowContext.getSystemService(AccessibilityManager::class.java)
+                val timeout = accessibility?.getRecommendedTimeoutMillis(
+                    2500, AccessibilityManager.FLAG_CONTENT_TEXT or AccessibilityManager.FLAG_CONTENT_ICONS,
+                ) ?: 2500
+                postDelayed(clearConfirmation, timeout.toLong())
                 announceForAccessibility("${marker.title} added at ${elapsed(marker.frame)}")
             }
             render(capture)
