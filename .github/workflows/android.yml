@@ -6,6 +6,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      verify_signing:
+        description: Sign and verify the release APKs without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ jobs:
       - name: Build the universal and per-ABI release APKs
         run: ./gradlew -PsplitApks=true :app:assembleRelease
       - name: Stage unsigned release inputs
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.verify_signing
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-release-apks
@@ -57,8 +62,8 @@ jobs:
           compression-level: 0
 
   release:
-    name: Sign and publish
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Sign and verify release APKs
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.verify_signing
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -76,12 +81,22 @@ jobs:
       - name: Install APK signing tools
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
+      - name: Select release version
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            tag="v$(jq -er '.elements[0].versionName' unsigned/output-metadata.json)"
+          fi
+          [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]]
+          printf 'RELEASE_TAG=%s\n' "$tag" >> "$GITHUB_ENV"
       - name: Prepare signed APKs
         env:
-          KEYSTORE_BASE64: ${{ secrets.NARRATR_KEYSTORE_BASE64 }}
-          KEY_ALIAS: ${{ secrets.NARRATR_KEY_ALIAS }}
-          STORE_PASSWORD: ${{ secrets.NARRATR_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.NARRATR_KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.NARRATR_NEXT_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.NARRATR_NEXT_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.NARRATR_NEXT_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.NARRATR_NEXT_KEY_PASSWORD }}
+          VERIFY_SIGNING: ${{ inputs.verify_signing }}
         run: |
           set -euo pipefail
           if [[ -n "$KEYSTORE_BASE64" ]]; then
@@ -91,19 +106,23 @@ jobs:
             trap 'rm -f "$KEYSTORE_PATH"' EXIT
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
             unset KEYSTORE_BASE64
-            scripts/sign-apks.sh "$GITHUB_REF_NAME" unsigned dist
+            scripts/sign-apks.sh "$RELEASE_TAG" unsigned dist
+          elif [[ "$VERIFY_SIGNING" == true ]]; then
+            echo '::error::NARRATR_NEXT_KEYSTORE_BASE64 is required to verify Actions signing.'
+            exit 1
           else
             # Maintainers can also sign locally and stage the five public APKs.
-            git fetch --depth=1 --no-tags origin "refs/heads/signed/$GITHUB_REF_NAME"
+            git fetch --depth=1 --no-tags origin "refs/heads/signed/$RELEASE_TAG"
             mkdir -p dist
             for abi in universal arm64-v8a armeabi-v7a x86 x86_64; do
-              name="Narratr-$GITHUB_REF_NAME-$abi.apk"
+              name="Narratr-$RELEASE_TAG-$abi.apk"
               git show "FETCH_HEAD:$name" > "dist/$name"
             done
           fi
       - name: Verify release identity and generate checksums
-        run: scripts/verify-release.sh "$GITHUB_REF_NAME" dist
+        run: scripts/verify-release.sh "$RELEASE_TAG" dist
       - name: Publish complete release
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.verify_signing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
