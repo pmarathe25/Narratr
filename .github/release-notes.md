@@ -1,14 +1,15 @@
-Narratr records and edits audiobooks on Android 10 and later. The universal APK works on all supported devices. Choose the matching ABI-specific APK for a smaller download. Most current Android phones use arm64-v8a.
+## Recording and editing
 
-## Upgrading from v1.0
+- See microphone audio and section markers on the waveform as you record.
+- Drag to scrub, pinch to zoom, or pan with two fingers. Use **Back to live** to return to the microphone position. **Mark live** adds a section at the current recording time while you inspect earlier audio.
+- The transport stays within reach while you scroll. Range editing, export, and backup are in the project tools menu.
 
-Save a Drive backup of each project you want to keep editing before uninstalling v1.0. You can also export MP3 copies if you only need the finished audio. Then uninstall v1.0 and install v1.1. Android requires a fresh install because the signing key changed.
+## Recording over a PDF
 
-## What's new
+Drag the floating strip anywhere on the page, including from a button. It remembers its position. The bookmark button confirms each saved section with its name and audiobook timestamp, even while paused.
 
-- More reliable microphone and playback recovery, including audio focus when another app needs sound.
-- Drive backups resume interrupted uploads and verify files and project data before restoring.
-- Faster waveform drawing and audio rendering, with less temporary memory during tempo changes and mastering.
-- Playback positions save without rewriting edit history, and interrupted exports have better cleanup.
+## Installation
 
-`SHA256SUMS` contains the SHA-256 digest of each APK.
+The universal APK supports Android 10 and later. Choose the matching ABI-specific APK for a smaller download. Most current Android phones use arm64-v8a. Use `SHA256SUMS` to verify a download.
+
+Install over v1.1 to keep your projects. If upgrading from v1.0, save a Drive backup of each project you want to keep editing before uninstalling v1.0. You can also export MP3 copies of finished audio. Then uninstall v1.0 and install v1.2. Android requires a fresh install from v1.0 because the signing key changed.
