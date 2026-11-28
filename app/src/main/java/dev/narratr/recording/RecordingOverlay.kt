@@ -4,21 +4,28 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.provider.Settings
-import android.util.DisplayMetrics
+import android.text.TextUtils
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import kotlin.math.abs
+import androidx.core.view.ViewCompat
+import dev.narratr.R
+import dev.narratr.data.Section
 import kotlin.math.roundToInt
 
 internal class RecordingOverlay(
@@ -36,180 +43,286 @@ internal class RecordingOverlay(
     private val windows by lazy { requireNotNull(windowContext.getSystemService(WindowManager::class.java)) }
     private val preferences = context.getSharedPreferences("recording_overlay", Context.MODE_PRIVATE)
     private val parameters = WindowManager.LayoutParams(
-        dp(172), WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
         PixelFormat.TRANSLUCENT,
     ).apply {
+        // Stored offsets and horizontal drag distances use physical screen coordinates in both layout directions.
         gravity = Gravity.TOP or Gravity.LEFT
         x = preferences.getInt("x", dp(12))
         y = preferences.getInt("y", dp(80))
         title = "Narratr recording controls"
     }
-    private var panel: LinearLayout? = null
-    private var header: TextView? = null
-    private var pause: TextView? = null
-    private var mark: TextView? = null
-    private var finish: TextView? = null
+    private var panel: Strip? = null
 
     fun update(capture: CaptureState) {
         if (!Settings.canDrawOverlays(context) || capture.phase !in visiblePhases) {
             close()
             return
         }
-        if (panel == null) attach()
-        header?.let {
-            val message = when (capture.phase) {
-                CapturePhase.Paused -> "Paused · ${elapsed(capture.capturedFrames)}"
-                CapturePhase.Recording -> "Recording · ${elapsed(capture.capturedFrames)}"
-                else -> "Saving recording…"
+        val strip = panel ?: Strip().also {
+            try {
+                windows.addView(it, parameters)
+                panel = it
+            } catch (_: RuntimeException) {
+                // Permission or the display can disappear between the check and addView.
+                return
             }
-            if (it.text != message) it.text = message
         }
-        val saving = capture.phase == CapturePhase.Saving
-        pause?.text = if (capture.phase == CapturePhase.Paused) "Resume" else "Pause"
-        pause?.visibility = if (saving) View.GONE else View.VISIBLE
-        mark?.visibility = if (capture.mode == CaptureMode.Append && !saving) View.VISIBLE else View.GONE
-        finish?.text = when (capture.mode) {
-            CaptureMode.Retake -> "Finish retake"
-            is CaptureMode.RoomTone -> "Finish sample"
-            else -> "Finish session"
-        }
-        finish?.visibility = if (saving) View.GONE else View.VISIBLE
+        strip.update(capture)
     }
 
     fun close() {
-        panel?.let { runCatching { windows.removeViewImmediate(it) } }
+        val strip = panel ?: return
         panel = null
-        header = null
-        pause = null
-        mark = null
-        finish = null
+        runCatching { windows.removeViewImmediate(strip) }
     }
 
     fun reposition() {
-        panel?.let { if (clampPosition(it)) move(it) }
+        panel?.let { move(it, parameters.x, parameters.y) }
     }
 
-    private fun attach() {
-        val container = LinearLayout(windowContext).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(8))
-            background = rounded(Color.rgb(29, 32, 37))
-            elevation = dp(8).toFloat()
+    private fun availableArea(strip: Strip): Rect {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val metrics = windows.currentWindowMetrics
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            val bounds = metrics.bounds
+            return Rect(bounds.left + insets.left, bounds.top + insets.top,
+                bounds.right - insets.right, bounds.bottom - insets.bottom)
         }
-        header = row().apply {
-            setTextColor(Color.rgb(198, 226, 255))
-            tooltipText = "Drag to move the recording controls"
-            setOnTouchListener(movePanel(container))
-        }
-        pause = control("Pause", CaptureCommand.PauseResume)
-        mark = control("New section", CaptureCommand.NewSection)
-        finish = control("Finish session", CaptureCommand.Finish)
-        container.addView(header)
-        container.addView(pause)
-        container.addView(mark)
-        container.addView(finish)
-        try {
-            windows.addView(container, parameters)
-            panel = container
-            container.addOnLayoutChangeListener { _, _, _, right, bottom, _, _, oldRight, oldBottom ->
-                if ((right != oldRight || bottom != oldBottom) && clampPosition(container)) {
-                    container.post { if (panel === container) move(container) }
-                }
+        return Rect().also {
+            strip.getWindowVisibleDisplayFrame(it)
+            if (it.isEmpty) {
+                @Suppress("DEPRECATION")
+                windows.defaultDisplay.getRectSize(it)
             }
+        }
+    }
+
+    private fun move(strip: Strip, x: Int, y: Int) {
+        if (panel !== strip || strip.width == 0) return
+        val area = availableArea(strip)
+        val left = x.coerceIn(0, (area.width() - strip.width).coerceAtLeast(0))
+        val top = y.coerceIn(0, (area.height() - strip.height).coerceAtLeast(0))
+        if (left == parameters.x && top == parameters.y) return
+        parameters.x = left
+        parameters.y = top
+        try {
+            windows.updateViewLayout(strip, parameters)
         } catch (_: RuntimeException) {
-            // The user or system may revoke display-over-apps access while recording.
             close()
         }
     }
 
-    private fun row() = TextView(windowContext).apply {
-        minHeight = dp(48)
-        setPadding(dp(8), 0, dp(8), 0)
-        gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        setTextColor(Color.WHITE)
-        textSize = 14f
+    private fun savePosition() {
+        preferences.edit().putInt("x", parameters.x).putInt("y", parameters.y).apply()
     }
 
-    private fun control(label: String, command: CaptureCommand) = row().apply {
-        text = label
-        isSoundEffectsEnabled = false
-        background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, rounded(Color.WHITE))
-        setOnClickListener { onControl(command) }
-    }
-
-    private fun movePanel(container: View) = object : View.OnTouchListener {
-        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        private var startX = 0
-        private var startY = 0
+    private inner class Strip : LinearLayout(windowContext) {
+        private val caption = label(11f)
+        private val time = label(14f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
+        private val status = LinearLayout(windowContext).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            tooltipText = "Drag to move"
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            addView(caption)
+            addView(time)
+        }
+        private val section = button(CaptureCommand.NewSection)
+        private val pause = button(CaptureCommand.PauseResume)
+        private val finish = button(CaptureCommand.Finish)
+        private var latest: CaptureState? = null
+        private var confirmation: Section? = null
+        private val clearConfirmation = Runnable {
+            confirmation = null
+            latest?.let(::render)
+        }
+        private val slop = ViewConfiguration.get(windowContext).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
+        private var originX = 0
+        private var originY = 0
         private var dragging = false
+        private var multiplePointers = false
 
-        override fun onTouch(view: View, event: MotionEvent): Boolean {
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), 0)
+            background = rounded(Color.rgb(32, 35, 39)).apply { setStroke(dp(1), Color.rgb(76, 79, 82)) }
+            elevation = dp(4).toFloat()
+            addView(ImageView(windowContext).apply {
+                setImageResource(R.drawable.overlay_grip)
+                setColorFilter(MUTED)
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, dp(18), dp(20))
+            addView(status, LayoutParams(dp(94), LayoutParams.WRAP_CONTENT))
+            addView(section, dp(48), dp(48))
+            addView(pause, dp(48), dp(48))
+            addView(finish, dp(48), dp(48))
+            minimumHeight = dp(48)
+            ViewCompat.addAccessibilityAction(status, "Move to other side") { _, _ ->
+                val right = availableArea(this).width() - width
+                move(this, if (parameters.x < right / 2) right else 0, parameters.y)
+                savePosition()
+                true
+            }
+            ViewCompat.addAccessibilityAction(status, "Move to other end of page") { _, _ ->
+                val bottom = availableArea(this).height() - height
+                move(this, parameters.x, if (parameters.y < bottom / 2) bottom else 0)
+                savePosition()
+                true
+            }
+            addOnLayoutChangeListener { _, _, _, right, bottom, _, _, oldRight, oldBottom ->
+                if (right != oldRight || bottom != oldBottom) post { if (panel === this) reposition() }
+            }
+        }
+
+        fun update(capture: CaptureState) {
+            val previous = latest
+            latest = capture
+            val marker = capture.sections.lastOrNull()
+            if (previous?.phase != capture.phase || previous.takeId != capture.takeId) {
+                removeCallbacks(clearConfirmation)
+                confirmation = null
+            }
+            if (previous != null && previous.takeId == capture.takeId && capture.phase != CapturePhase.Saving &&
+                marker != null && marker.id != previous.sections.lastOrNull()?.id
+            ) {
+                confirmation = marker
+                removeCallbacks(clearConfirmation)
+                postDelayed(clearConfirmation, 2500L)
+                announceForAccessibility("${marker.title} added at ${elapsed(marker.frame)}")
+            }
+            render(capture)
+        }
+
+        private fun render(capture: CaptureState) {
+            val paused = capture.phase == CapturePhase.Paused
+            val saving = capture.phase == CapturePhase.Saving
+            val marker = confirmation
+            val state = when {
+                marker != null -> "${marker.title} added"
+                saving -> "Saving"
+                paused -> "Paused"
+                else -> "Recording"
+            }
+            val timestamp = elapsed(marker?.frame ?: capture.capturedFrames)
+            if (caption.text != state) caption.text = state
+            if (time.text != timestamp) time.text = timestamp
+            val tone = when {
+                marker != null -> CONFIRMED
+                paused || saving -> MUTED
+                else -> CORAL
+            }
+            caption.setTextColor(tone)
+            status.contentDescription = "$state, $timestamp. Drag to move"
+            section.visibility = if (capture.mode == CaptureMode.Append && !saving) VISIBLE else GONE
+            pause.visibility = if (saving) GONE else VISIBLE
+            finish.visibility = if (saving) GONE else VISIBLE
+            section.show(if (marker == null) R.drawable.overlay_section else R.drawable.overlay_check, "New section",
+                if (marker == null) PAPER else CONFIRMED)
+            pause.show(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause, if (paused) "Resume" else "Pause")
+            val finishLabel = when (capture.mode) {
+                CaptureMode.Retake -> "Finish retake"
+                is CaptureMode.RoomTone -> "Finish sample"
+                else -> "Finish session"
+            }
+            finish.show(R.drawable.overlay_finish, finishLabel, CORAL)
+        }
+
+        private fun label(sp: Float) = TextView(windowContext).apply {
+            textSize = sp
+            setTextColor(PAPER)
+            includeFontPadding = false
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        private fun button(command: CaptureCommand) = ImageButton(windowContext).apply {
+            val inset = dp(13)
+            setPadding(inset, inset, inset, inset)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = RippleDrawable(ColorStateList.valueOf(0x44ffffff), null, rounded(Color.WHITE))
+            isSoundEffectsEnabled = false
+            setOnClickListener { onControl(command) }
+        }
+
+        private fun ImageButton.show(icon: Int, label: String, color: Int = PAPER) {
+            if (tag != icon) {
+                setImageResource(icon)
+                setColorFilter(color)
+                tag = icon
+            }
+            if (contentDescription != label) {
+                contentDescription = label
+                tooltipText = label
+            }
+        }
+
+        // Let the buttons handle a normal tap. Once a drag wins, cancel the pressed button
+        // and use raw screen coordinates so moving the window never moves our touch origin.
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = parameters.x
-                    startY = parameters.y
                     downX = event.rawX
                     downY = event.rawY
+                    originX = parameters.x
+                    originY = parameters.y
                     dragging = false
+                    multiplePointers = false
                 }
-                MotionEvent.ACTION_MOVE -> {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (!dragging && !multiplePointers) cancelTap(event)
+                    multiplePointers = true
+                }
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> if (!multiplePointers) {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    dragging = dragging || abs(dx) > touchSlop || abs(dy) > touchSlop
-                    if (dragging) {
-                        parameters.x = startX + dx.roundToInt()
-                        parameters.y = startY + dy.roundToInt()
-                        clampPosition(container)
-                        move(container)
+                    if (!dragging && dx * dx + dy * dy > slop * slop) {
+                        dragging = true
+                        cancelTap(event)
                     }
+                    if (dragging) move(this, originX + dx.roundToInt(), originY + dy.roundToInt())
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (dragging) preferences.edit().putInt("x", parameters.x).putInt("y", parameters.y).apply()
-                    else view.performClick()
-                }
-                MotionEvent.ACTION_CANCEL -> Unit
-                else -> return false
             }
+            if (dragging && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                savePosition()
+            }
+            if (!dragging && !multiplePointers) super.dispatchTouchEvent(event)
             return true
         }
-    }
 
-    private fun move(container: View) {
-        try {
-            windows.updateViewLayout(container, parameters)
-        } catch (_: RuntimeException) {
-            close()
+        private fun cancelTap(event: MotionEvent) {
+            val cancel = MotionEvent.obtain(event)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
         }
-    }
 
-    private fun clampPosition(container: View): Boolean {
-        val (width, height) = if (Build.VERSION.SDK_INT >= 30) {
-            windows.currentWindowMetrics.bounds.let { it.width() to it.height() }
-        } else {
-            @Suppress("DEPRECATION")
-            DisplayMetrics().also { windows.defaultDisplay.getMetrics(it) }.let { it.widthPixels to it.heightPixels }
+        override fun onDetachedFromWindow() {
+            removeCallbacks(clearConfirmation)
+            super.onDetachedFromWindow()
         }
-        val x = parameters.x.coerceIn(0, (width - container.width).coerceAtLeast(0))
-        // Leave room for the system navigation and status bars.
-        val y = parameters.y.coerceIn(0, (height - container.height - dp(64)).coerceAtLeast(0))
-        val changed = x != parameters.x || y != parameters.y
-        parameters.x = x
-        parameters.y = y
-        return changed
     }
 
     private fun rounded(color: Int) = GradientDrawable().apply {
         setColor(color)
-        cornerRadius = dp(12).toFloat()
+        cornerRadius = dp(18).toFloat()
     }
 
-    private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).roundToInt()
+    private fun dp(value: Int): Int = (value * windowContext.resources.displayMetrics.density).roundToInt()
 
     private companion object {
+        val PAPER = Color.rgb(243, 238, 230)
+        val MUTED = Color.rgb(185, 183, 179)
+        val CORAL = Color.rgb(255, 169, 149)
+        val CONFIRMED = Color.rgb(165, 222, 189)
         val visiblePhases = setOf(CapturePhase.Recording, CapturePhase.Paused, CapturePhase.Saving)
     }
 }

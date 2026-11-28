@@ -405,7 +405,7 @@ internal fun RetakeDialog(
             DialogColumn {
                 Text("${clock(range.start, true)}–${clock(range.end, true)} · ${elapsed(range.length)}")
                 when {
-                    active -> CaptureControls(capture)
+                    active -> RetakeCaptureControls(capture)
                     replacement != null -> {
                         if (replacement.interrupted) {
                             Text("Only part of the replacement was saved.", color = RecordingRed)

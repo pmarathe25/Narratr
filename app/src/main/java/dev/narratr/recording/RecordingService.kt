@@ -39,6 +39,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -64,7 +66,8 @@ class RecordingService : Service() {
     override fun onCreate() {
         super.onCreate()
         scope.launch(Dispatchers.Main.immediate) {
-            for (capture in controlUpdates) renderControls(capture)
+            controlUpdates.receiveAsFlow().combine(visibleEditor) { capture, editor -> capture to editor }
+                .collect { (capture, editor) -> renderControls(capture, editor) }
         }
     }
 
@@ -138,6 +141,11 @@ class RecordingService : Service() {
         var microphone: Microphone? = null
         var stopReason: String? = null
         var cancelled = false
+        val peaks = CapturePeaks()
+        fun publish(phase: CapturePhase) {
+            current = current.copy(phase = phase, capturedFrames = journal?.capturedFrames ?: 0L, peaks = peaks.snapshot())
+            updateControls(current)
+        }
         try {
             storageLock.withLock {
                 recoverPending(applicationContext, repository, initial.takeId)
@@ -162,7 +170,7 @@ class RecordingService : Service() {
             val cancelBeforeOpening = firstSignal == Signal.Control(CaptureCommand.Cancel) && current.mode != CaptureMode.Append
             if (!cancelBeforeOpening) {
                 microphone = openMicrophone(incoming)
-                updateControls(current.copy(phase = CapturePhase.Recording))
+                publish(CapturePhase.Recording)
             }
             val samples = ShortArray(SAMPLE_RATE / 50)
             val bytes = ByteArray(samples.size * 2)
@@ -185,15 +193,18 @@ class RecordingService : Service() {
                             if (activeMic == null) {
                                 microphone = openMicrophone(incoming)
                                 lastAudioAt = SystemClock.elapsedRealtime()
-                                updateControls(current.copy(phase = CapturePhase.Recording, capturedFrames = pending.capturedFrames))
+                                publish(CapturePhase.Recording)
                             } else {
                                 activeMic.close()
                                 microphone = null
                                 pending.sealChunk()
-                                updateControls(current.copy(phase = CapturePhase.Paused, capturedFrames = pending.capturedFrames))
+                                publish(CapturePhase.Paused)
                             }
                         }
-                        CaptureCommand.NewSection -> if (current.mode == CaptureMode.Append) pending.addSection()
+                        CaptureCommand.NewSection -> if (current.mode == CaptureMode.Append) {
+                            current = current.copy(sections = current.sections + pending.addSection())
+                            publish(current.phase)
+                        }
                         CaptureCommand.Finish -> break
                         CaptureCommand.Cancel -> if (current.mode != CaptureMode.Append) {
                             cancelled = true
@@ -212,9 +223,10 @@ class RecordingService : Service() {
                         }
                         lastAudioAt = now
                         pending.write(samples, count, bytes)
-                        if (pending.capturedFrames - publishedFrames >= SAMPLE_RATE / 4) {
+                        peaks.append(samples, count)
+                        if (pending.capturedFrames - publishedFrames >= SAMPLE_RATE / 10) {
                             publishedFrames = pending.capturedFrames
-                            updateControls(current.copy(phase = CapturePhase.Recording, capturedFrames = publishedFrames))
+                            publish(CapturePhase.Recording)
                         }
                     }
                 }
@@ -234,7 +246,7 @@ class RecordingService : Service() {
         val result = if (pending == null) {
             current.copy(takeId = null, phase = CapturePhase.Failed, message = stopReason ?: "Recording could not start.")
         } else {
-            updateControls(current.copy(phase = CapturePhase.Saving, capturedFrames = pending.capturedFrames))
+            publish(CapturePhase.Saving)
             try {
                 storageLock.withLock {
                     try {
@@ -319,14 +331,20 @@ class RecordingService : Service() {
     }
 
     private fun updateControls(capture: CaptureState) {
+        val previous = mutableState.value
         mutableState.value = capture
-        controlUpdates.trySend(capture)
+        if (capture.phase != previous.phase ||
+            capture.capturedFrames / SAMPLE_RATE != previous.capturedFrames / SAMPLE_RATE ||
+            capture.sections.lastOrNull()?.id != previous.sections.lastOrNull()?.id
+        ) {
+            controlUpdates.trySend(capture)
+        }
     }
 
-    private fun renderControls(capture: CaptureState) {
+    private fun renderControls(capture: CaptureState, visibleProject: String?) {
         val active = state.value
         if (!active.isActive || capture.takeId != active.takeId) return
-        runCatching { overlay?.update(capture) }
+        if (visibleProject == capture.projectId) overlay?.close() else runCatching { overlay?.update(capture) }
         val status = capture.phase to capture.capturedFrames / SAMPLE_RATE
         if (lastNotificationStatus != status) {
             lastNotificationStatus = status
@@ -440,6 +458,7 @@ class RecordingService : Service() {
         private val DIRECT_EXECUTOR = Executor(Runnable::run)
         private val mutableState = MutableStateFlow(CaptureState())
         private val storageLock = Mutex()
+        internal val visibleEditor = MutableStateFlow<String?>(null)
         val state: StateFlow<CaptureState> = mutableState.asStateFlow()
 
         /** Start from a visible activity after the user has granted microphone access. */

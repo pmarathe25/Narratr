@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -234,15 +237,25 @@ private fun Library(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(book.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        val sections = book.sectionCount
+                        val live = capture.takeIf { it.projectId == book.id && it.mode == CaptureMode.Append && it.isActive }
+                        val summary = if (live != null) {
+                            val phase = when (live.phase) {
+                                CapturePhase.Paused -> "Paused"
+                                CapturePhase.Saving -> "Saving"
+                                CapturePhase.Starting -> "Starting"
+                                else -> "Recording"
+                            }
+                            "$phase  ·  ${clock(maxOf(book.durationFrames, live.positionFrames))}"
+                        } else {
+                            val count = book.sectionCount
+                            "${clock(book.durationFrames)}  ·  $count ${if (count == 1) "section" else "sections"}"
+                        }
                         Text(
-                            if (capture.isActive && capture.projectId == book.id) "Recording session active"
-                            else "${clock(book.durationFrames)}  ·  $sections ${if (sections == 1) "section" else "sections"}",
+                            summary,
                             color = Muted,
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
-                    Text("Open", color = Accent, style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -316,17 +329,8 @@ internal fun rememberCaptureLauncher(
 }
 
 @Composable
-internal fun RecordingTools(
-    book: ProjectSnapshot,
-    capture: CaptureState,
-    model: StudioModel,
-    onStart: (CaptureMode) -> Unit,
-) {
+internal fun rememberOpenPdf(model: StudioModel): () -> Unit {
     val context = LocalContext.current
-    var floatingEnabled by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        floatingEnabled = Settings.canDrawOverlays(context)
-    }
     val pdf = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             try {
@@ -342,6 +346,44 @@ internal fun RecordingTools(
             }
         }
     }
+    return { pdf.launch("application/pdf") }
+}
+
+@Composable
+internal fun RecordingMenuItems(
+    book: ProjectSnapshot,
+    capture: CaptureState,
+    model: StudioModel,
+    dismiss: () -> Unit,
+    openPdf: () -> Unit,
+) {
+    val context = LocalContext.current
+    var floatingEnabled by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        floatingEnabled = Settings.canDrawOverlays(context)
+    }
+    if (capture.projectId == book.id && capture.isActive && capture.mode == CaptureMode.Append) {
+        DropdownMenuItem(text = { Text("Open PDF") }, onClick = {
+            dismiss()
+            openPdf()
+        })
+    }
+    if (!floatingEnabled && (!capture.isActive || capture.mode == CaptureMode.Append)) {
+        DropdownMenuItem(text = { Text("Floating controls") }, onClick = {
+            dismiss()
+            try {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
+                )
+            } catch (_: ActivityNotFoundException) {
+                model.report("This phone manages floating controls in Settings.")
+            }
+        })
+    }
+}
+
+@Composable
+internal fun RecordingNotice(book: ProjectSnapshot, capture: CaptureState) {
     val recoveredAt = remember(book.takes, book.timeline.spans) {
         val lastSession = book.takes.lastOrNull { it.kind == TakeKind.RECORDING && it.finished }
             ?.takeIf { it.interrupted && it.frameCount > 0 }
@@ -356,92 +398,58 @@ internal fun RecordingTools(
         lastFrame
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (capture.projectId == book.id && capture.isActive) {
-            CaptureControls(capture)
-        } else {
-            Button(onClick = { onStart(CaptureMode.Append) }, enabled = !capture.isActive) {
-                Text(if (book.durationFrames == 0L) "Start recording" else "Continue recording")
-            }
-            if (capture.isActive) Text("Another project has an active recording session.", color = Muted)
-        }
-        if (
-            capture.projectId == book.id &&
-            capture.mode == CaptureMode.Append &&
-            (capture.phase == CapturePhase.Interrupted || capture.phase == CapturePhase.Failed)
-        ) {
-            Text(
-                if (capture.capturedFrames > 0)
-                    "Recording stopped at ${clock(capture.positionFrames, true)}. ${capture.message.orEmpty()}".trim()
-                else capture.message ?: "Recording stopped.",
-                color = RecordingRed,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        } else if (recoveredAt != null && !capture.isActive) {
-            Text(
-                "Last recording was interrupted. Recovered audio ends at ${clock(recoveredAt, true)}.",
-                color = RecordingRed,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        }
-        if (capture.projectId == book.id && capture.isActive && capture.mode == CaptureMode.Append) {
-            OutlinedButton(onClick = { pdf.launch("application/pdf") }) { Text("Open PDF") }
-        }
-        if (!floatingEnabled && (!capture.isActive || capture.mode == CaptureMode.Append)) {
-            TextButton(onClick = {
-                try {
-                    context.startActivity(
-                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
-                    )
-                } catch (_: ActivityNotFoundException) {
-                    model.report("This phone manages floating controls in Settings.")
-                }
-            }) { Text("Enable floating recording controls") }
-        }
+    if (
+        capture.projectId == book.id &&
+        capture.mode == CaptureMode.Append &&
+        (capture.phase == CapturePhase.Interrupted || capture.phase == CapturePhase.Failed)
+    ) {
+        Text(
+            if (capture.capturedFrames > 0)
+                "Recording stopped at ${clock(capture.positionFrames, true)}. ${capture.message.orEmpty()}".trim()
+            else capture.message ?: "Recording stopped.",
+            color = RecordingRed,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    } else if (recoveredAt != null && !capture.isActive) {
+        Text(
+            "Last recording was interrupted. Recovered audio ends at ${clock(recoveredAt, true)}.",
+            color = RecordingRed,
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }
 
 @Composable
-internal fun CaptureControls(capture: CaptureState) {
+internal fun RetakeCaptureControls(capture: CaptureState) {
     val context = LocalContext.current
-    val phase = capture.phase
-    val status = when (phase) {
-        CapturePhase.Starting -> "Starting microphone"
+    val recordable = capture.phase == CapturePhase.Recording || capture.phase == CapturePhase.Paused
+    val status = when (capture.phase) {
+        CapturePhase.Starting -> "Starting"
         CapturePhase.Paused -> "Paused"
-        CapturePhase.Saving -> "Saving recording"
-        else -> when (capture.mode) {
-            CaptureMode.Append -> "Recording"
-            CaptureMode.Retake -> "Recording replacement"
-            is CaptureMode.RoomTone -> "Recording room tone"
-            null -> "Recording"
-        }
+        CapturePhase.Saving -> "Saving"
+        else -> "Recording"
     }
-    val recordable = phase == CapturePhase.Recording || phase == CapturePhase.Paused
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "$status  ·  ${clock(capture.positionFrames)}",
-            color = RecordingRed,
-            fontFamily = FontFamily.Monospace,
-        )
+        Text("$status  ·  ${clock(capture.capturedFrames, true).dropLast(2)}", color = RecordingRed,
+            fontFamily = FontFamily.Monospace)
+        androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(48.dp)) {
+            val peaks = capture.peaks ?: return@Canvas
+            val spacing = 3.dp.toPx()
+            val columns = (size.width / spacing).toInt()
+            val first = (peaks.size - columns).coerceAtLeast(0)
+            for (i in first until peaks.size) {
+                val x = (i - first + .5f) * spacing
+                val mid = size.height / 2
+                val level = (kotlin.math.sqrt(peaks[i]) * mid).coerceAtLeast(1f)
+                drawLine(RecordingRed, Offset(x, mid - level), Offset(x, mid + level), spacing * .65f)
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                enabled = recordable,
+            OutlinedButton(enabled = recordable,
                 onClick = { RecordingService.command(context, CaptureCommand.PauseResume) },
-            ) { Text(if (phase == CapturePhase.Paused) "Resume" else "Pause") }
-            Button(
-                enabled = recordable,
-                onClick = { RecordingService.command(context, CaptureCommand.Finish) },
-            ) { Text("Finish") }
-        }
-        if (capture.mode == CaptureMode.Append) {
-            TextButton(
-                enabled = recordable,
-                onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
-            ) { Text("New section") }
-        }
-        if (capture.mode is CaptureMode.RoomTone && recordable) {
-            TextButton(onClick = { RecordingService.command(context, CaptureCommand.Cancel) }) {
-                Text("Discard sample")
+            ) { Text(if (capture.phase == CapturePhase.Paused) "Resume" else "Pause") }
+            Button(enabled = recordable, onClick = { RecordingService.command(context, CaptureCommand.Finish) }) {
+                Text("Finish")
             }
         }
     }

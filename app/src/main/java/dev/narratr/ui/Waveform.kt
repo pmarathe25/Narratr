@@ -1,8 +1,11 @@
 package dev.narratr.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -12,7 +15,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,18 +26,23 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.Section
+import dev.narratr.recording.CaptureState
+import dev.narratr.recording.PEAK_FRAMES
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -43,6 +50,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 private const val PEAK_COUNT = 420
 
@@ -104,160 +112,179 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
     )
 }
 
-private data class WaveformData(val peaks: FloatArray? = null, val error: String? = null)
+private data class WaveformData(val start: Long, val end: Long, val peaks: FloatArray)
 
 @Composable
 internal fun Waveform(
     book: ProjectSnapshot,
     cache: WaveformCache,
-    start: Long,
-    end: Long,
+    window: WaveWindow,
+    total: Long,
     playhead: Long,
+    capture: CaptureState?,
+    sections: List<Section>,
+    following: Boolean,
     selection: Selection?,
+    onScrub: (Long) -> Unit,
     onSeek: (Long) -> Unit,
-    onSelect: (Selection) -> Unit,
+    onWindow: (WaveWindow) -> Unit,
+    onSelect: ((Selection) -> Unit)?,
 ) {
-    val length = (end - start).coerceAtLeast(1L)
-    val key = remember(book.id, book.timeline.spans, book.timeline.joins, book.timeline.cleanup, book.takes, start, end) {
-        cache.key(book, start, end)
-    }
-    var wave by remember(key) { mutableStateOf(WaveformData()) }
+    val (start, length) = window
+    val end = window.end
+    // Keep the saved part of a moving live window cached while new peaks arrive.
+    val savedEnd = minOf(end, book.durationFrames, capture?.startFrame ?: Long.MAX_VALUE)
+    val savedStart = if (following) (savedEnd - length).coerceAtLeast(0) else minOf(start, savedEnd)
+    val key = remember(book, savedStart, savedEnd) { cache.key(book, savedStart, savedEnd) }
+    var wave by remember(book.timeline.spans, book.timeline.cleanup, book.timeline.joins) { mutableStateOf<WaveformData?>(null) }
+    var failed by remember(key) { mutableStateOf(false) }
     LaunchedEffect(key) {
-        wave = try {
-            WaveformData(peaks = cache.load(book, key))
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            WaveformData(error = "Waveform unavailable")
+        if (savedEnd > savedStart) {
+            try {
+                wave = WaveformData(savedStart, savedEnd, cache.load(book, key))
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                failed = true
+            }
         }
     }
+    val currentWindow by rememberUpdatedState(window)
+    val duration by rememberUpdatedState(total)
+    val scrub by rememberUpdatedState(onScrub)
     val seek by rememberUpdatedState(onSeek)
+    val transform by rememberUpdatedState(onWindow)
     val select by rememberUpdatedState(onSelect)
-    val currentPlayhead = rememberUpdatedState(playhead)
-    val currentSelection = rememberUpdatedState(selection)
-    val peaks = wave.peaks
-    val sections = book.timeline.sections
-    val flags = book.timeline.flags
-    val shape = RoundedCornerShape(14.dp)
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(136.dp)
-            .clip(shape)
-            .background(Background),
-    ) {
-        Box(
+
+    Box(Modifier.fillMaxWidth().height(148.dp).clip(RoundedCornerShape(12.dp)).background(Background)) {
+        Canvas(
             Modifier.fillMaxSize()
                 .semantics {
-                    contentDescription =
-                        "Waveform from ${clock(start)} to ${clock(end)}. Use Go to time or Set range for precise navigation."
-                }
-                .pointerInput(start, end) {
-                    detectTapGestures { at ->
-                        if (end > start) {
-                            seek(start + (length * (at.x / size.width).coerceIn(0f, 1f).toDouble()).roundToLong())
+                    contentDescription = "Waveform, ${clock(start)} to ${clock(end)}"
+                    if (total > 0) {
+                        stateDescription = clock(playhead, true)
+                        progressBarRangeInfo = ProgressBarRangeInfo((playhead.toDouble() / total).toFloat().coerceIn(0f, 1f), 0f..1f)
+                        setProgress { fraction ->
+                            seek((total * fraction.coerceIn(0f, 1f).toDouble()).roundToLong())
+                            true
                         }
+                        val anchor = if (playhead in start..end) ((playhead - start).toDouble() / length).toFloat() else .5f
+                        fun zoom(scale: Float): Boolean {
+                            val next = window.transform(scale, anchor, anchor, maxOf(total, end))
+                            transform(next)
+                            return next != window
+                        }
+                        customActions = listOf(
+                            CustomAccessibilityAction("Zoom in") { zoom(2f) },
+                            CustomAccessibilityAction("Zoom out") { zoom(.5f) },
+                        )
                     }
                 }
-                .pointerInput(start, end) {
-                    var anchor = 0L
-                    var x = 0f
-                    fun frame(at: Float) =
-                        start + (length * (at / size.width).coerceIn(0f, 1f).toDouble()).roundToLong()
-                    detectHorizontalDragGestures(
-                        onDragStart = { at ->
-                            x = at.x
-                            anchor = frame(x)
-                        },
-                    ) { event, amount ->
-                        event.consume()
-                        if (end > start) {
-                            x += amount
-                            select(Selection.between(anchor, frame(x)))
-                        }
-                    }
-                }
-                .drawWithCache {
-                    val width = size.width
-                    val height = size.height
-                    val mid = height / 2
-                    val markerWidth = 2.dp.toPx()
-                    fun x(frame: Long) = ((frame - start).toDouble() / length * width).toFloat()
-
-                    val grid = Path().apply {
-                        repeat(5) { step ->
-                            val position = width * (step / 4f)
-                            moveTo(position, 0f)
-                            lineTo(position, height)
-                        }
-                    }
-                    val spacing = if (peaks == null) 0f else width / peaks.size
-                    val waveform = peaks?.let {
-                        Path().apply {
-                            for (index in it.indices) {
-                                val position = (index + .5f) * spacing
-                                val level = (it[index] * mid * .94f).coerceAtLeast(.55f)
-                                moveTo(position, mid - level)
-                                lineTo(position, mid + level)
+                .pointerInput(book.id, capture?.takeId) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        var view = currentWindow
+                        var dragging = false
+                        var multiTouch = false
+                        var selecting = false
+                        var lastScrub: Long? = null
+                        val width = size.width.coerceAtLeast(1).toFloat()
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.count { it.pressed }
+                            if (event.changes.any { it.isConsumed }) break
+                            if (pressed >= 2) {
+                                if (!multiTouch) lastScrub?.let { seek(it) }
+                                multiTouch = true
+                                val before = event.calculateCentroid(useCurrent = false)
+                                val after = event.calculateCentroid()
+                                if (before.x.isFinite() && after.x.isFinite()) {
+                                    view = view.transform(event.calculateZoom(), before.x / width, after.x / width,
+                                        maxOf(duration, view.end))
+                                    transform(view)
+                                }
+                                event.changes.forEach { it.consume() }
+                            } else if (!multiTouch) {
+                                val finger = event.changes.first()
+                                val delta = finger.position - down.position
+                                if (!dragging && abs(delta.y) > viewConfiguration.touchSlop && abs(delta.y) > abs(delta.x)) break
+                                if (!dragging && abs(delta.x) > viewConfiguration.touchSlop) {
+                                    dragging = true
+                                    selecting = select != null && finger.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
+                                }
+                                if (dragging || !finger.pressed) {
+                                    val target = view.frame(finger.position.x / width).coerceAtMost(duration)
+                                    if (selecting) {
+                                        val range = Selection.between(view.frame(down.position.x / width).coerceAtMost(duration), target)
+                                        if (range.length > 0) select?.invoke(range)
+                                    } else if (finger.pressed) {
+                                        scrub(target)
+                                        lastScrub = target
+                                    } else seek(target)
+                                    finger.consume()
+                                }
                             }
-                        }
-                    }
-                    val sectionMarkers = Path().apply {
-                        val bottom = 19.dp.toPx()
-                        for (section in sections) if (section.frame in start..end) {
-                            val position = x(section.frame)
-                            moveTo(position, 0f)
-                            lineTo(position, bottom)
-                        }
-                    }
-                    val flagMarkers = Path().apply {
-                        val radius = 3.5.dp.toPx()
-                        val y = height - 9.dp.toPx()
-                        for (flag in flags) if (flag.frame in start..end) {
-                            val position = x(flag.frame)
-                            addOval(Rect(position - radius, y - radius, position + radius, y + radius))
-                        }
-                    }
-                    val gridStroke = Stroke()
-                    val waveformStroke = Stroke(spacing.coerceAtLeast(.7f))
-                    val markerStroke = Stroke(markerWidth)
-                    onDrawBehind {
-                        currentSelection.value?.let {
-                            val left = x(it.start).coerceIn(0f, width)
-                            val right = x(it.end).coerceIn(0f, width)
-                            if (right > left) {
-                                drawRect(Accent.copy(alpha = .15f), Offset(left, 0f), Size(right - left, height))
-                                if (it.start in start..end) drawLine(Accent, Offset(left, 0f), Offset(left, height), markerWidth)
-                                if (it.end in start..end) drawLine(Accent, Offset(right, 0f), Offset(right, height), markerWidth)
-                            }
-                        }
-                        drawPath(grid, FineLine.copy(alpha = .55f), style = gridStroke)
-                        drawLine(FineLine, Offset(0f, mid), Offset(width, mid))
-                        if (waveform != null) drawPath(waveform, Paper.copy(alpha = .65f), style = waveformStroke)
-                        drawPath(sectionMarkers, MarkerBlue, style = markerStroke)
-                        drawPath(flagMarkers, RecordingRed)
-                        val frame = currentPlayhead.value
-                        if (end > start && frame in start..end) {
-                            val position = x(frame).coerceIn(markerWidth, (width - markerWidth).coerceAtLeast(markerWidth))
-                            drawLine(Accent, Offset(position, 1.dp.toPx()), Offset(position, height), markerWidth)
-                            drawCircle(Accent, 4.dp.toPx(), Offset(position, 5.dp.toPx()))
-                        }
+                        } while (pressed > 0)
                     }
                 },
-        )
-        when {
-            end == start -> Text(
-                "Your recording will appear here",
-                modifier = Modifier.align(Alignment.Center),
-                color = Muted,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            wave.error != null -> Text(wave.error.orEmpty(), Modifier.align(Alignment.Center), color = RecordingRed)
-            peaks == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+        ) {
+            fun x(frame: Long) = ((frame - start).toDouble() / length * size.width).toFloat()
+            val mid = size.height / 2
+            val stride = 3.dp.toPx()
+            repeat(9) { step ->
+                val at = size.width * step / 8
+                drawLine(FineLine.copy(alpha = .45f), Offset(at, 0f), Offset(at, size.height))
+            }
+            drawLine(FineLine, Offset(0f, mid), Offset(size.width, mid))
+            selection?.let {
+                val left = x(it.start).coerceIn(0f, size.width)
+                val right = x(it.end).coerceIn(0f, size.width)
+                if (right > left) drawRect(Accent.copy(alpha = .16f), Offset(left, 0f), Size(right - left, size.height))
+            }
+            val saved = wave
+            val live = capture?.peaks
+            val columns = kotlin.math.ceil(size.width / stride).toInt()
+            for (column in 0 until columns) {
+                val left = window.frame(column.toFloat() / columns)
+                val right = window.frame((column + 1f) / columns)
+                if (left >= total) break
+                var level = 0f
+                if (saved != null && right > saved.start && left < saved.end) {
+                    val scale = saved.peaks.size.toDouble() / (saved.end - saved.start)
+                    val first = ((left - saved.start) * scale).toInt().coerceAtLeast(0)
+                    val last = kotlin.math.ceil((right - saved.start) * scale).toInt().coerceAtMost(saved.peaks.size)
+                    for (i in first until last) level = maxOf(level, saved.peaks[i])
+                }
+                val inTake = capture != null && right > capture.startFrame
+                if (live != null && capture != null && inTake) {
+                    val first = ((left - capture.startFrame).coerceAtLeast(0) / PEAK_FRAMES).toInt()
+                    val last = minOf(live.size.toLong(), (right - capture.startFrame + PEAK_FRAMES - 1) / PEAK_FRAMES).toInt()
+                    for (i in first until last) level = maxOf(level, live[i])
+                }
+                val height = (sqrt(level) * mid * .84f).coerceAtLeast(1.dp.toPx())
+                val at = (column + .5f) * size.width / columns
+                drawLine(if (inTake) RecordingRed else Paper, Offset(at, mid - height), Offset(at, mid + height),
+                    stride * .62f, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+            }
+            for (section in sections) {
+                if (section.frame in start..end) {
+                    val at = x(section.frame)
+                    drawLine(MarkerBlue, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
+                }
+            }
+            for (flag in book.timeline.flags) {
+                if (flag.frame in start..end) drawCircle(RecordingRed, 3.dp.toPx(), Offset(x(flag.frame), size.height - 8.dp.toPx()))
+            }
+            if (total > 0 && playhead in start..end) {
+                val at = x(playhead).coerceIn(1f, (size.width - 1f).coerceAtLeast(1f))
+                drawLine(Accent, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
+                drawCircle(Accent, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
+            }
         }
+        if (failed) Text("Waveform unavailable", Modifier.align(Alignment.Center), color = RecordingRed)
     }
-    Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(clock(start), color = Muted, style = MaterialTheme.typography.labelMedium)
-        Text(clock(end), color = Muted, style = MaterialTheme.typography.labelMedium)
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(clock(start), color = Muted, style = MaterialTheme.typography.labelSmall)
+        Text(clock(end), color = Muted, style = MaterialTheme.typography.labelSmall)
     }
 }

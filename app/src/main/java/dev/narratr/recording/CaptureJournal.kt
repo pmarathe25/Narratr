@@ -75,7 +75,7 @@ internal class CaptureJournal private constructor(
         framesInChunk = 0
     }
 
-    fun addSection() {
+    fun addSection(): Section {
         val marker = Cue(
             id = UUID.randomUUID().toString(),
             title = "Section ${metadata.nextSectionNumber + metadata.cues.size}",
@@ -84,6 +84,7 @@ internal class CaptureJournal private constructor(
         // Sync the open chunk before making the cue durable.
         output?.fd?.sync()
         update(metadata.copy(cues = metadata.cues + marker))
+        return Section(marker.id, marker.title, metadata.startFrame + marker.frame)
     }
 
     fun updateBoundary(startFrame: Long, nextSectionNumber: Int) {

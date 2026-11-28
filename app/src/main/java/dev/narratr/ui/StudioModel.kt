@@ -113,12 +113,12 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun stopPlayback() {
+    fun stopPlayback(savePosition: Boolean = true) {
         val active = mutableListening.value
         playbackGeneration++
         mutableListening.value = null
         playbackEngine.stop()
-        if (active != null && !active.preview) remember(active.projectId, active.frame)
+        if (savePosition && active != null && !active.preview) remember(active.projectId, active.frame)
     }
 
     fun remember(id: String, frame: Long) = action {
