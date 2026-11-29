@@ -108,7 +108,8 @@ class DriveBackupWorker(context: Context, parameters: WorkerParameters) : Corout
                 Result.retry()
             } catch (error: ApiException) {
                 if (error.statusCode == CommonStatusCodes.NETWORK_ERROR ||
-                    error.statusCode == CommonStatusCodes.TIMEOUT
+                    error.statusCode == CommonStatusCodes.TIMEOUT ||
+                    (error.statusCode == CommonStatusCodes.INTERNAL_ERROR && runAttemptCount < 2)
                 ) Result.retry() else failure(error)
             } catch (error: Exception) {
                 failure(error)
@@ -141,6 +142,7 @@ internal fun driveErrorMessage(error: Exception): String = when (error) {
     is ApiException -> when (error.statusCode) {
         CommonStatusCodes.DEVELOPER_ERROR -> "Google OAuth is not configured for this app’s package and signing certificate (code 10)."
         CommonStatusCodes.API_NOT_CONNECTED -> "Google Play services is unavailable. Check that it is installed and up to date."
+        CommonStatusCodes.INTERNAL_ERROR -> "Google Play services couldn’t connect to Drive (code 8). Try again or use Switch account."
         CommonStatusCodes.NETWORK_ERROR, CommonStatusCodes.TIMEOUT -> "Could not reach Google. Check your connection and try again."
         else -> "Google Play services could not authorize Drive (code ${error.statusCode})."
     }

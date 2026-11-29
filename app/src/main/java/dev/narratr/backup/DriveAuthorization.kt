@@ -22,22 +22,32 @@ private const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file
 internal class DriveAuthorization(context: Context) {
     private val client = Identity.getAuthorizationClient(context)
 
-    suspend fun authorize(accountName: String?, pickFolder: Boolean): AuthorizationResult =
-        client.authorize(driveRequest(accountName, pickFolder)).awaitResult()
+    suspend fun authorize(accountName: String?, pickFolder: Boolean, selectAccount: Boolean = false): AuthorizationResult =
+        client.authorize(driveRequest(accountName, pickFolder, selectAccount)).awaitResult()
 
     fun fromIntent(intent: Intent?): AuthorizationResult = client.getAuthorizationResultFromIntent(intent)
 
-    suspend fun token(accountName: String): String = try {
-        authorize(accountName, pickFolder = false).accessToken ?: throw DriveAuthorizationRequired()
-    } catch (failure: ApiException) {
-        if (failure.statusCode == CommonStatusCodes.SIGN_IN_REQUIRED || failure.statusCode == CommonStatusCodes.RESOLUTION_REQUIRED) {
-            throw DriveAuthorizationRequired()
-        }
-        throw failure
-    }
+    suspend fun token(accountName: String): String = driveToken(accountName) { authorize(it, pickFolder = false) }
 
     suspend fun discardToken(token: String) {
         client.clearToken(ClearTokenRequest.builder().setToken(token).build()).awaitResult()
+    }
+}
+
+internal suspend fun driveToken(accountName: String, authorize: suspend (String?) -> AuthorizationResult): String = try {
+    val result = try {
+        authorize(accountName)
+    } catch (failure: ApiException) {
+        if (!failure.canRetryDriveAccount()) throw failure
+        // The store verifies the token's Drive identity before using either result.
+        authorize(null)
+    }
+    result.accessToken?.takeUnless { result.hasResolution() } ?: throw DriveAuthorizationRequired()
+} catch (failure: ApiException) {
+    when (failure.statusCode) {
+        CommonStatusCodes.SIGN_IN_REQUIRED, CommonStatusCodes.RESOLUTION_REQUIRED,
+        CommonStatusCodes.INVALID_ACCOUNT -> throw DriveAuthorizationRequired()
+        else -> throw failure
     }
 }
 
@@ -62,20 +72,26 @@ internal fun driveAccountRoute(saved: String?, visible: List<String>, switch: Bo
         else -> DriveAccountRoute.Authorize(visible.singleOrNull())
     }
 
-internal fun driveRequest(accountName: String?, pickFolder: Boolean): AuthorizationRequest {
+internal fun driveRequest(accountName: String?, pickFolder: Boolean, selectAccount: Boolean = false): AuthorizationRequest {
     return AuthorizationRequest.builder()
         .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
         .setOptOutIncludingGrantedScopes(true)
         .apply {
-            accountName?.let { setAccount(Account(it, GOOGLE_ACCOUNT_TYPE)) }
+            if (!selectAccount && accountName != null) setAccount(Account(accountName, GOOGLE_ACCOUNT_TYPE))
+            val accountPrompt = if (selectAccount) AuthorizationRequest.Prompt.SELECT_ACCOUNT else AuthorizationRequest.Prompt.NOT_SET
             if (pickFolder) {
-                setPrompt(AuthorizationRequest.Prompt.CONSENT)
+                setPrompt(AuthorizationRequest.Prompt.CONSENT or accountPrompt)
                 addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
                 addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_ALLOW_FOLDER_SELECTION, "true")
                 addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_MIMETYPES, DRIVE_FOLDER_MIME)
+            } else if (selectAccount) {
+                setPrompt(accountPrompt)
             }
         }.build()
 }
+
+internal fun ApiException.canRetryDriveAccount(): Boolean =
+    statusCode == CommonStatusCodes.INTERNAL_ERROR || statusCode == CommonStatusCodes.INVALID_ACCOUNT
 
 internal class DriveAuthorizationRequired : Exception("Reconnect your Google account to resume Drive backups.")
 

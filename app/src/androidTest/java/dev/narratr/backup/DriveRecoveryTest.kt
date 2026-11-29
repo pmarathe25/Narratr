@@ -1,12 +1,18 @@
 package dev.narratr.backup
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Status
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectRepository
@@ -56,6 +62,101 @@ class DriveRecoveryTest {
         assertEquals("true", picker.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_ALLOW_FOLDER_SELECTION))
         assertNull(worker.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER))
         assertEquals(picker.requestedScopes, worker.requestedScopes)
+    }
+
+    @Test
+    fun authorizationRetryPromptsForAnAccountAndKeepsTheRequestedDestination() {
+        val defaultFolder = driveRequest(FakeDrive.ACCOUNT, pickFolder = false, selectAccount = true)
+        val customFolder = driveRequest(FakeDrive.ACCOUNT, pickFolder = true, selectAccount = true)
+        assertNull(defaultFolder.account)
+        assertNull(customFolder.account)
+        assertEquals(AuthorizationRequest.Prompt.SELECT_ACCOUNT, defaultFolder.prompt)
+        assertEquals(AuthorizationRequest.Prompt.CONSENT or AuthorizationRequest.Prompt.SELECT_ACCOUNT, customFolder.prompt)
+        assertNull(defaultFolder.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER))
+        assertEquals("true", customFolder.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER))
+        assertEquals(defaultFolder.requestedScopes, customFolder.requestedScopes)
+    }
+
+    @Test
+    fun backgroundAuthorizationRetriesInternalErrorWithoutPinningTheAccount() = runBlocking<Unit> {
+        val requests = mutableListOf<String?>()
+        val token = driveToken(FakeDrive.ACCOUNT) { account ->
+            requests += account
+            if (account != null) throw ApiException(Status(CommonStatusCodes.INTERNAL_ERROR))
+            AuthorizationResult(null, "token", null, emptyList(), null, null, null)
+        }
+        assertEquals(listOf(FakeDrive.ACCOUNT, null), requests)
+        assertEquals("token", token)
+    }
+
+    @Test
+    fun backgroundAuthorizationStopsAfterOneRetryAndRespectsCancellation() = runBlocking<Unit> {
+        for ((status, attempts) in listOf(CommonStatusCodes.INTERNAL_ERROR to 2, CommonStatusCodes.CANCELED to 1)) {
+            var calls = 0
+            try {
+                driveToken(FakeDrive.ACCOUNT) {
+                    calls++
+                    throw ApiException(Status(status))
+                }
+                throw AssertionError("Authorization should fail with status $status")
+            } catch (failure: ApiException) {
+                assertEquals(status, failure.statusCode)
+                assertEquals(attempts, calls)
+            }
+        }
+    }
+
+    @Test
+    fun backgroundAuthorizationRequiresReconnectWhenRetryNeedsConsent() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val resolution = PendingIntent.getActivity(context, 0, Intent("dev.narratr.test.DRIVE_AUTH").setPackage(context.packageName),
+            PendingIntent.FLAG_IMMUTABLE)
+        val requests = mutableListOf<String?>()
+        try {
+            driveToken(FakeDrive.ACCOUNT) { account ->
+                requests += account
+                if (account != null) throw ApiException(Status(CommonStatusCodes.INTERNAL_ERROR))
+                AuthorizationResult(null, null, null, emptyList(), null, resolution, null)
+            }
+            throw AssertionError("Background authorization cannot show a consent prompt")
+        } catch (_: DriveAuthorizationRequired) {
+            assertEquals(listOf(FakeDrive.ACCOUNT, null), requests)
+        } finally {
+            resolution.cancel()
+        }
+    }
+
+    @Test
+    fun authorizationRetryCannotUseAnotherAccountForTheDestination() = runBlocking<Unit> {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val key = "drive-test-${UUID.randomUUID()}"
+        val context = object : ContextWrapper(target) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(if (name == "drive-backup") key else name, mode)
+        }
+        val fake = FakeDrive()
+        val store = DriveBackupStore(context, fake::connection) { "token" }
+        try {
+            for ((email, expectedAccount) in listOf(null to null, "other@example.test" to null, null to fake.accountId)) {
+                fake.email = email
+                try {
+                    store.choose(null, "token", FakeDrive.ACCOUNT, expectedAccount = expectedAccount, accountWasUnpinned = true)
+                    throw AssertionError("An unverified account must not be used to create a folder")
+                } catch (expected: DriveBackupDataException) {
+                    assertNull(store.selection())
+                    assertEquals(0, fake.folderCreations)
+                }
+            }
+            fake.email = FakeDrive.ACCOUNT
+            val folder = store.choose(null, "token", FakeDrive.ACCOUNT,
+                expectedAccount = fake.accountId, accountWasUnpinned = true)
+            fake.email = null
+            assertEquals(folder, store.choose(folder.id, "token", FakeDrive.ACCOUNT,
+                reconnect = folder, accountWasUnpinned = true))
+            assertEquals(1, fake.folderCreations)
+        } finally {
+            target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
+        }
     }
 
     @Test

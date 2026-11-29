@@ -80,6 +80,8 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     var expectedAccount by rememberSaveable { mutableStateOf<String?>(null) }
     var pickedFolderId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestAccount by rememberSaveable { mutableStateOf(false) }
+    var retryAuthorization by rememberSaveable { mutableStateOf(false) }
+    var selectGoogleAccount by rememberSaveable { mutableStateOf(false) }
     var awaitingResult by rememberSaveable { mutableStateOf(false) }
     var authorizing by remember { mutableStateOf(false) }
     var needsAuthorization by remember(folder) { mutableStateOf(false) }
@@ -104,7 +106,8 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            needsAuthorization = failure is DriveAuthorizationRequired
+            needsAuthorization = failure is DriveAuthorizationRequired ||
+                (failure is ApiException && failure.statusCode == CommonStatusCodes.INTERNAL_ERROR)
             listError = driveErrorMessage(failure)
         } finally {
             loadingBackups = false
@@ -122,7 +125,12 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                 ?: throw DriveBackupDataException("Google Drive did not return a folder. Choose one folder and confirm.")
         }
         try {
-            folder = store.choose(id, token, accountName, previous, expectedAccount)
+            val savedAccount = folder?.takeIf { selectGoogleAccount && accountName?.equals(it.email, ignoreCase = true) == true }
+            folder = store.choose(
+                id, token, accountName, reconnect = previous,
+                expectedAccount = expectedAccount ?: savedAccount?.account,
+                accountWasUnpinned = selectGoogleAccount,
+            )
         } catch (failure: DriveAccountNameRequired) {
             // Finish the same folder selection after Android identifies the otherwise hidden account.
             expectedAccount = failure.accountId
@@ -139,6 +147,17 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         }
     }
 
+    fun authorizationFailed(failure: Exception) {
+        if (failure is ApiException) {
+            if (failure.statusCode == CommonStatusCodes.CANCELED) return
+            if (!selectGoogleAccount && failure.canRetryDriveAccount()) {
+                retryAuthorization = true
+                return
+            }
+        }
+        error = driveErrorMessage(failure)
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         awaitingResult = false
         if (result.resultCode == Activity.RESULT_OK || result.data != null) {
@@ -148,10 +167,8 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                     select(authorization.fromIntent(result.data))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (failure: ApiException) {
-                    if (failure.statusCode != CommonStatusCodes.CANCELED) error = driveErrorMessage(failure)
                 } catch (failure: Exception) {
-                    error = driveErrorMessage(failure)
+                    authorizationFailed(failure)
                 } finally {
                     authorizing = false
                 }
@@ -159,13 +176,18 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         }
     }
 
-    fun authorize(name: String?) {
+    fun authorize(name: String?, selectAccount: Boolean = false) {
         error = null
         accountName = name
+        selectGoogleAccount = selectAccount
         authorizing = true
         scope.launch {
             try {
-                val result = authorization.authorize(name, pickFolder = destination == DriveDestination.Custom && pickedFolderId == null)
+                val result = authorization.authorize(
+                    name,
+                    pickFolder = destination == DriveDestination.Custom && pickedFolderId == null,
+                    selectAccount = selectAccount,
+                )
                 val pending = result.pendingIntent
                 if (pending == null) {
                     select(result)
@@ -177,10 +199,16 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                 throw cancelled
             } catch (failure: Exception) {
                 awaitingResult = false
-                error = driveErrorMessage(failure)
+                authorizationFailed(failure)
             } finally {
                 authorizing = false
             }
+        }
+    }
+    LaunchedEffect(retryAuthorization) {
+        if (retryAuthorization) {
+            retryAuthorization = false
+            authorize(accountName, selectAccount = true)
         }
     }
 
@@ -229,7 +257,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         }
     }
 
-    val picking = awaitingResult || authorizing
+    val picking = awaitingResult || authorizing || requestAccount || retryAuthorization
     val dates = remember { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault()) }
     val closeEnabled = !picking && restoringId == null
     Dialog(onDismissRequest = { if (closeEnabled) onDismiss() }) {
@@ -260,7 +288,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                                 if (selected != null && needsAuthorization) {
                                     Button(onClick = { connect(DriveDestination.Reconnect) }, enabled = closeEnabled) { Text("Reconnect") }
                                 }
-                                if (shownAccount != null) {
+                                if (shownAccount != null || visibleError != null) {
                                     TextButton(onClick = { connect(DriveDestination.Default, switchAccount = true) }, enabled = closeEnabled) { Text("Switch account") }
                                 }
                                 if (projectId != null && selected != null) {

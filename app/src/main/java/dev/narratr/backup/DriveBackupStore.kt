@@ -65,12 +65,22 @@ internal class DriveBackupStore(
         accountName: String?,
         reconnect: DriveFolder? = null,
         expectedAccount: String? = null,
+        accountWasUnpinned: Boolean = false,
     ): DriveFolder = withContext(Dispatchers.IO) {
         val drive = DriveClient(token, openConnection = openConnection)
         val account = drive.account()
-        val name = accountName ?: account.email ?: throw DriveAccountNameRequired(account.id)
-        val expected = reconnect?.account ?: expectedAccount
+        val saved = reconnect ?: expectedAccount?.let { id -> selection()?.takeIf { it.account == id } }
+        val expected = saved?.account ?: expectedAccount
         if (expected != null && account.id != expected) throw DriveAuthorizationRequired()
+        if (accountName != null) {
+            // Only a saved folder can prove the association when Drive hides the email.
+            val savedEmailMatches = accountName.equals(saved?.email, ignoreCase = true)
+            val verifyEmail = (accountWasUnpinned && !savedEmailMatches) || (expected == null && account.email != null)
+            if (verifyEmail && !accountName.equals(account.email, ignoreCase = true)) {
+                throw DriveBackupDataException("Google Drive couldn’t verify the requested account. Choose that account or use Switch account.")
+            }
+        }
+        val name = account.email ?: accountName ?: throw DriveAccountNameRequired(account.id)
         if (reconnect != null) {
             verifyFolder(reconnect)
             check(id == reconnect.id)

@@ -37,6 +37,8 @@ From **Audiobooks**, tap the trash icon or long-press a project and confirm **De
 
 For a build distributed under your signing key, enable the **Google Drive API** and **Google Picker API** in a Google Cloud project. Configure the OAuth consent screen and an Android OAuth client for package `dev.narratr` and the SHA-1 fingerprint of the certificate signing the installed build. During OAuth testing, add the Google accounts that will use the picker as test users. Use `./gradlew signingReport` to find the debug fingerprint.
 
+The current GitHub release APKs use SHA-1 `1A:9A:87:B4:5E:43:3D:37:F1:6C:49:72:23:D5:EC:32:3A:C8:1F:FE`. Use this fingerprint for the release OAuth client.
+
 In **Settings → Drive backups**, tap **Use Narratr Backups** to create or reopen a folder in My Drive, or **Choose Drive folder** to pick a different destination. Narratr uses a saved or sole available Google account. When Android hides account details, Google Play services resolves the account during authorization. You can be asked to choose between accounts, add one, or grant Drive access. Manual backups, Wi-Fi backups and restores reuse that account. **Reconnect** renews access to the saved folder if Google requires consent again. **Switch account** lets you choose another destination. The app requests the per-file Drive scope. Recording, editing and local export are available before connecting Drive. Restore creates another editable library project.
 
 [Google Drive Picker for Android](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker)
