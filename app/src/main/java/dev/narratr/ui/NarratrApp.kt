@@ -11,26 +11,38 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.height
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Switch
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -51,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.narratr.R
 import dev.narratr.backup.DriveBackupDialog
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.TakeKind
@@ -119,6 +133,9 @@ internal fun NarratrApp(model: StudioModel) {
         if (model.notice.value == message) model.report(null)
     }
 
+    val audioFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.importAudio(uri)
+    }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -126,9 +143,12 @@ internal fun NarratrApp(model: StudioModel) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
             val id = selected
-            if (id == null) {
+            if (settingsOpen) {
+                RecordingSettings(model, onDrive = { driveOpen = true }) { settingsOpen = false }
+            } else if (id == null) {
                 val books by model.library.collectAsStateWithLifecycle(initialValue = null)
                 val exporting by model.exporting.collectAsStateWithLifecycle()
+                val importing by model.importing.collectAsStateWithLifecycle()
                 Library(
                     books,
                     capture,
@@ -137,7 +157,7 @@ internal fun NarratrApp(model: StudioModel) {
                     onSettings = { settingsOpen = true },
                     onOpen = model::open,
                     onCreate = { newProject = true },
-                    onDrive = { driveOpen = true },
+                    onImport = { audioFile.launch(arrayOf("audio/*")) }, importing = importing,
                 )
             } else {
                 key(id) {
@@ -155,7 +175,6 @@ internal fun NarratrApp(model: StudioModel) {
         }
     }
 
-    if (settingsOpen) RecordingSettings(model) { settingsOpen = false }
     if (newProject) {
         TextEntryDialog(
             title = "New audiobook",
@@ -180,22 +199,41 @@ internal fun NarratrApp(model: StudioModel) {
 }
 
 @Composable
-internal fun RecordingSettings(model: StudioModel, onDismiss: () -> Unit) {
+internal fun RecordingSettings(model: StudioModel, onDrive: () -> Unit, onDismiss: () -> Unit) {
     val enabled by model.promptForRoomTone.collectAsStateWithLifecycle()
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Recording settings") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().toggleable(value = enabled, role = Role.Switch, onValueChange = model::setPromptForRoomTone),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("Ask for a background sample before recording", Modifier.weight(1f))
-                    Switch(checked = enabled, onCheckedChange = null)
+    BackHandler(onBack = onDismiss)
+    Column(Modifier.widthIn(max = 760.dp).fillMaxSize().background(Background)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onDismiss) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            Text("Settings", style = MaterialTheme.typography.titleLarge)
+        }
+        HorizontalDivider(color = FineLine)
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
+            Text("Recording", Modifier.padding(bottom = 8.dp), color = Muted, style = MaterialTheme.typography.labelLarge)
+            Row(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp))
+                .toggleable(value = enabled, role = Role.Switch, onValueChange = model::setPromptForRoomTone)
+                .padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("Room tone before recording", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text("Three seconds of quiet helps identify background noise.", color = Muted,
+                        style = MaterialTheme.typography.bodyMedium)
                 }
-                Text("Record three seconds of room sound before each new take to match cleanup to your surroundings.", color = Muted)
+                Switch(checked = enabled, onCheckedChange = null)
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } })
+            Text("Backups", Modifier.padding(top = 24.dp, bottom = 8.dp), color = Muted,
+                style = MaterialTheme.typography.labelLarge)
+            Surface(onClick = onDrive, shape = RoundedCornerShape(16.dp), color = Panel) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Glyph(R.drawable.ic_drive, tint = Accent)
+                    Text("Drive backups", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Muted)
+                }
+            }
+        }
+    }
 }
 
 internal data class CaptureLauncher(val launch: (CaptureMode, String?, String) -> Unit, val pending: CaptureMode?)

@@ -4,6 +4,13 @@ import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
 import dev.narratr.backup.DriveBackup
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.SequenceInputStream
+import java.lang.ref.WeakReference
+import java.util.Enumeration
+import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -13,13 +20,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
-import java.io.File
-import java.io.InputStream
-import java.io.OutputStream
-import java.io.SequenceInputStream
-import java.lang.ref.WeakReference
-import java.util.Enumeration
-import java.util.UUID
 
 internal data class ProjectSummary(val id: String, val title: String, val durationFrames: Long, val sectionCount: Int)
 
@@ -61,11 +61,13 @@ class ProjectRepository internal constructor(
         row.summary() ?: read(row).toRow(row.updatedAt).also { dao.putProject(it) }.summary()
     }
 
-    suspend fun createProject(title: String): ProjectSnapshot {
+    suspend fun createProject(title: String, importedTake: SourceTake? = null): ProjectSnapshot {
         val project = ProjectSnapshot(
             id = newId(),
             title = label(title),
+            takes = listOfNotNull(importedTake),
             timeline = TimelineState(
+                spans = listOfNotNull(importedTake?.let { TimelineSpan(it.id, 0, it.frameCount) }),
                 sections = listOf(Section(newId(), "Introduction", 0L)),
                 cleanup = CleanupSettings(automatic = true),
             ),
@@ -162,7 +164,7 @@ class ProjectRepository internal constructor(
             val position = frame ?: state.durationFrames
             require(position in 0L..state.durationFrames) { "Section lies outside the timeline" }
             val section = Section(newId(), label(title), position)
-            project.withEdit(state.withSection(section, TimelineLayout(state.spans).anchorAt(position)))
+            project.withEdit(state.withSection(section, TimelineLayout(state.spans).anchorAt(position)).resolveRack())
         }
 
     suspend fun renameSection(id: String, sectionId: String, title: String): ProjectSnapshot =
@@ -179,7 +181,8 @@ class ProjectRepository internal constructor(
             project.withEdit(state.copy(
                 sections = state.sections.filterNot { it.id == sectionId },
                 sectionPositions = state.sectionPositions - sectionId,
-            ))
+                effects = state.effects?.filterNot { it.scope.sectionId == sectionId },
+            ).resolveRack())
         }
 
     suspend fun setCleanup(id: String, cleanup: CleanupSettings, sectionId: String? = null): ProjectSnapshot =
@@ -189,6 +192,12 @@ class ProjectRepository internal constructor(
 
     suspend fun setNormalization(id: String, targetLufs: Double?): ProjectSnapshot =
         mutate(id, backup = true) { it.withEdit(it.timeline.copy(normalizationLufs = targetLufs)) }
+
+    internal suspend fun changeEffect(id: String, effect: AudioEffect, remove: Boolean = false): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            project.withEdit(project.timeline.changeEffect(effect, remove))
+        }
 
     suspend fun applyTempo(id: String, start: Long, end: Long, rate: Double): ProjectSnapshot =
         mutate(id, backup = true) { project ->
@@ -217,7 +226,7 @@ class ProjectRepository internal constructor(
     suspend fun removeRange(id: String, start: Long, end: Long): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             project.requireIdleRecording()
-            project.withEdit(TimelineEditor.remove(project.timeline, start, end))
+            project.withEdit(TimelineEditor.remove(project.timeline, start, end).resolveRack())
         }
 
     suspend fun applyRetake(
@@ -236,8 +245,9 @@ class ProjectRepository internal constructor(
         require(project.revisions.none { state -> state.spans.any { it.takeId == takeId } }) {
             "This replacement has already been used"
         }
-        val replacement = TimelineSpan(takeId, 0L, take.frameCount, gainDb = gainDb)
-        project.withEdit(TimelineEditor.retake(project.timeline, start, end, replacement, fadeFrames))
+        val replacement = TimelineSpan(takeId, 0L, take.frameCount, gainDb = gainDb,
+            matchGainDb = if (project.timeline.effects != null) gainDb else 0.0)
+        project.withEdit(TimelineEditor.retake(project.timeline, start, end, replacement, fadeFrames).resolveRack())
     }
 
     suspend fun setJoinFade(id: String, frame: Long, fadeFrames: Long): ProjectSnapshot =
@@ -540,7 +550,7 @@ private fun ProjectSnapshot.appendChunks(takeId: String, chunks: List<PcmChunk>)
     val updated = replaceTake(longerTake)
     if (take.kind != TakeKind.RECORDING) return updated
     val newSpan = TimelineSpan(takeId, take.frameCount, longerTake.frameCount)
-    fun append(state: TimelineState) = state.copy(spans = (state.spans + newSpan).coalesced())
+    fun append(state: TimelineState) = state.copy(spans = (state.spans + newSpan).coalesced()).resolveRack()
     return updated.copy(timeline = append(timeline), undo = undo.map(::append), redo = emptyList())
 }
 
@@ -574,7 +584,7 @@ private fun ProjectSnapshot.publishSections(takeId: String): ProjectSnapshot {
             val anchor = SourcePosition(takeId, pendingSection.section.frame.coerceAtMost(count))
             val frame = layout.frameOf(anchor) ?: layout.duration
             current.withSection(pendingSection.section.copy(frame = frame), if (count == 0L) null else anchor)
-        }
+        }.resolveRack()
     }
 
     return copy(

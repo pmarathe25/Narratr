@@ -30,6 +30,7 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
         endExclusive: Long = book.durationFrames,
         cleaned: Boolean = true,
         transient: Boolean = false,
+        onReady: () -> Unit = {},
         onPosition: (Long) -> Unit = {},
         onDone: (Throwable?) -> Unit = {},
     ) {
@@ -42,7 +43,7 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                     outputLock.lockInterruptibly()
                     try {
                         withAudioFocus(transient) {
-                            play(book, start, endExclusive, cleaned) { frame ->
+                            play(book, start, endExclusive, cleaned, onReady) { frame ->
                                 if (worker === self) onPosition(frame)
                             }
                         }
@@ -100,6 +101,7 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
         start: Long,
         end: Long,
         cleaned: Boolean,
+        onReady: () -> Unit,
         onPosition: (Long) -> Unit,
     ) {
         val channel = AudioFormat.CHANNEL_OUT_MONO
@@ -142,9 +144,12 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                     lastReported = frame
                 }
             }
-            track.play()
-            onPosition(start)
-            renderer.render(book, start, end, cleaned) { samples, count ->
+            fun ready() {
+                track.play()
+                onReady()
+                onPosition(start)
+            }
+            val write: (ShortArray, Int) -> Unit = { samples, count ->
                 var offset = 0
                 var stallStart: Long? = null
                 while (offset < count) {
@@ -165,6 +170,12 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                         stallStart = null
                     }
                 }
+            }
+            if (cleaned) renderer.renderMastered(book, { if (Thread.interrupted()) throw InterruptedException() },
+                onMeasured = ::ready, start = start, end = end, emit = write)
+            else {
+                ready()
+                renderer.render(book, start, end, cleaned = false, emit = write)
             }
             var previous = -1L
             var lastAdvance = SystemClock.elapsedRealtime()

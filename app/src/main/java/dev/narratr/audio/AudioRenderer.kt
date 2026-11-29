@@ -2,6 +2,14 @@ package dev.narratr.audio
 
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
+import dev.narratr.data.FrameInterval
+import dev.narratr.data.TimelineJoin
+import dev.narratr.data.coalesced
+import dev.narratr.data.EffectScope
+import dev.narratr.data.TimelineLayout
+import dev.narratr.data.TimelineEditor
+import dev.narratr.data.resolveRack
+import dev.narratr.data.intervals
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
@@ -44,17 +52,86 @@ class AudioRenderer(private val filesDir: File) {
     fun scanMastering(book: ProjectSnapshot, checkActive: () -> Unit = {}): MasteringProfile =
         RenderSession(filesDir, book, true, checkActive).use { it.scanMastering() }
 
-    /** Keep source layouts, buffers, and cleanup profiles across every pass of one export. */
+    private data class Region(val start: Long, val end: Long, val target: Int?)
+    private data class ProfileKey(
+        val takes: List<SourceTake>,
+        val spans: List<TimelineSpan>,
+        val joins: List<TimelineJoin>,
+        val legacyCleanup: CleanupSettings?,
+        val legacySections: List<Pair<Long, CleanupSettings?>>,
+        val extent: List<FrameInterval>,
+        val targetLufs: Double,
+    )
+    private val profiles = object : LinkedHashMap<ProfileKey, MasteringProfile>(8, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProfileKey, MasteringProfile>?) = size > 12
+    }
+
+    /** Preview and export use the same measurement for every part of a normalization scope. */
     internal fun renderMastered(
         book: ProjectSnapshot,
         checkActive: () -> Unit,
         onMeasured: () -> Unit,
+        start: Long = 0,
+        end: Long = book.durationFrames,
         emit: (ShortArray, Int) -> Unit,
     ) {
+        val timeline = book.timeline
+        val rack = timeline.effects
+        val regions = buildList<Region> {
+            var cursor = 0L
+            for (span in timeline.spans) {
+                val until = cursor + span.frameCount
+                if (until == cursor) continue
+                val target = if (rack == null) timeline.normalizationLufs?.let { -1 } else span.normalizationIndex
+                if (isNotEmpty() && last().target == target) this[lastIndex] = last().copy(end = until)
+                else add(Region(cursor, until, target))
+                cursor = until
+            }
+        }
+        val audible = regions.filter { it.start < end && it.end > start }
         RenderSession(filesDir, book, true, checkActive).use { session ->
-            val profile = book.timeline.normalizationLufs?.let { session.scanMastering() }
+            // Output gain must stay audible even on a normalized whole book. Older gain
+            // edits retain their original place before the loudness measurement.
+            val meterSpans = if (rack == null) timeline.spans else timeline.spans.map { span ->
+                span.copy(gainDb = span.gainDb - span.outputGainDb, outputGainDb = 0.0,
+                    normalizationIndex = null, matchGainDb = 0.0)
+            }.coalesced()
+            val legacySections = if (rack == null && timeline.sections.any { it.cleanup != null })
+                timeline.sections.map { it.frame to it.cleanup } else emptyList()
+            val measureBook = if (meterSpans == timeline.spans) book else book.copy(timeline = timeline.copy(spans = meterSpans))
+            val measured = mutableMapOf<Int, MasteringProfile>()
+            val targetIds = audible.mapNotNull { it.target }.distinct()
+            val layout = TimelineLayout(timeline.spans)
+            val extents = targetIds.associateWith { target ->
+                layout.intervals(rack?.getOrNull(target)?.scope ?: EffectScope(), timeline.sections)
+            }
+            fun measure(meter: RenderSession) {
+                for (target in targetIds) {
+                    val lufs = if (target < 0) requireNotNull(timeline.normalizationLufs) else requireNotNull(rack)[target].value
+                    val extent = extents.getValue(target)
+                    val key = ProfileKey(book.takes, meterSpans, timeline.joins, timeline.cleanup.takeIf { rack == null },
+                        legacySections, extent, lufs)
+                    measured[target] = synchronized(profiles) { profiles[key] } ?: run {
+                        measureMastering(lufs) { sink ->
+                            extent.forEach { meter.render(it.start, it.end, sink) }
+                        }.also { synchronized(profiles) { profiles[key] = it } }
+                    }
+                }
+            }
+            if (measureBook === book) measure(session)
+            else RenderSession(filesDir, measureBook, true, checkActive).use(::measure)
+            val maxTrim = timeline.spans.groupBy { it.normalizationIndex }.mapValues { (_, spans) -> spans.maxOf { it.outputGainDb } }
             onMeasured()
-            session.renderPcm(0, book.durationFrames, profile, emit)
+            for (region in audible) {
+                val profile = measured[region.target]?.let { profile ->
+                    val boost = maxTrim[region.target] ?: 0.0
+                    if (!profile.useLimiter && boost > 0 && profile.outputPeakDbtp + boost > -2.0)
+                        profile.copy(useLimiter = true) else profile
+                }
+                val extent = extents[region.target]?.firstOrNull { region.start in it.start until it.end }
+                session.renderPcm(maxOf(start, region.start), minOf(end, region.end),
+                    profile, emit, extent?.start ?: region.start, extent?.end ?: region.end)
+            }
         }
     }
 
@@ -69,17 +146,35 @@ class AudioRenderer(private val filesDir: File) {
         val surroundings = SpeechLevel()
         val replacement = SpeechLevel()
         val takes = if (book.takes.any { it.id == retake.id }) book.takes else book.takes + retake
-        RenderSession(filesDir, book.copy(takes = takes), true) {
+        val project = book.copy(takes = takes)
+        val checkActive = {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("Level matching stopped")
-        }.use { session ->
+        }
+        fun measureExcerpts(from: Long, to: Long, read: (Long, Long) -> Unit) {
+            val excerpt = 15L * SAMPLE_RATE
+            read(from, minOf(from + excerpt, to))
+            if (to - from > excerpt) read(maxOf(from + excerpt, to - excerpt), to)
+        }
+        RenderSession(filesDir, project, true, checkActive).use { session ->
             val context = 3L * SAMPLE_RATE
             session.render((start - context).coerceAtLeast(0), start, surroundings::accept)
             session.render(endExclusive, endExclusive + minOf(context, book.durationFrames - endExclusive), surroundings::accept)
-            val excerpt = 15L * SAMPLE_RATE
-            session.useSectionAt(start)
-            session.source(retake, 0, minOf(retake.frameCount, excerpt), replacement::accept)
-            if (retake.frameCount > excerpt) {
-                session.source(retake, maxOf(excerpt, retake.frameCount - excerpt), retake.frameCount, replacement::accept)
+            if (book.timeline.effects == null || start == endExclusive || retake.frameCount == 0L) {
+                session.useSectionAt(start)
+                measureExcerpts(0, retake.frameCount) { from, to -> session.source(retake, from, to, replacement::accept) }
+            } else {
+                // Match what the replacement will sound like with its inherited effects already active.
+                val inserted = TimelineEditor.retake(book.timeline, start, endExclusive,
+                    TimelineSpan(retake.id, 0, retake.frameCount), fadeFrames = 0)
+                val proposal = inserted.resolveRack()
+                val before = TimelineLayout(inserted.spans)
+                val after = TimelineLayout(proposal.spans)
+                val position = TimelineLayout(book.timeline.spans).snapToSourceFrame(start)
+                RenderSession(filesDir, project.copy(timeline = proposal), true, checkActive).use { preview ->
+                    measureExcerpts(after.mapFrame(before, position), after.mapFrame(before, position + retake.frameCount)) { from, to ->
+                        preview.render(from, to, replacement::accept)
+                    }
+                }
             }
         }
         val originalEnergy = surroundings.energy()
@@ -98,14 +193,15 @@ private class RenderSession(
 ) : AutoCloseable {
     private val files = PcmFiles(filesDir, book.takes)
     private val timeline = book.timeline
-    private val sectionBoundaries = if (cleaned && timeline.sections.any { it.cleanup != null })
+    private val sectionBoundaries = if (cleaned && timeline.effects == null && timeline.sections.any { it.cleanup != null })
         timeline.sections.map { it.frame }.toLongArray() else LongArray(0)
     private var cleanup = effectiveCleanup(timeline.cleanup)
     private fun effectiveCleanup(settings: CleanupSettings) =
         settings.takeIf { cleaned && it.configured }
 
-    private val roomProfiles = mutableMapOf<String, DoubleArray?>()
-    private val automaticProfiles = mutableMapOf<String, DoubleArray?>()
+    private data class RoomProfileKey(val takeId: String, val rumbleHz: Double, val automatic: Boolean)
+    private val roomProfiles = mutableMapOf<RoomProfileKey, DoubleArray?>()
+    private val automaticProfiles = mutableMapOf<Pair<String, Double>, DoubleArray?>()
     private val spans = book.timeline.spans
     private val starts = LongArray(spans.size + 1).apply {
         spans.forEachIndexed { index, span -> this[index + 1] = Math.addExact(this[index], span.frameCount) }
@@ -130,10 +226,12 @@ private class RenderSession(
     private var fadeSamples = FloatArray(0)
     private var tempo: Tempo? = null
     private var tempoSpan = -1
+    private var tempoLastSpan = -1
 
     fun scanMastering(): MasteringProfile = measureMastering(timeline.normalizationLufs ?: -19.0) { emit -> render(0, duration, emit) }
 
-    fun renderPcm(start: Long, end: Long, mastering: MasteringProfile?, emit: (ShortArray, Int) -> Unit) {
+    fun renderPcm(start: Long, end: Long, mastering: MasteringProfile?, emit: (ShortArray, Int) -> Unit,
+                  regionStart: Long = 0, regionEnd: Long = duration) {
         val buffer by lazy(LazyThreadSafetyMode.NONE) { ShortArray(AUDIO_BLOCK) }
         if (mastering?.useLimiter != true) {
             val gain = (mastering?.gain ?: 1f) * (mastering?.correction ?: 1f)
@@ -146,8 +244,8 @@ private class RenderSession(
         }
 
         val block = LIMIT_BLOCK.toLong()
-        var position = ((start / block - 2).coerceAtLeast(0)) * block
-        val alignedEnd = end + minOf(duration - end, 2 * block - end % block)
+        var position = regionStart + (((start - regionStart) / block - 2).coerceAtLeast(0)) * block
+        val alignedEnd = end + minOf(regionEnd - end, 2 * block - (end - regionStart) % block)
         val limiter = MasteringStream(mastering.gain) { samples, count ->
             val from = (start - position).coerceIn(0, count.toLong()).toInt()
             val to = (end - position).coerceIn(0, count.toLong()).toInt()
@@ -183,10 +281,18 @@ private class RenderSession(
         return low - 1
     }
 
-    fun useSectionAt(frame: Long) = useSection(sectionIndex(frame))
+    fun useSectionAt(frame: Long) {
+        if (timeline.effects != null && duration > 0)
+            selectCleanup(spans[intervalAt(starts, frame.coerceIn(0, duration - 1))].processing)
+        else useSection(sectionIndex(frame))
+    }
 
     private fun useSection(index: Int) {
-        val next = effectiveCleanup(timeline.sections.getOrNull(index)?.cleanup ?: timeline.cleanup)
+        if (timeline.effects == null) selectCleanup(timeline.sections.getOrNull(index)?.cleanup ?: timeline.cleanup)
+    }
+
+    private fun selectCleanup(settings: CleanupSettings?) {
+        val next = settings?.let(::effectiveCleanup)
         if (next == cleanup) return
         cleanup = next
         roomProfiles.clear()
@@ -222,6 +328,7 @@ private class RenderSession(
         while (cursor < end) {
             val index = intervalAt(starts, cursor)
             val span = spans[index]
+            if (timeline.effects != null) selectCleanup(span.processing)
             val take = files[span.takeId]
             val localStart = cursor - starts[index]
             val stop = minOf(end, starts[index + 1])
@@ -248,11 +355,22 @@ private class RenderSession(
             if (span.playbackRate == 1.0) {
                 source(take, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted, cleanSpan)
             } else {
-                if (tempoSpan != index) {
-                    tempo = tempo(span, take)
-                    tempoSpan = index
+                // Gain and mastering boundaries must not restart the time stretcher.
+                if (tempoSpan < 0 || index !in tempoSpan..tempoLastSpan) {
+                    fun continuous(left: TimelineSpan, right: TimelineSpan) =
+                        left.takeId == right.takeId && left.sourceEnd == right.sourceStart &&
+                            left.playbackRate == right.playbackRate && left.processing == right.processing &&
+                            left.cleanupEnabled == right.cleanupEnabled
+                    var first = index
+                    var last = index
+                    while (first > 0 && continuous(spans[first - 1], spans[first])) first--
+                    while (last < spans.lastIndex && continuous(spans[last], spans[last + 1])) last++
+                    tempoSpan = first
+                    tempoLastSpan = last
+                    tempo = tempo(span.copy(sourceStart = spans[first].sourceStart, sourceEnd = spans[last].sourceEnd), take)
                 }
-                checkNotNull(tempo).render(localStart, localEnd, adjusted)
+                val offset = starts[index] - starts[tempoSpan]
+                checkNotNull(tempo).render(offset + localStart, offset + localEnd, adjusted)
             }
             cursor = stop
         }
@@ -290,22 +408,24 @@ private class RenderSession(
         if (!settings.automatic && settings.noiseReduction == 0.0) return null
         val roomToneId = take.roomToneTakeId
         if (roomToneId != null) {
-            if (roomToneId in roomProfiles) return roomProfiles[roomToneId]
+            val key = RoomProfileKey(roomToneId, settings.rumbleHz, settings.automatic)
+            if (key in roomProfiles) return roomProfiles[key]
             val tone = files[roomToneId]
             val end = minOf(tone.frameCount, 15L * SAMPLE_RATE)
             // A chair movement or a tap during the sample should not set the level for a whole take.
             val profile = if (settings.automatic) quietProfile(tone, end, settings.rumbleHz, percentile = 0.5)
                 else measureNoise(tone, 0, end, settings.rumbleHz)
-            roomProfiles[roomToneId] = profile
+            roomProfiles[key] = profile
             return profile
         }
-        if (take.id in automaticProfiles) return automaticProfiles[take.id]
+        val key = take.id to settings.rumbleHz
+        if (key in automaticProfiles) return automaticProfiles[key]
         // Cap the estimate when there is no room sample to protect takes containing continuous speech.
         val ceilings = doubleArrayOf(0.013, 0.009, 0.006)
         val profile = quietProfile(take, take.frameCount, settings.rumbleHz, percentile = 0.2)?.also { floor ->
             for (band in floor.indices) floor[band] = floor[band].coerceAtMost(ceilings[band])
         }
-        automaticProfiles[take.id] = profile
+        automaticProfiles[key] = profile
         return profile
     }
 
@@ -390,6 +510,7 @@ private class RenderSession(
 
     private fun handle(index: Int, center: Long, width: Int, before: Boolean): FloatArray {
         val span = spans[index]
+        if (timeline.effects != null) selectCleanup(span.processing)
         val take = files[span.takeId]
         val cut = span.sourceAt(center - starts[index])
         val sourceWidth = ceil(width * span.playbackRate).toLong() + 1

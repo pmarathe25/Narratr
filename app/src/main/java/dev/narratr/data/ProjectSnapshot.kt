@@ -1,9 +1,9 @@
 package dev.narratr.data
 
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.Transient
 import kotlin.math.abs
 import kotlin.math.roundToLong
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 const val SAMPLE_RATE = 48_000
 const val DEFAULT_FADE_FRAMES = 480L
@@ -43,11 +43,15 @@ data class TimelineSpan(
     val gainDb: Double = 0.0,
     val tempoEnabled: Boolean = true,
     val cleanupEnabled: Boolean? = null,
+    val processing: CleanupSettings? = null,
+    val normalizationIndex: Int? = null,
+    val matchGainDb: Double = 0.0,
+    val outputGainDb: Double = 0.0,
 ) {
     init {
         require(sourceStart >= 0L && sourceEnd > sourceStart) { "Invalid source range" }
         require(rate in 0.5..2.0) { "Tempo must be between 0.5× and 2.0×" }
-        require(gainDb.isFinite()) { "Gain must be finite" }
+        require(gainDb.isFinite() && outputGainDb.isFinite() && matchGainDb.isFinite()) { "Gain must be finite" }
     }
 
     @Transient
@@ -132,6 +136,7 @@ data class TimelineState(
     val sectionPositions: Map<String, SourcePosition> = emptyMap(),
     val listeningPosition: SourcePosition? = null,
     val normalizationLufs: Double? = -19.0,
+    val effects: List<AudioEffect>? = null,
 ) {
     init {
         require(normalizationLufs == null || normalizationLufs in -24.0..-14.0) { "Invalid normalization target" }

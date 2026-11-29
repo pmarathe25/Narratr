@@ -6,9 +6,9 @@ import android.app.Application
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.provider.Settings
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.provider.Settings
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -52,7 +52,7 @@ class RecordingSetupTest {
         var openedId: String? = null
         compose.setContent {
             Library(books, capture.value, exportingId = "other", onDelete = {}, onSettings = {},
-                onOpen = { openedId = it }, onCreate = {}, onDrive = {})
+                onOpen = { openedId = it }, onCreate = {})
         }
         compose.onNodeWithText("Narration paused", substring = true).assertExists()
         compose.onNodeWithText("Return to recording").performClick()
@@ -120,7 +120,7 @@ class RecordingSetupTest {
             model.setPromptForRoomTone(true)
             model.open(book.id)
             compose.setContent { NarratrApp(model) }
-            val overlay = compose.onNodeWithText("Record with overlay")
+            val overlay = compose.onNodeWithContentDescription("Record with overlay")
             compose.waitUntil(15_000) { runCatching { overlay.fetchSemanticsNode() }.isSuccess }
             overlay.performClick()
 

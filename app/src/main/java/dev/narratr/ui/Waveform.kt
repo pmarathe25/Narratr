@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -188,9 +187,6 @@ internal fun Waveform(
     val layout = remember(book.timeline.spans) { TimelineLayout(book.timeline.spans) }
     val visibleSpans = remember(layout, window) { layout.intersecting(start, end) }
 
-    if (total > 0) Box(Modifier.fillMaxWidth().padding(bottom = 4.dp), contentAlignment = Alignment.Center) {
-        WaveformOverview(window, total)
-    }
     TimeRuler(window, total, selection, onSelect)
     Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
@@ -299,13 +295,9 @@ internal fun Waveform(
                         path.lineTo(at, mid + height)
                     }
                     onDrawBehind {
-                        repeat(33) { step ->
-                            val at = size.width * step / 32
-                            val major = step % 4 == 0
-                            val tick = (if (major) 7.dp else 3.dp).toPx()
-                            if (major) drawLine(MeterMuted.copy(alpha = .16f), Offset(at, 0f), Offset(at, size.height))
-                            drawLine(MeterMuted, Offset(at, 0f), Offset(at, tick))
-                            drawLine(MeterMuted, Offset(at, size.height - tick), Offset(at, size.height))
+                        repeat(9) { step ->
+                            val at = size.width * step / 8
+                            drawLine(MeterMuted.copy(alpha = .16f), Offset(at, 0f), Offset(at, size.height))
                         }
                         drawLine(MeterMuted.copy(alpha = .55f), Offset(0f, mid), Offset(size.width, mid))
                         currentSelection.value?.let {
@@ -347,6 +339,7 @@ internal fun Waveform(
         )
         if (failed) Text("Waveform unavailable", Modifier.align(Alignment.Center), color = MeterLive)
     }
+    if (total > 0) WaveformOverview(window, total)
 }
 
 @Composable
@@ -429,7 +422,7 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
 private fun WaveformOverview(window: WaveWindow, total: Long) {
     val from = (window.start.toDouble() / total).coerceIn(0.0, 1.0)
     val to = (window.end.toDouble() / total).coerceIn(from, 1.0)
-    Canvas(Modifier.padding(horizontal = 12.dp).widthIn(max = 72.dp).fillMaxWidth().height(4.dp)
+    Canvas(Modifier.padding(top = 5.dp).fillMaxWidth().height(3.dp)
         .semantics {
             contentDescription = "Waveform overview"
             stateDescription = if (from == 0.0 && to == 1.0) "Entire waveform"
@@ -440,6 +433,6 @@ private fun WaveformOverview(window: WaveWindow, total: Long) {
         val visibleWidth = ((to - from) * size.width).toFloat().coerceIn(minOf(size.width, size.height), size.width)
         val left = (from * size.width).toFloat().coerceAtMost(size.width - visibleWidth)
         drawRoundRect(MeterInk.copy(alpha = .18f), cornerRadius = radius)
-        drawRoundRect(MeterInk, topLeft = Offset(left, 0f), size = Size(visibleWidth, size.height), cornerRadius = radius)
+        drawRoundRect(if (from == 0.0 && to == 1.0) MeterMuted.copy(alpha = .3f) else MeterInk, topLeft = Offset(left, 0f), size = Size(visibleWidth, size.height), cornerRadius = radius)
     }
 }

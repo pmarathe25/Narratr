@@ -15,15 +15,19 @@ Run the JVM tests with `./gradlew testDebugUnitTest`. With a device or emulator 
 
 ## Record and edit
 
-Create an audiobook and tap **Record**. Stay quiet for the optional three-second background sample, then tap **Start narration**. Each sample belongs to the take about to be recorded, including replacement takes. Tap **Skip and record** to start immediately, or turn off the prompt in **Recording settings**. New projects use automatic noise reduction. It measures the room sample or estimates noise from quiet passages when a sample is unavailable. On **Edit & master**, choose a section or the whole book, then choose **Background noise** from **Effects**. Both previews play up to 20 seconds from the start of that scope. Expand **Advanced** for manual adjustments.
+Choose **Import audio** to open an existing recording, or **New audiobook** to record one. Import reads the first supported audio track into the studio’s 48 kHz mono working format. The original document stays untouched.
 
-Tap **Record with overlay** to record over another app. Android asks for overlay permission the first time. During narration, tap **Show overlay** to return to your reader with the floating controls. The floating strip remembers its position. **Finish** saves the take and returns to the audiobook. Its bookmark button marks a section, including while paused. You can also control the session from the foreground notification. On Android 13 and later, allow notifications to see it in the notification drawer.
+In **Effects**, choose **Book**, **Section**, or **Selection**. Drag across the ruler to select a passage, or tap **Selection** to enter exact times or revisit an edited passage. Tap the waveform to seek, drag to pan, and pinch to zoom.
 
-After **Finish**, tap **Review take** to open **Edit & master** at the start of the take. Tap the waveform to seek, drag it with one finger to pan, or pinch to zoom. The small bar above the time ruler shows how much of the audiobook is in view. During recording, **Back to live** returns to the microphone position.
+Use **Add effect** for noise reduction, rumble filtering, pitch-preserving tempo, loudness normalization, or output gain. Tap a row to adjust it, compare bypassed and processed playback, or remove it. Each switch retains its settings. Section settings override book settings, and passage settings override both. Removing an override restores the wider setting. Playback and MP3 export use the same effects.
 
-Drag across the time ruler to select a passage, then drag either end to refine it. Tap **Set range** to enter exact times. Choose **Replace** to record a retake or **Remove** to cut the selection. The **Effects** strip above the ruler holds tempo, volume, and cleanup settings. Tap a **Tempo** or **Cleanup** chip to bypass or restore an applied effect for the selected passage, section, or book. Undo and redo are in the editor header.
+An optional three-second room-tone sample helps noise reduction identify background sound. Skip sampling for a take, or turn off the prompt on the **Settings** page.
 
-On **Export**, choose **Whole book** to save one MP3 or **One MP3 per section** to save numbered files in a folder. Tap a filename under **Last export** to open it in your audio player. Drive backup is also available from this page.
+Tap the overlay icon beside **Record** to record over another app. Android asks for overlay permission the first time. During narration, tap the same icon to return to your reader with the floating controls. The floating strip remembers its position. **Finish** saves the take and returns to the audiobook. Its bookmark button marks a section, including while paused. You can also control the session from the foreground notification. On Android 13 and later, allow notifications to see it in the notification drawer.
+
+After **Finish**, tap **Review take** to jump to the start of the recording, then press **Play**. Select a range to **Replace** or **Cut** it. Open the section switcher above the waveform to jump to a chapter, rename it, or add a marker.
+
+On **Export**, choose **Whole book** to save one MP3 or **One MP3 per section** to save numbered files in a folder. Tap a filename under **Last export** to open it in your audio player. Open **Settings → Drive backups** to back up or restore a project.
 
 An active or paused recording appears first in **Audiobooks**. While an MP3 is exporting, you can return to the library and work on another book. Reopen the exporting book to see progress or cancel. The app keeps each book’s latest successful export links for the session.
 

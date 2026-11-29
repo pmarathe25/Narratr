@@ -11,22 +11,23 @@ import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.isDialog
-import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.ui.test.hasScrollToIndexAction
-import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.performTextInput
-import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
-import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.core.app.ActivityOptionsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectSnapshot
@@ -38,8 +39,8 @@ import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
-import dev.narratr.recording.RecordingService
 import dev.narratr.recording.CaptureState
+import dev.narratr.recording.RecordingService
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -129,18 +130,21 @@ class StudioWorkflowTest {
             val review = compose.onNodeWithText("Review take")
             compose.waitUntil(10_000) { runCatching { review.fetchSemanticsNode() }.isSuccess }
             review.performClick()
-            val cleanup = compose.onNodeWithText("Cleanup")
+            val list = compose.onNode(hasScrollToIndexAction())
+            list.performScrollToNode(hasContentDescription("Enable Noise reduction"))
+            val cleanup = compose.onNodeWithContentDescription("Enable Noise reduction")
             cleanup.performClick()
             compose.waitUntil(10_000) {
-                runBlocking { model.repository.getProject(bookId)?.timeline?.spans?.all { it.cleanupEnabled == false } == true }
+                runBlocking { model.repository.getProject(bookId)?.timeline?.effects?.any { it.kind == dev.narratr.data.EffectKind.NOISE && !it.enabled } == true }
             }
             cleanup.performClick()
             compose.waitUntil(10_000) {
-                runBlocking { model.repository.getProject(bookId)?.timeline?.spans?.all { it.cleanupEnabled == null } == true }
+                runBlocking { model.repository.getProject(bookId)?.timeline?.spans?.all { it.processing?.automatic == true } == true }
             }
-            compose.onNodeWithText("Effects").performClick()
-            compose.onNodeWithText("Volume").performClick()
-            compose.onNodeWithText("Apply +3 dB").performClick()
+            list.performScrollToNode(hasText("Add effect"))
+            compose.onNodeWithText("Add effect").performClick()
+            compose.onNodeWithText("Loudness").performClick()
+            compose.onNodeWithText("Add").performClick()
             compose.waitUntil(10_000) {
                 runBlocking { model.repository.getProject(bookId)?.timeline?.spans?.singleOrNull()?.gainDb == 3.0 }
             }
@@ -172,13 +176,14 @@ class StudioWorkflowTest {
                 Section("target", "Target chapter", 48 * second),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
-        compose.onNodeWithText("Edit & master").performClick()
         val list = compose.onNode(hasScrollToIndexAction())
-        list.performScrollToNode(hasText("Set range"))
-        compose.onNodeWithText("Set range").performClick()
+        list.performScrollToNode(hasText("Selection"))
+        compose.onNodeWithText("Selection").performClick()
         compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
         compose.onNodeWithText("Play selection").assertExists()
-        list.performScrollToNode(hasText("Target chapter"))
+        list.performScrollToNode(hasContentDescription("Sections"))
+        compose.onNodeWithContentDescription("Sections").performClick()
+        compose.onNode(hasScrollToIndexAction() and hasAnyAncestor(isDialog())).performScrollToNode(hasText("Target chapter"))
         compose.onNodeWithText("Target chapter").performClick()
         compose.onNodeWithText("0:48.0").assertIsDisplayed()
         compose.onNodeWithText("Play selection").assertDoesNotExist()
@@ -195,26 +200,30 @@ class StudioWorkflowTest {
             sections = listOf(Section("one", "Opening", 0), Section("two", "Chapter two", 30 * second)),
             listeningFrame = 5 * second,
         ))
-        compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
+        var backupOpens = 0
+        compose.setContent { Editor(book, CaptureState(), model, {}, { backupOpens++ }, { _, _ -> }) }
         compose.onNodeWithContentDescription("Undo").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Redo").assertIsNotEnabled()
-        compose.onNodeWithText("Edit & master").performClick()
-        compose.onNodeWithText("Normalization").assertExists()
-        compose.onNodeWithText("Effects").assertExists()
-        compose.onNodeWithText("Apply to · Opening", substring = true).performClick()
-        compose.onNodeWithText("Chapter two · 0:30").performClick()
-        compose.onNodeWithText("Effects").performClick()
-        compose.onNodeWithText("Volume").performClick()
-        compose.onNodeWithText("0:30.000–1:10.000").assertExists()
-        compose.onNodeWithText("Apply +3 dB").assertExists()
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("Normalization"))
+        compose.onNodeWithText("Section").performClick()
+        compose.onNodeWithText("Chapter two").performClick()
+        compose.onNodeWithText("Add effect").performClick()
+        compose.onNodeWithText("Loudness").performClick()
+        compose.onNode(hasText("Chapter two") and hasAnyAncestor(isDialog())).assertExists()
+        compose.onNodeWithText("+3.0 dB").assertExists()
         compose.onNodeWithText("Cancel").performClick()
-        compose.onNodeWithText("Effects").performClick()
-        compose.onNodeWithText("Background noise").performClick()
-        compose.onNodeWithText("Preview 0:30.000–0:50.000").assertExists()
-        compose.onNodeWithText("Manual adjustment").assertDoesNotExist()
-        compose.onNodeWithText("Advanced").performClick()
-        compose.onNodeWithText("Manual adjustment").assertExists()
+        compose.onNodeWithText("Add effect").performClick()
+        compose.onNodeWithText("Noise reduction").performClick()
+        compose.onNodeWithText("Automatic").assertExists()
+        compose.onNodeWithText("Preview").assertExists()
         compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithText("Room tone before recording").assertIsDisplayed()
+        compose.onNodeWithText("Drive backups").performClick()
+        compose.runOnIdle { assertEquals(1, backupOpens) }
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Section").assertExists()
         compose.onNodeWithText("Export").performClick()
         compose.onNodeWithText("One MP3 per section").assertExists()
     }

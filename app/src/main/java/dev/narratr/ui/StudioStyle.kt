@@ -1,10 +1,10 @@
 package dev.narratr.ui
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.material3.Typography
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
@@ -16,18 +16,18 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
 
-internal val Background = Color(0xFF101715)
-internal val Panel = Color(0xFF1A2520)
-internal val PanelRaised = Color(0xFF26352E)
-internal val Paper = Color(0xFFF0F4EC)
-internal val Muted = Color(0xFFA9B9AE)
-internal val Accent = Color(0xFFADE7C5)
-internal val FineLine = Color(0xFF394A40)
-internal val RecordingRed = Color(0xFFFFA085)
-internal val MeterFace = Color(0xFFD5E8D9)
-internal val MeterInk = Color(0xFF193B2D)
-internal val MeterMuted = Color(0xFF466554)
-internal val MeterLive = Color(0xFF984127)
+internal val Background = Color(0xFFF6F5EF)
+internal val Panel = Color(0xFFFFFEF9)
+internal val PanelRaised = Color(0xFFEAE9DF)
+internal val Paper = Color(0xFF242923)
+internal val Muted = Color(0xFF5E655C)
+internal val Accent = Color(0xFF53663A)
+internal val FineLine = Color(0xFFD8DBCF)
+internal val RecordingRed = Color(0xFFAB4831)
+internal val MeterFace = Color(0xFF242C27)
+internal val MeterInk = Color(0xFFDCF28B)
+internal val MeterMuted = Color(0xFFAABAA9)
+internal val MeterLive = Color(0xFFFF9C77)
 
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
 private val StudioSans = FontFamily(
@@ -56,8 +56,8 @@ private val StudioType = Typography(
 fun NarratrTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         typography = StudioType,
-        colorScheme = darkColorScheme(
-            primary = Accent, onPrimary = MeterInk,
+        colorScheme = lightColorScheme(
+            primary = Accent, onPrimary = Color.White,
             primaryContainer = PanelRaised, onPrimaryContainer = Accent,
             secondary = Accent, secondaryContainer = PanelRaised, onSecondaryContainer = Paper,
             background = Background, onBackground = Paper,

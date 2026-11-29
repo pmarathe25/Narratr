@@ -1,5 +1,6 @@
 package dev.narratr.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,16 +29,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -49,29 +54,33 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.unit.sp
-import dev.narratr.data.TakeKind
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.R
+import dev.narratr.data.EffectScope
 import dev.narratr.data.ProjectSnapshot
-import dev.narratr.data.TimelineLayout
 import dev.narratr.data.Section
+import dev.narratr.data.TakeKind
+import dev.narratr.data.TimelineLayout
+import dev.narratr.data.intervals
+import dev.narratr.data.effectRack
+import dev.narratr.data.passage
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
@@ -79,9 +88,9 @@ import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
 import java.util.UUID
 
-private enum class Tool { GoTo, Range, Tempo, Volume, Retake, Cleanup, Section, Normalize, Settings, Overlay }
+private enum class Tool { GoTo, Range, Retake, Section, BrowseSections, TargetSection, Overlay }
 
-private enum class EditorPage(val label: String) { Record("Recording"), Edit("Edit & master"), Export("Export") }
+private enum class EditorPage { Studio, Export, Settings }
 
 private val SelectionSaver = Saver<Selection?, LongArray>(
     save = { selection -> selection?.let { longArrayOf(it.start, it.end) } },
@@ -121,6 +130,7 @@ internal fun Editor(
     var sectionToEdit by remember { mutableStateOf<Section?>(null) }
     val bookDuration = remember(book.timeline.spans) { book.durationFrames }
     var selection by rememberSaveable(id, stateSaver = SelectionSaver) { mutableStateOf(null) }
+    var savedPassageIndex by rememberSaveable(id) { mutableStateOf<Int?>(null) }
     var zoom by rememberSaveable { mutableLongStateOf(DEFAULT_WINDOW) }
     var cursor by rememberSaveable(id, live?.takeId, timeline.spans) { mutableStateOf<Long?>(null) }
     var following by rememberSaveable(id, live?.takeId) { mutableStateOf(true) }
@@ -139,8 +149,7 @@ internal fun Editor(
     val canEdit = !capture.isActive && projectExport == null && !editingEffect
     val (startRecording, captureRequest) = rememberCaptureLauncher(id, model)
     val openPdf = rememberOpenPdf(model)
-    var page by rememberSaveable { mutableStateOf(if (projectExport != null) EditorPage.Export else EditorPage.Record) }
-    val recordingScroll = rememberLazyListState()
+    var page by rememberSaveable { mutableStateOf(if (projectExport != null) EditorPage.Export else EditorPage.Studio) }
     val editingScroll = rememberLazyListState()
     val recoveredTake = remember(book.takes) {
         book.takes.lastOrNull { it.kind == TakeKind.RECORDING && it.finished }?.takeIf { it.interrupted }?.id
@@ -165,18 +174,12 @@ internal fun Editor(
         }
     }
     var targetId by rememberSaveable { mutableStateOf<String?>(null) }
-    var wholeBook by rememberSaveable { mutableStateOf(false) }
+    var wholeBook by rememberSaveable { mutableStateOf(true) }
     val target = if (wholeBook) null else availableSections.find { it.id == targetId } ?: availableSections.firstOrNull()
     val targetEnd = target?.let { availableSections.getOrNull(availableSections.indexOf(it) + 1)?.frame } ?: bookDuration
     val targetRange = Selection(target?.frame ?: 0, targetEnd)
-    var effectRange by rememberSaveable(stateSaver = SelectionSaver) { mutableStateOf(null) }
     val selectedRange = selection?.takeIf { it.end <= bookDuration }
     val effectsRange = selectedRange ?: targetRange
-    val cleanupTarget = if (selectedRange == null) target else availableSections.lastOrNull {
-        it.frame <= selectedRange.start
-    }?.takeIf { section ->
-        selectedRange.end <= (availableSections.firstOrNull { it.frame > section.frame }?.frame ?: bookDuration)
-    }
     val askForSample by model.promptForRoomTone.collectAsStateWithLifecycle()
     var preparing by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
     var sampleId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -203,7 +206,7 @@ internal fun Editor(
     }
     fun record(overlay: Boolean) {
         selection = null
-        page = EditorPage.Record
+        page = EditorPage.Studio
         useOverlay = overlay
         requestTake(CaptureMode.Append)
     }
@@ -234,8 +237,7 @@ internal fun Editor(
     fun goToMarker(frame: Long) {
         selection = null
         seek(frame, true)
-        if (page == EditorPage.Edit) editingScroll.requestScrollToItem(if (bookDuration > 0L) 1 else 0)
-        else recordingScroll.requestScrollToItem(0)
+        editingScroll.requestScrollToItem(0)
     }
     LaunchedEffect(playing != null) {
         if (playing != null) cursor = null
@@ -269,203 +271,201 @@ internal fun Editor(
     }
 
     val currentSection = sections.lastOrNull { it.frame <= position }
-    Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Audiobooks", tint = Accent)
-            }
-            Text(book.title, Modifier.weight(1f).padding(vertical = 8.dp), color = Paper, style = MaterialTheme.typography.titleLarge,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            IconButton(enabled = canEdit && book.undo.isNotEmpty(), onClick = {
-                selection = null
-                model.stopPlayback()
-                model.action { model.repository.undo(id) }
-            }) { Icon(painterResource(R.drawable.ic_undo), "Undo") }
-            IconButton(enabled = canEdit && book.redo.isNotEmpty(), onClick = {
-                selection = null
-                model.stopPlayback()
-                model.action { model.repository.redo(id) }
-            }) { Icon(painterResource(R.drawable.ic_redo), "Redo") }
+    var passageMenu by remember { mutableStateOf(false) }
+    val savedPassages = remember(timeline.effects, timeline.spans, layout) {
+        timeline.effectRack().map { it.scope }.filter { it.passage.isNotEmpty() }.distinct().mapNotNull { scope ->
+            val parts = layout.intervals(scope, timeline.sections)
+            if (parts.isEmpty()) null else scope to Selection(parts.first().start, parts.last().end)
+        }.distinct()
+    }
+    val effectScope = remember(selectedRange, layout, target, savedPassageIndex, savedPassages) {
+        if (selectedRange == null) EffectScope(target?.id) else {
+            savedPassageIndex?.let(savedPassages::getOrNull)?.takeIf { it.second == selectedRange }?.first
+                ?: runCatching { layout.passage(selectedRange.start, selectedRange.end) }.getOrNull()
         }
+    }
+    val scopeLabel = selectedRange?.let { "${clock(it.start, true)}–${clock(it.end, true)}" } ?: target?.title ?: "Whole book"
+    if (page == EditorPage.Settings) {
+        RecordingSettings(model, onDrive) { page = EditorPage.Studio }
+        return
+    }
+    BackHandler(enabled = page == EditorPage.Export) { page = EditorPage.Studio }
+    Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { if (page == EditorPage.Export) page = EditorPage.Studio else onBack() }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, if (page == EditorPage.Export) "Studio" else "Audiobooks")
+            }
+            Text(if (page == EditorPage.Export) "Export" else book.title,
+                Modifier.weight(1f).padding(vertical = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = Paper, style = MaterialTheme.typography.titleLarge)
+            if (page == EditorPage.Studio) {
+                TextButton(onClick = { model.stopPlayback(); page = EditorPage.Export }) {
+                    Glyph(R.drawable.ic_export, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Export")
+                }
+                IconButton(onClick = { model.stopPlayback(); page = EditorPage.Settings }) { Glyph(R.drawable.ic_settings, "Settings") }
+            }
+        }
+        HorizontalDivider(color = FineLine)
         if (capture.isActive && live == null) capture.projectId?.let { activeBook ->
             TextButton(onClick = { model.open(activeBook) }) { Text("Return to recording in another audiobook") }
-        }
-        TabRow(selectedTabIndex = page.ordinal) {
-            EditorPage.entries.forEach { entry ->
-                Tab(selected = page == entry, onClick = {
-                    if (entry == EditorPage.Export) model.stopPlayback()
-                    page = entry
-                }, text = { Text(entry.label) })
-            }
         }
         if (page == EditorPage.Export) {
             ExportPage(Modifier.weight(1f), book, enabled = canEdit, recording = capture.isActive,
                 sectionCount = availableSections.size, model = model, onRecord = { record(false) },
-                onExport = { sectionsOnly -> onExport(book, sectionsOnly) }, onDrive = onDrive)
-        } else if (page == EditorPage.Edit && bookDuration == 0L && live == null) {
-            Column(Modifier.weight(1f).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(if (capture.isActive) "Recording in another audiobook" else "Record narration to begin editing.", color = Muted)
-                Button(enabled = canEdit, onClick = { record(false) }) { Text("Record narration") }
-            }
-        } else LazyColumn(Modifier.weight(1f).fillMaxWidth(),
-            state = if (page == EditorPage.Edit) editingScroll else recordingScroll,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
-            if (page == EditorPage.Edit && bookDuration > 0L) item {
-                MasteringControls(availableSections, target, canEdit && selection == null, book.timeline.normalizationLufs,
-                    onSelect = { targetId = it; wholeBook = it == null },
-                    onNormalize = { tool = Tool.Normalize })
-            }
+                onExport = { sectionsOnly -> onExport(book, sectionsOnly) })
+        } else LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = editingScroll,
+            contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 18.dp)) {
             item {
-                MaterialTheme(colorScheme = meterColors) {
-                    Surface(shape = RoundedCornerShape(20.dp), color = MeterFace, contentColor = MeterInk) {
-                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                            val status = when {
-                                live?.phase == CapturePhase.Starting -> "Starting"
-                                inspecting -> "Inspecting audio"
-                                live?.phase == CapturePhase.Paused -> "Paused"
-                                live?.phase == CapturePhase.Saving -> "Saving"
-                                live?.mode is CaptureMode.RoomTone -> "Recording room tone"
-                                live?.mode == CaptureMode.Retake -> "Recording replacement"
-                                live != null -> "Recording"
-                                total == 0L -> "Ready to record"
-                                reviewFrame != null && page == EditorPage.Record -> if (savedTake == recoveredTake) "Recovered take" else "Take saved"
-                                else -> null
-                            }
-                            if (status != null || inspecting) Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                if (status != null) {
-                                    Box(Modifier.size(8.dp).background(
-                                        if (live?.phase == CapturePhase.Recording) MeterLive else MeterMuted, CircleShape))
-                                    Text(status, color = MeterMuted, style = MaterialTheme.typography.labelLarge)
+                Surface(shape = RoundedCornerShape(18.dp), color = MeterFace, contentColor = MeterInk) {
+                    Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 12.dp)) {
+                        val status = when {
+                            live?.phase == CapturePhase.Starting -> "Starting"
+                            inspecting -> "Inspecting audio"
+                            live?.phase == CapturePhase.Paused -> "Paused"
+                            live?.phase == CapturePhase.Saving -> "Saving"
+                            live?.mode is CaptureMode.RoomTone -> "Room tone"
+                            live?.mode == CaptureMode.Retake -> "Replacement"
+                            live != null -> "Recording"
+                            playing?.preparing == true -> "Preparing playback"
+                            playing != null -> "Playing"
+                            total == 0L -> "Ready to record"
+                            else -> null
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (!separateTake && (sections.isNotEmpty() || total > 0)) {
+                                Row(Modifier.weight(1f).clickable(
+                                    role = Role.Button, onClickLabel = "Browse sections",
+                                    onClick = { tool = Tool.BrowseSections },
+                                ).semantics { contentDescription = "Sections" }.heightIn(min = 48.dp),
+                                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Glyph(R.drawable.ic_section, tint = MeterMuted, modifier = Modifier.size(16.dp))
+                                    Text(currentSection?.title ?: "Sections", Modifier.weight(1f, fill = false),
+                                        color = MeterMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelLarge)
+                                    Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp), tint = MeterMuted)
                                 }
-                                Spacer(Modifier.weight(1f))
-                                if (reviewFrame != null && page == EditorPage.Record && canEdit) TextButton(onClick = {
-                                    seek(reviewFrame, true)
+                            } else Spacer(Modifier.weight(1f))
+                            if (live == null) {
+                                val colors = IconButtonDefaults.iconButtonColors(contentColor = MeterInk,
+                                    disabledContentColor = MeterMuted.copy(alpha = .42f))
+                                IconButton(enabled = canEdit && book.undo.isNotEmpty(), colors = colors, onClick = {
                                     selection = null
-                                    targetId = availableSections.lastOrNull { it.frame <= reviewFrame }?.id
-                                    wholeBook = false
-                                    editingScroll.requestScrollToItem(0)
-                                    page = EditorPage.Edit
-                                }) { Text("Review take") }
-                                if (inspecting) TextButton(modifier = Modifier.height(40.dp), onClick = { following = true; cursor = null }) {
-                                    Text("Back to live")
-                                }
+                                    model.stopPlayback()
+                                    model.action { model.repository.undo(id) }
+                                }) { Icon(painterResource(R.drawable.ic_undo), "Undo", Modifier.size(19.dp)) }
+                                IconButton(enabled = canEdit && book.redo.isNotEmpty(), colors = colors, onClick = {
+                                    selection = null
+                                    model.stopPlayback()
+                                    model.action { model.repository.redo(id) }
+                                }) { Icon(painterResource(R.drawable.ic_redo), "Redo", Modifier.size(19.dp)) }
                             }
-                            val time = clock(position, true).dropLast(2)
-                            val timeStyle = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = 44.sp, lineHeight = 50.sp, fontFeatureSettings = "tnum")
-                            if (total > 0) {
-                                TextButton(onClick = { tool = Tool.GoTo },
-                                    modifier = Modifier.semantics { contentDescription = "Go to time" },
-                                    contentPadding = PaddingValues(end = 8.dp)) {
-                                    Text(time, color = MeterInk, style = timeStyle)
-                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = MeterMuted)
-                                }
-                            } else Text(time, color = MeterInk, style = timeStyle)
-                            if (page == EditorPage.Edit && effectsRange.length > 0 && live == null) {
-                                EffectsControls(timeline, layout, effectsRange, canEdit,
-                                    onTempoSettings = { effectRange = effectsRange; tool = Tool.Tempo },
-                                    onVolumeSettings = { effectRange = effectsRange; tool = Tool.Volume },
-                                    onCleanupSettings = { effectRange = effectsRange; tool = Tool.Cleanup },
-                                    onTempoToggle = { enabled -> updateEffect {
-                                        model.repository.setTempoEnabled(id, effectsRange.start, effectsRange.end, enabled)
-                                    } },
-                                    onCleanupToggle = { enabled -> updateEffect {
-                                        model.repository.setCleanupEnabled(id, effectsRange.start, effectsRange.end, enabled)
-                                    } })
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(clock(position, true).dropLast(2), Modifier.clickable(enabled = total > 0, onClickLabel = "Go to time") { tool = Tool.GoTo }
+                                .semantics { contentDescription = "Go to time" }.padding(vertical = 4.dp),
+                                color = MeterInk, style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum", fontSize = 38.sp))
+                            Spacer(Modifier.weight(1f))
+                            Column(horizontalAlignment = Alignment.End) {
+                                if (status != null) Text(status, color = if (live != null) MeterLive else MeterMuted,
+                                    style = MaterialTheme.typography.labelMedium)
+                                Text("/  ${clock(total)}", color = MeterMuted, fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelMedium)
                             }
-                            Waveform(displayBook, cache, window, total, position, live, sections, live != null && following,
-                                selection = selectedRange.takeIf { page == EditorPage.Edit && !separateTake },
-                                onSeek = {
-                                    selection = selectedRange?.takeIf { range -> it in range.start until range.end }
-                                    seek(it, true)
-                                },
-                                onWindow = { next ->
-                                    if (live != null && following) cursor = position
-                                    following = false
-                                    followPlayback = false
-                                    zoom = next.length
-                                    left = next.start
-                                },
-                                onSelect = if (!canEdit || page != EditorPage.Edit) null else { range ->
-                                    if (playing != null) model.stopPlayback(savePosition = false)
-                                    cursor = range.start
+                        }
+                        Waveform(displayBook, cache, window, total, position, live, sections, live != null && following,
+                            selection = selectedRange.takeUnless { separateTake },
+                            onSeek = { selection = selectedRange?.takeIf { range -> it in range.start until range.end }; seek(it, true) },
+                            onWindow = { next ->
+                                if (live != null && following) cursor = position
+                                following = false
+                                followPlayback = false
+                                zoom = next.length
+                                left = next.start
+                            }, onSelect = if (!canEdit) null else { range ->
+                                model.stopPlayback(savePosition = false)
+                                cursor = range.start
+                                savedPassageIndex = null
+                                selection = range
+                            })
+                        if (live == null && selectedRange != null) FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(onClick = { tool = Tool.Range }) { Text(scopeLabel, color = MeterInk) }
+                            TextButton(enabled = canEdit, onClick = { reviewTakeId = null; tool = Tool.Retake }) {
+                                Text("Replace", color = MeterMuted)
+                            }
+                            TextButton(enabled = canEdit, onClick = {
+                                selection = null
+                                model.stopPlayback()
+                                model.action { model.repository.removeRange(id, selectedRange.start, selectedRange.end) }
+                            }) { Text("Cut", color = MeterMuted) }
+                        }
+                        if (inspecting) TextButton(onClick = { following = true; cursor = null }) { Text("Back to live", color = MeterInk) }
+                    }
+                }
+                RecordingNotice(book, capture)
+                if (live == null && reviewFrame != null) TextButton(onClick = { seek(reviewFrame, true); selection = null }) {
+                    Text(if (savedTake == recoveredTake) "Review recovered take" else "Review take")
+                }
+                if (projectExport == null) SavedRetakeButton(book, capture) { range, takeId ->
+                    model.stopPlayback(); selection = range; reviewTakeId = takeId; tool = Tool.Retake
+                }
+                if (live?.mode == CaptureMode.Append) TextButton(onClick = openPdf) { Text("Open PDF") }
+            }
+            if (live == null) item {
+                EffectRack(book, effectScope, effectsRange, scopeLabel, canEdit, model,
+                    onChange = { effect, remove -> updateEffect { model.repository.changeEffect(id, effect, remove) } },
+                ) {
+                    Box {
+                        ScopeBar(if (selectedRange != null) 2 else if (target != null) 1 else 0,
+                            canEdit, bookDuration > 0, availableSections.isNotEmpty(),
+                            onBook = { selection = null; wholeBook = true },
+                            onSection = { tool = Tool.TargetSection },
+                            onSelection = { if (savedPassages.isEmpty()) tool = Tool.Range else passageMenu = true })
+                        DropdownMenu(passageMenu, { passageMenu = false }) {
+                            DropdownMenuItem(text = { Text("Set range") }, onClick = { passageMenu = false; tool = Tool.Range })
+                            savedPassages.forEachIndexed { index, (_, range) ->
+                                DropdownMenuItem(text = { Text("${clock(range.start, true)}–${clock(range.end, true)}") }, onClick = {
+                                    passageMenu = false
+                                    seek(range.start, true)
+                                    savedPassageIndex = index
                                     selection = range
                                 })
-                            if (canEdit && page == EditorPage.Edit && selectedRange == null) {
-                                TextButton(onClick = { tool = Tool.Range }) { Text("Set range") }
-                            }
-                            if (canEdit && page == EditorPage.Edit) selectedRange?.let { range ->
-                                FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    TextButton(onClick = { tool = Tool.Range }) { Text("${clock(range.start, true)}–${clock(range.end, true)}") }
-                                    TextButton(onClick = { reviewTakeId = null; tool = Tool.Retake }) { Text("Replace") }
-                                    TextButton(onClick = {
-                                        selection = null
-                                        model.stopPlayback()
-                                        model.action { model.repository.removeRange(id, range.start, range.end) }
-                                    }) { Text("Remove") }
-                                    IconButton(onClick = { selection = null }) { Icon(Icons.Default.Close, "Clear range") }
-                                }
                             }
                         }
                     }
                 }
-                if (projectExport == null) SavedRetakeButton(book, capture) { range, takeId ->
-                    model.stopPlayback()
-                    selection = range
-                    reviewTakeId = takeId
-                    page = EditorPage.Edit
-                    tool = Tool.Retake
-                }
-                RecordingNotice(book, capture)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (page == EditorPage.Record) {
-                        TextButton(onClick = { tool = Tool.Settings }) { Text("Recording settings") }
-                        if (live?.mode == CaptureMode.Append) TextButton(onClick = openPdf) { Text("Open PDF") }
-                    }
-                }
-            }
-            if (!separateTake) item {
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Sections", style = MaterialTheme.typography.titleLarge)
-                    Spacer(Modifier.weight(1f))
-                    if (canEdit && total > 0) IconButton(onClick = { tool = Tool.Section }) {
-                        Icon(Icons.Default.Add, "Add section")
-                    }
-                }
-            }
-            items(if (live == null) sections else sections.asReversed(), key = { it.id }) { section ->
-                SectionRow(section.title, section.frame, section.id == currentSection?.id, { goToMarker(section.frame) },
-                    "Edit ${section.title}", onAction = if (canEdit) ({ sectionToEdit = section }) else null)
             }
         }
-        HorizontalDivider(color = FineLine)
         projectExport?.let { status ->
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                CircularProgressIndicator(Modifier.size(20.dp))
-                Text(status.label, Modifier.weight(1f))
+            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp))
+                Text(status.label, Modifier.weight(1f).padding(start = 10.dp))
                 TextButton(onClick = model::cancelExport, enabled = !status.canceling) { Text("Cancel") }
             }
             status.fraction?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
         }
-        if (page != EditorPage.Export || live != null) RecorderTransport(
-            live, inspecting = inspecting, hasAudio = total > 0, playing = playing != null,
-            showRecord = page == EditorPage.Record, canRecord = canEdit && page == EditorPage.Record, canPlay = !capture.isActive && !editingEffect,
-            playSelection = page == EditorPage.Edit && selectedRange != null,
-            onPlay = {
-                if (playing != null) {
-                    cursor = playing.frame
-                    model.stopPlayback()
-                } else {
-                    val range = selectedRange.takeIf { page == EditorPage.Edit } ?: Selection(0, total)
-                    val from = position.takeIf { it in range.start until range.end } ?: range.start
-                    followPlayback = true
-                    model.play(book, from, range.end, true, false)
-                }
-            },
-            onRecord = { record(false) },
-            onOverlay = { tool = Tool.Overlay },
-        )
+        if (page == EditorPage.Studio || live != null) {
+            HorizontalDivider(color = FineLine)
+            RecorderTransport(live, inspecting, hasAudio = total > 0, playing = playing != null,
+                canRecord = canEdit, canPlay = !capture.isActive && !editingEffect,
+                playLabel = when {
+                    selectedRange != null -> "Play selection"
+                    target != null -> "Play section"
+                    else -> "Play"
+                },
+                onPlay = {
+                    if (playing != null) { cursor = playing.frame; model.stopPlayback() }
+                    else {
+                        val range = selectedRange ?: targetRange
+                        val from = position.takeIf { it in range.start until range.end } ?: range.start
+                        followPlayback = true
+                        model.play(book, from, range.end, true, false)
+                    }
+                }, onRecord = { record(false) }, onOverlay = { tool = Tool.Overlay })
+        }
     }
 
     fun closeTool() {
@@ -480,17 +480,9 @@ internal fun Editor(
         }
         Tool.Range -> RangeDialog(selection, position, total, ::closeTool) {
             seek(it.start, true)
+            savedPassageIndex = null
             selection = it
             closeTool()
-        }
-        Tool.Tempo -> effectRange?.let { selected ->
-            TempoDialog(book, selected, model, ::closeTool) {
-                remapSelection(it)
-                closeTool()
-            }
-        }
-        Tool.Volume -> effectRange?.let { range ->
-            VolumeDialog(book, range, model, ::closeTool)
         }
         Tool.Retake -> selection?.let { selected ->
             RetakeDialog(book, selected, capture, captureRequest == CaptureMode.Retake || preparing == CaptureMode.Retake, model, ::requestTake, ::closeTool, initialDraftId = reviewTakeId) {
@@ -498,12 +490,24 @@ internal fun Editor(
                 closeTool()
             }
         }
-        Tool.Cleanup -> effectRange?.let { CleanupDialog(book, cleanupTarget, it, model, ::closeTool) }
-        Tool.Normalize -> NormalizationDialog(book.timeline.normalizationLufs, ::closeTool) { lufs ->
-            model.action { model.repository.setNormalization(id, lufs) }
-            closeTool()
+        Tool.BrowseSections, Tool.TargetSection -> {
+            val choosingTarget = tool == Tool.TargetSection
+            val markers = if (choosingTarget) availableSections else sections
+            SectionsSheet(
+                markers = markers, selectedId = if (choosingTarget) target?.id else currentSection?.id,
+                canEdit = canEdit, canAdd = canEdit && total > 0, onDismiss = ::closeTool,
+                onSelect = { section ->
+                    if (choosingTarget || !wholeBook) {
+                        targetId = section.id
+                        wholeBook = availableSections.none { it.id == section.id }
+                    }
+                    goToMarker(section.frame)
+                    closeTool()
+                },
+                onAdd = { tool = Tool.Section },
+                onRename = { section -> tool = null; sectionToEdit = section },
+            )
         }
-        Tool.Settings -> RecordingSettings(model, ::closeTool)
         Tool.Overlay -> OverlayDialog(live?.mode == CaptureMode.Append, { record(true) }, ::closeTool, model::report)
         Tool.Section -> SectionEntryDialog(position, total, ::closeTool) { title, frame ->
             model.action { model.repository.addSection(id, title, frame) }
@@ -568,10 +572,44 @@ internal fun Editor(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SectionsSheet(
+    markers: List<Section>,
+    selectedId: String?,
+    canEdit: Boolean,
+    canAdd: Boolean,
+    onDismiss: () -> Unit,
+    onSelect: (Section) -> Unit,
+    onAdd: () -> Unit,
+    onRename: (Section) -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Sections", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, color = Paper)
+                if (canAdd) TextButton(onClick = onAdd) {
+                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                    Text("Add section")
+                }
+            }
+            if (markers.isEmpty()) Text("No sections yet", Modifier.padding(vertical = 16.dp), color = Muted)
+            else LazyColumn(state = rememberLazyListState(
+                initialFirstVisibleItemIndex = markers.indexOfFirst { it.id == selectedId }.coerceAtLeast(0))) {
+                items(markers, key = { it.id }) { section ->
+                    SectionRow(section.title, section.frame, section.id == selectedId, { onSelect(section) },
+                        "Edit ${section.title}", onAction = if (canEdit) ({ onRename(section) }) else null)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SectionRow(title: String, frame: Long, current: Boolean, onSeek: () -> Unit, action: String, onAction: (() -> Unit)?) {
     val shape = RoundedCornerShape(12.dp)
-    Row(Modifier.fillMaxWidth().clip(shape).background(if (current) PanelRaised else Background),
+    Row(Modifier.fillMaxWidth().clip(shape).background(if (current) PanelRaised else Panel),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).semantics { selected = current }
             .clickable(onClickLabel = "Go to ${clock(frame)}", onClick = onSeek)
@@ -589,10 +627,6 @@ private fun SectionRow(title: String, frame: Long, current: Boolean, onSeek: () 
     }
 }
 
-private val meterColors = lightColorScheme(
-    primary = MeterInk, onPrimary = MeterFace, surface = MeterFace, onSurface = MeterInk, onSurfaceVariant = MeterMuted,
-)
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecorderTransport(
@@ -600,10 +634,9 @@ private fun RecorderTransport(
     inspecting: Boolean,
     hasAudio: Boolean,
     playing: Boolean,
-    showRecord: Boolean,
     canRecord: Boolean,
     canPlay: Boolean,
-    playSelection: Boolean,
+    playLabel: String,
     onPlay: () -> Unit,
     onRecord: () -> Unit,
     onOverlay: () -> Unit,
@@ -613,11 +646,10 @@ private fun RecorderTransport(
     FlowRow(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (canRecord || live?.mode == CaptureMode.Append) {
-            TextButton(onClick = onOverlay) {
-                Icon(painterResource(R.drawable.ic_floating_controls), null, Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(if (live == null) "Record with overlay" else "Show overlay")
+        if (live?.mode == CaptureMode.Append) {
+            IconButton(onClick = onOverlay) {
+                Icon(painterResource(R.drawable.ic_floating_controls),
+                    "Show overlay", Modifier.size(22.dp))
             }
         }
         if (live != null) {
@@ -644,17 +676,30 @@ private fun RecorderTransport(
                 Text("Finish")
             }
         } else {
-            if (hasAudio && playSelection) {
-                TextButton(onClick = onPlay, enabled = canPlay) { Text(if (playing) "Pause" else "Play selection") }
-            } else if (hasAudio) {
-                TransportIcon(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
-                    if (playing) "Pause playback" else "Play", canPlay, onPlay)
+            if (hasAudio) {
+                Button(onClick = onPlay, enabled = canPlay, modifier = Modifier.weight(1.1f).heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Paper, contentColor = Panel),
+                    contentPadding = PaddingValues(horizontal = 10.dp)) {
+                    Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text(if (playing) "Pause" else playLabel)
+                }
             }
-            if (showRecord) Button(onClick = onRecord, enabled = canRecord, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = RecordingRed, contentColor = Background)) {
-                Box(Modifier.size(12.dp).background(Background, CircleShape))
-                Spacer(Modifier.width(9.dp))
-                Text(if (hasAudio) "Record more" else "Record")
+            val surface = if (hasAudio) PanelRaised else Paper
+            val ink = if (hasAudio) Paper else Panel
+            Row(Modifier.weight(1.2f).clip(CircleShape).background(surface), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).clickable(enabled = canRecord, role = Role.Button, onClick = onRecord)
+                    .heightIn(min = 48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                    Box(Modifier.size(10.dp).background(if (hasAudio) RecordingRed else MeterLive, CircleShape))
+                    Text("Record", color = if (canRecord) ink else Muted,
+                        style = MaterialTheme.typography.labelLarge)
+                }
+                Box(Modifier.width(1.dp).height(18.dp).background(ink.copy(alpha = .2f)))
+                IconButton(onClick = onOverlay, enabled = canRecord) {
+                    Icon(painterResource(R.drawable.ic_floating_controls), "Record with overlay",
+                        Modifier.size(18.dp), tint = if (canRecord) ink else Muted)
+                }
             }
         }
     }

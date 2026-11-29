@@ -1,9 +1,9 @@
 package dev.narratr.ui
 
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -42,8 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,7 +64,8 @@ internal fun Library(
     onSettings: () -> Unit,
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
-    onDrive: () -> Unit,
+    onImport: () -> Unit = {},
+    importing: Boolean = false,
 ) {
     var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
     val activeId = capture.projectId.takeIf { capture.isActive }
@@ -83,8 +84,7 @@ internal fun Library(
             Icon(painterResource(R.drawable.ic_narratr), null, Modifier.size(30.dp), tint = Color.Unspecified)
             Spacer(Modifier.width(9.dp))
             Text("Narratr", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = Paper)
-            TextButton(onClick = onSettings) { Text("Settings") }
-            TextButton(onClick = onDrive) { Text("Drive backups") }
+            IconButton(onClick = onSettings) { Glyph(R.drawable.ic_settings, "Settings") }
         }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
@@ -93,10 +93,12 @@ internal fun Library(
             }
             if (books == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             else if (books.isEmpty()) item {
-                Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(18.dp)).padding(22.dp)) {
-                    Text("Your library is empty", style = MaterialTheme.typography.titleLarge, color = Paper)
-                    Text("Record your first audiobook or restore a Drive backup.",
-                        Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = Muted)
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Panel)) {
+                    TapeArtwork(Modifier.fillMaxWidth().aspectRatio(1.7f))
+                    Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                        Text("Your first audiobook", style = MaterialTheme.typography.headlineSmall, color = Paper)
+                        LibraryActions(importing, onImport, onCreate)
+                    }
                 }
             }
             itemsIndexed(ordered, key = { _, book -> book.id }) { index, book ->
@@ -154,9 +156,25 @@ internal fun Library(
                 else if (index < ordered.lastIndex) HorizontalDivider(color = FineLine)
             }
         }
-        Button(onClick = onCreate, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp).heightIn(min = 52.dp)) {
-            Icon(Icons.Default.Add, null, Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
+        if (books?.isEmpty() != true) LibraryActions(importing, onImport, onCreate)
+    }
+}
+
+@Composable
+private fun LibraryActions(importing: Boolean, onImport: () -> Unit, onCreate: () -> Unit) {
+    if (importing) LinearProgressIndicator(Modifier.fillMaxWidth())
+    Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        androidx.compose.material3.OutlinedButton(onClick = onImport, enabled = !importing,
+            modifier = Modifier.weight(1f).heightIn(min = 50.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Glyph(R.drawable.ic_import, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(if (importing) "Importing…" else "Import audio")
+        }
+        Button(onClick = onCreate, enabled = !importing, modifier = Modifier.weight(1.2f).heightIn(min = 50.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+            colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Paper, contentColor = Panel)) {
+            Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
             Text("New audiobook")
         }
     }

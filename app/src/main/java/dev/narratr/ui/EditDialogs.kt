@@ -12,8 +12,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -35,24 +33,26 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.data.SourcePosition
 import dev.narratr.data.SourceTake
-import dev.narratr.data.TimelineLayout
-import dev.narratr.data.coalesced
-import dev.narratr.data.withCleanup
-import dev.narratr.data.SAMPLE_RATE
-import dev.narratr.data.revisions
 import dev.narratr.data.TakeKind
 import dev.narratr.data.TimelineEditor
+import dev.narratr.data.TimelineLayout
 import dev.narratr.data.TimelineSpan
+import dev.narratr.data.coalesced
+import dev.narratr.data.resolveRack
+import dev.narratr.data.revisions
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
+import java.util.Locale
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -60,9 +60,6 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.util.Locale
-import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 
 @Composable
 internal fun TextEntryDialog(
@@ -205,35 +202,9 @@ internal fun SectionEntryDialog(position: Long, duration: Long, onDismiss: () ->
     )
 }
 
-internal fun normalizationLabel(lufs: Double?) =
-    lufs?.let { "MP3 target ${it.roundToInt()} LUFS · −2 dBTP ceiling" } ?: "MP3 normalization off"
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun NormalizationDialog(current: Double?, onDismiss: () -> Unit, onApply: (Double?) -> Unit) {
-    var target by rememberSaveable { mutableStateOf(current) }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Loudness normalization") },
-        text = {
-            DialogColumn {
-                Text("Set one loudness target for the whole audiobook and its exported sections.")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(null, -23.0, -19.0, -16.0).forEach { value ->
-                        FilterChip(selected = target == value, onClick = { target = value },
-                            label = { Text(value?.let { "${it.toInt()} LUFS" } ?: "Off") })
-                    }
-                }
-                Text(normalizationLabel(target), color = Muted)
-            }
-        },
-        confirmButton = { TextButton(onClick = { onApply(target) }) { Text("Apply") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
-}
-
-private const val EFFECT_PREVIEW_FRAMES = 20L * SAMPLE_RATE
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EffectPreviewButtons(
+internal fun EffectPreviewButtons(
     model: StudioModel,
     adjustment: Any,
     adjustedLabel: String,
@@ -265,113 +236,13 @@ private fun EffectPreviewButtons(
             }
         }
     }
+    if (listening?.preparing == true) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(onClick = { toggle(false) }) { Text(if (playing && !adjusted) "Stop original" else "Play original") }
+        OutlinedButton(onClick = { toggle(false) }) { Text(if (playing && !adjusted) "Stop" else "Bypassed") }
         OutlinedButton(enabled = available, onClick = { toggle(true) }) {
             Text(if (playing && adjusted) "Stop preview" else adjustedLabel)
         }
     }
-}
-
-@Composable
-internal fun VolumeDialog(book: ProjectSnapshot, range: Selection, model: StudioModel, onDismiss: () -> Unit) {
-    var gain by rememberSaveable { mutableFloatStateOf(3f) }
-    val db = gain.roundToInt()
-    val label = "%+d dB".format(Locale.ROOT, db)
-    val preview = remember(book.timeline, range, db) {
-        runCatching { TimelineEditor.gain(book.timeline, range.start, range.end, db.toDouble()) }.getOrNull()
-    }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Adjust volume") },
-        text = {
-            DialogColumn {
-                Text("${clock(range.start, true)}–${clock(range.end, true)}")
-                Text(label, color = Accent, style = MaterialTheme.typography.titleLarge)
-                Slider(value = gain, onValueChange = { gain = it }, valueRange = -12f..12f, steps = 23,
-                    modifier = Modifier.semantics { contentDescription = "Volume adjustment in decibels" })
-                Text("Gain is relative to the current audio level. MP3 normalization sets the final book loudness.", color = Muted)
-                EffectPreviewButtons(model, db, "Preview volume", available = preview != null) { adjusted ->
-                    val source = if (adjusted && preview != null) book.copy(timeline = preview) else book
-                    model.play(source, range.start, range.start + minOf(range.length, EFFECT_PREVIEW_FRAMES),
-                        cleaned = true, preview = true)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = preview != null && db != 0, onClick = {
-                model.stopPlayback()
-                onDismiss()
-                model.action { model.repository.adjustGain(book.id, range.start, range.end, db.toDouble()) }
-            }) { Text("Apply $label") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
-}
-
-@Composable
-internal fun TempoDialog(
-    book: ProjectSnapshot,
-    range: Selection,
-    model: StudioModel,
-    onDismiss: () -> Unit,
-    onApplied: (ProjectSnapshot) -> Unit,
-) {
-    val currentRate = remember(book.timeline.spans, range) {
-        var cursor = 0L
-        val rates = book.timeline.spans.mapNotNull { span ->
-            val next = cursor + span.frameCount
-            val overlaps = cursor < range.end && next > range.start
-            cursor = next
-            span.rate.takeIf { overlaps }
-        }
-        rates.distinct().singleOrNull() ?: 1.0
-    }
-    var slider by rememberSaveable { mutableFloatStateOf(currentRate.toFloat()) }
-    val rate = (slider * 100).roundToInt() / 100.0
-    val proposal = remember(book.timeline.spans, range, rate) {
-        runCatching { TimelineEditor.tempo(book.timeline, range.start, range.end, rate) }.getOrNull()
-    }
-    val proposedDuration = (proposal?.durationFrames ?: book.durationFrames) - book.durationFrames + range.length
-    val recordedDuration = remember(book.timeline.spans, range) {
-        runCatching { TimelineEditor.tempo(book.timeline, range.start, range.end, 1.0).durationFrames }
-            .getOrDefault(book.durationFrames) - book.durationFrames + range.length
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Change tempo") },
-        text = {
-            DialogColumn {
-                Text("%.2f× recorded pace".format(Locale.ROOT, rate), color = Accent, style = MaterialTheme.typography.titleLarge)
-                Slider(
-                    value = slider,
-                    onValueChange = { slider = it },
-                    valueRange = .5f..2f,
-                    modifier = Modifier.semantics { contentDescription = "Tempo multiplier" },
-                )
-                Text("Original ${elapsed(recordedDuration)} · Proposed ${elapsed(proposedDuration)}")
-                Text("Current selection ${elapsed(range.length)}", color = Muted)
-                TextButton(onClick = { slider = 1f }) { Text("Reset to 1.0×") }
-                EffectPreviewButtons(model, rate, "Preview tempo", available = proposal != null) { adjusted ->
-                    val source = if (adjusted && proposal != null) book.copy(timeline = proposal) else book
-                    val duration = if (adjusted) proposedDuration else range.length
-                    val context = 3L * SAMPLE_RATE
-                    val start = (range.start - context).coerceAtLeast(0L)
-                    val end = minOf(range.start + duration + context, source.durationFrames, start + EFFECT_PREVIEW_FRAMES)
-                    model.play(source, start, end, cleaned = true, preview = true)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = proposal != null,
-                onClick = {
-                    model.stopPlayback()
-                    model.action {
-                        onApplied(model.repository.applyTempo(book.id, range.start, range.end, rate))
-                    }
-                },
-            ) { Text("Apply tempo") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }
 
 @Serializable
@@ -386,7 +257,7 @@ private fun TimelineLayout.passageAudio(range: Selection): List<TimelineSpan> {
     val start = snapToSourceFrame(range.start)
     val end = snapToSourceFrame(range.end)
     return splitAt(start, end).filter { it.start >= start && it.end <= end }
-        .map { it.span.copy(rate = 1.0, gainDb = 0.0, tempoEnabled = true, cleanupEnabled = null) }
+        .map { TimelineSpan(it.span.takeId, it.span.sourceStart, it.span.sourceEnd) }
         .coalesced()
 }
 
@@ -498,9 +369,10 @@ internal fun RetakeDialog(
                 book.timeline,
                 range.start,
                 range.end,
-                TimelineSpan(replacement.id, 0L, replacement.frameCount, rate = 1.0, gainDb = adjustment),
+                TimelineSpan(replacement.id, 0L, replacement.frameCount, gainDb = adjustment,
+                    matchGainDb = if (book.timeline.effects != null) adjustment else 0.0),
                 fadeFrames,
-            )
+            ).resolveRack()
         }.getOrNull() else null
     }
 
@@ -555,7 +427,7 @@ internal fun RetakeDialog(
     }
 
     val lead = 3L * SAMPLE_RATE
-    val secondJoin = range.start + (replacement?.frameCount ?: 0L)
+    val secondJoin = range.start + (proposal?.spans?.filter { it.takeId == replacement?.id }?.sumOf { it.frameCount } ?: 0L)
     AlertDialog(
         onDismissRequest = { if (!active && !accepting) close() },
         title = { Text("Retake passage") },
@@ -671,71 +543,6 @@ internal fun RetakeDialog(
                 else -> "Cancel"
             }) }
         },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun CleanupDialog(
-    book: ProjectSnapshot,
-    section: Section?,
-    range: Selection,
-    model: StudioModel,
-    onDismiss: () -> Unit,
-) {
-    val saved = section?.cleanup ?: book.timeline.cleanup
-    var automatic by rememberSaveable { mutableStateOf(saved.automatic) }
-    var advanced by rememberSaveable { mutableStateOf(false) }
-    var rumble by rememberSaveable { mutableFloatStateOf(saved.rumbleHz.toFloat()) }
-    var noise by rememberSaveable { mutableFloatStateOf(saved.noiseReduction.toFloat()) }
-    val settings = if (automatic) CleanupSettings(automatic = true)
-        else CleanupSettings(rumble.toDouble(), noise.toDouble())
-    val start = range.start
-    val previewFrames = minOf(range.length, EFFECT_PREVIEW_FRAMES)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Background noise") },
-        text = {
-            DialogColumn {
-                Text("Apply to · ${section?.title ?: "Whole book"}")
-                Text(if (automatic) "Automatic noise reduction" else "Manual noise reduction",
-                    style = MaterialTheme.typography.titleMedium)
-                Text("Automatic cleanup uses each take’s background sample. If you skip sampling, it estimates noise from quiet passages.", color = Muted)
-                if (!automatic) TextButton(onClick = { automatic = true }) { Text("Use automatic cleanup") }
-                Text("Preview ${clock(start, true)}–${clock(start + previewFrames, true)}")
-                EffectPreviewButtons(model, settings, "Play cleaned") { adjusted ->
-                    val source = if (adjusted) {
-                        val proposed = book.timeline.withCleanup(settings, section?.id)
-                        val enabled = TimelineEditor.setCleanupEnabled(proposed, start, start + previewFrames, true)
-                        book.copy(timeline = enabled)
-                    } else book
-                    model.play(source, start, start + previewFrames, cleaned = adjusted, preview = true)
-                }
-                TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Hide advanced options" else "Advanced") }
-                if (advanced) {
-                    FilterChip(selected = !automatic, onClick = { automatic = !automatic }, label = { Text("Manual adjustment") })
-                    if (!automatic) {
-                        Text("Noise reduction ${(noise * 100).roundToInt()}%")
-                        Slider(value = noise, onValueChange = { noise = it },
-                            modifier = Modifier.semantics { contentDescription = "Noise reduction amount" })
-                        Text(if (rumble < 1f) "Rumble filter off" else "Rumble filter ${rumble.roundToInt()} Hz")
-                        Slider(value = rumble, onValueChange = { rumble = it }, valueRange = 0f..180f,
-                            modifier = Modifier.semantics { contentDescription = "Rumble filter frequency" })
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                model.stopPlayback()
-                model.action {
-                    model.repository.setCleanup(book.id, settings, section?.id)
-                    onDismiss()
-                }
-            }) { Text("Apply cleanup") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 

@@ -37,6 +37,11 @@ object TimelineEditor {
         }.coalesced()
         if (spans == timeline.spans) return timeline
         if (!remapTiming) return timeline.copy(spans = spans)
+        return retime(timeline, before, spans)
+    }
+
+    internal fun retime(timeline: TimelineState, before: TimelineLayout, spans: List<TimelineSpan>): TimelineState {
+        if (spans == timeline.spans) return timeline
         val after = TimelineLayout(spans)
         val joins = timeline.joins.map { it.copy(frame = after.mapFrame(before, it.frame)) }
         return remap(timeline, before, after, joins) { frame, anchor ->
@@ -261,8 +266,7 @@ internal fun List<TimelineSpan>.coalesced(): List<TimelineSpan> = buildList {
     for (span in this@coalesced) {
         val previous = lastOrNull()
         if (previous != null && previous.takeId == span.takeId &&
-            previous.sourceEnd == span.sourceStart && previous.rate == span.rate && previous.gainDb == span.gainDb &&
-            previous.tempoEnabled == span.tempoEnabled && previous.cleanupEnabled == span.cleanupEnabled
+            previous.sourceEnd == span.sourceStart && previous.copy(sourceStart = span.sourceStart, sourceEnd = span.sourceEnd) == span
         ) {
             this[lastIndex] = previous.copy(sourceEnd = span.sourceEnd)
         } else {

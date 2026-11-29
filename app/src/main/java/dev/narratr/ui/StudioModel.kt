@@ -2,7 +2,6 @@ package dev.narratr.ui
 
 import android.app.Application
 import android.net.Uri
-import dev.narratr.recording.RecordingService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.narratr.audio.AudioRenderer
@@ -13,6 +12,7 @@ import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.export.ExportDestination
 import dev.narratr.export.ExportSection
 import dev.narratr.export.Mp3Exporter
+import dev.narratr.recording.RecordingService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +72,18 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         if (selectedProject.value == id) open(null)
     }
 
+    private val mutableImport = MutableStateFlow(false)
+    val importing = mutableImport.asStateFlow()
+
+    fun importAudio(uri: Uri) = action {
+        if (!mutableImport.compareAndSet(false, true)) return@action
+        try {
+            open(dev.narratr.audio.importAudio(getApplication(), uri, repository).id)
+        } finally {
+            mutableImport.value = false
+        }
+    }
+
     fun create(title: String) = action {
         open(repository.createProject(title).id)
     }
@@ -101,7 +113,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         if (end <= start) return
         val generation = ++playbackGeneration
         var lastSaved = start
-        mutableListening.value = PlaybackStatus(book.id, start, preview)
+        mutableListening.value = PlaybackStatus(book.id, start, preview, preparing = true)
         try {
             playbackEngine.start(
                 book = book,
@@ -109,6 +121,11 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
                 endExclusive = end,
                 cleaned = cleaned,
                 transient = preview,
+                onReady = {
+                    viewModelScope.launch {
+                        if (playbackGeneration == generation) mutableListening.update { it?.copy(preparing = false) }
+                    }
+                },
                 onPosition = { frame ->
                     viewModelScope.launch {
                         if (playbackGeneration == generation) {
@@ -166,8 +183,10 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         check(exporting.value == null) { "An export is already in progress." }
         stopPlayback()
         val totalFrames = book.durationFrames
+        val measuring = if (book.timeline.effects == null) book.timeline.normalizationLufs != null
+            else book.timeline.spans.any { it.normalizationIndex != null }
         mutableExport.value = ExportStatus(book.id, book.title,
-            if (book.timeline.normalizationLufs == null) "Encoding MP3" else "Measuring loudness", null)
+            if (measuring) "Measuring loudness" else "Encoding MP3", null)
         fun progress(fraction: Float) {
             mutableExport.update { status ->
                 if (status == null || status.canceling) status else status.copy(label = "Encoding MP3", fraction = fraction)
@@ -222,7 +241,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
-internal data class PlaybackStatus(val projectId: String, val frame: Long, val preview: Boolean)
+internal data class PlaybackStatus(val projectId: String, val frame: Long, val preview: Boolean, val preparing: Boolean = false)
 internal data class ExportStatus(
     val projectId: String,
     val projectTitle: String,

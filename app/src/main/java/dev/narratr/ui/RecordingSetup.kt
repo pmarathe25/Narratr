@@ -45,7 +45,7 @@ internal fun BackgroundSampleDialog(
     val take = if (mode == CaptureMode.Retake) "replacement" else "narration"
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(if (ready) "Background sample ready" else "Sample your surroundings") },
+        title = { Text(if (ready) "Background sample ready" else "Record room tone") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when {
@@ -62,9 +62,9 @@ internal fun BackgroundSampleDialog(
                             (sampling.capturedFrames.toFloat() / RecordingService.BACKGROUND_SAMPLE_FRAMES).coerceIn(0f, 1f)
                         })
                     }
-                    ready -> Text("This sample will guide noise reduction for your $take.")
+                    ready -> Unit
                     else -> {
-                        Text("Record three seconds without speaking, then start your $take. The sample stays outside the audiobook.")
+                        Text("Three seconds of quiet helps identify background noise.")
                         error?.let { Text(it, color = RecordingRed) }
                         Button(enabled = !busy, onClick = onSample) { Text("Record background sample") }
                     }

@@ -1,15 +1,13 @@
-## Recording
+## Recording and editing
 
-Tap **Finish** on the floating controls to save the take and return to its audiobook.
+Import an audio file or record directly into a single studio. Tap the section name above the waveform to navigate chapters. Drag across the time ruler to select a passage.
 
-## Editing and review
+The effects panel supports loudness normalization, gain, pitch-preserving tempo, noise reduction, and rumble filtering. Apply effects to the book, a section, or a selection. Preview, bypass, or remove an effect while keeping the original recording intact. Playback and MP3 export share the same processing.
 
-Drag the waveform with one finger to pan while keeping your place. Tap to seek, pinch to zoom, or drag the time ruler to select a passage. A small bar above the ruler shows the portion of the audiobook in view.
-
-Open **Effects** to adjust tempo, volume, or background noise for a passage, section, or the whole book. Tap a **Tempo** or **Cleanup** chip to bypass the effect and tap again to restore its settings. Find a chapter from **Sections**. Review flags have been removed.
+Room-tone preferences and Google Drive backups are under **Settings**. **Export** saves one MP3 for the book or one per section.
 
 ## Installation
 
-Choose the universal APK for Android 10 or later, or download the smaller APK for your device’s architecture. Checksums are in `SHA256SUMS`.
+Choose the universal APK for Android 10 or later, or the smaller APK for your device’s architecture. Verify your download against `SHA256SUMS`.
 
-If you use v1.0, back up each project to Drive before uninstalling it. Then install v1.5 and restore your projects. Android requires a fresh install from v1.0 because the signing key changed.
+For upgrades from v1.0, back up each project to Drive, uninstall v1.0, install v1.6, and restore your projects. Android requires this migration because the signing key changed after v1.0.
