@@ -181,11 +181,11 @@ internal fun Editor(
     val passageEffects = remember(timeline.spans, timeline.effects, timeline.sections, timeline.cleanup) {
         timeline.effectRack().filter { it.scope.passage.isNotEmpty() }.groupBy { it.scope }
     }
-    val markerNumbers = remember(timeline.savedSelections, timeline.effects, timeline.selectionMarkers, passageEffects) {
+    val markerNumbers = remember(timeline.effectSelections, timeline.effects, timeline.selectionMarkers, passageEffects) {
         timeline.markersForSelections().associate { it.scope to it.number }
     }
-    val savedPassages = remember(timeline.savedSelections, passageEffects, layout) {
-        (timeline.savedSelections + passageEffects.keys).distinct().mapNotNull { scope ->
+    val savedPassages = remember(timeline.effectSelections, passageEffects, layout) {
+        (timeline.effectSelections + passageEffects.keys).distinct().mapNotNull { scope ->
                 layout.selectionFor(scope)?.let { scope to it }
             }.sortedWith(compareBy({ it.second.start }, { it.second.end }))
     }
@@ -194,14 +194,14 @@ internal fun Editor(
     val effectsRange = selectedRange ?: targetRange
     fun clearSelection() {
         draftRange = null
+        if (selectedPassage !in markerNumbers) selectedPassage = null
         if (tab == ScopeTab.Selection) tab = ScopeTab.Book
     }
-    fun chooseRange(range: Selection, save: Boolean) {
+    fun chooseRange(range: Selection) {
         val scope = runCatching { layout.passage(range.start, range.end) }.getOrNull() ?: return
         tab = ScopeTab.Selection
         draftRange = null
         selectedPassage = scope
-        if (save) model.action { model.repository.saveSelection(id, scope) }
     }
     val askForSample by model.promptForRoomTone.collectAsStateWithLifecycle()
     var preparing by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
@@ -323,10 +323,14 @@ internal fun Editor(
     LaunchedEffect(frameOutsideWindow) {
         frameOutsideWindow?.let { left = (it - width / 8).coerceAtLeast(0) }
     }
-    fun remapWindow(result: ProjectSnapshot) {
+    fun remapView(result: ProjectSnapshot) {
         if (result.timeline.spans == timeline.spans) return
         val next = TimelineLayout(result.timeline.spans)
         left = next.mapFrame(layout, start)
+        if (tab == ScopeTab.Selection && selectedPassage?.let(next::selectionFor) == null) {
+            selectedPassage = null
+            clearSelection()
+        }
     }
 
     fun updateEffect(edit: suspend () -> ProjectSnapshot) {
@@ -335,7 +339,7 @@ internal fun Editor(
         model.stopPlayback()
         model.action {
             try {
-                remapWindow(edit())
+                remapView(edit())
             } finally {
                 editingEffect = false
             }
@@ -421,14 +425,10 @@ internal fun Editor(
                                         model.action { model.repository.addSection(id, frame = frame) }
                                     }) { Glyph(R.drawable.overlay_section, "Mark new section", modifier = Modifier.size(20.dp)) }
                                 IconButton(enabled = canEdit && book.undo.isNotEmpty(), colors = colors, onClick = {
-                                    clearSelection()
-                                    model.stopPlayback()
-                                    model.action { model.repository.undo(id) }
+                                    updateEffect { model.repository.undo(id) }
                                 }) { Icon(painterResource(R.drawable.ic_undo), "Undo", Modifier.size(19.dp)) }
                                 IconButton(enabled = canEdit && book.redo.isNotEmpty(), colors = colors, onClick = {
-                                    clearSelection()
-                                    model.stopPlayback()
-                                    model.action { model.repository.redo(id) }
+                                    updateEffect { model.repository.redo(id) }
                                 }) { Icon(painterResource(R.drawable.ic_redo), "Redo", Modifier.size(19.dp)) }
                             }
                         }
@@ -460,8 +460,9 @@ internal fun Editor(
                                 model.stopPlayback(savePosition = false)
                                 cursor = range.start
                                 tab = ScopeTab.Selection
+                                selectedPassage = null
                                 draftRange = range
-                            }, onSelectionFinished = { chooseRange(it, save = true) },
+                            }, onSelectionFinished = ::chooseRange,
                             takeRegions = if (live == null) regions else emptyList(),
                             expandedRegion = expandedRegion, onTakeRegion = ::toggleRegion, onChooseTakePoint = { takePointPicker = it })
                         if (live == null && selectedRange != null) FlowRow(
@@ -513,12 +514,13 @@ internal fun Editor(
                         ScopeBar(tab, canEdit, bookDuration > 0, availableSections.isNotEmpty(),
                             onBook = {
                                 if (playing != null && tab != ScopeTab.Book) seek(position)
+                                clearSelection()
                                 tab = ScopeTab.Book
                             },
                             onSection = {
                                 if (playing != null) seek(position)
+                                clearSelection()
                                 tab = ScopeTab.Section
-                                draftRange = null
                             },
                             onSelection = {
                                 if (playing != null && tab != ScopeTab.Selection) seek(position)
@@ -551,9 +553,19 @@ internal fun Editor(
                                     }
                                 }
                             }
-                            TextButton(enabled = canEdit, onClick = { tool = Tool.NewRange }) {
-                                Icon(Icons.Default.Add, null, Modifier.size(17.dp))
-                                Text("New selection")
+                            FlowRow(verticalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
+                                if (selectedRange != null && effectScope !in markerNumbers) {
+                                    TextButton(enabled = canEdit, onClick = { tool = Tool.Range },
+                                        modifier = Modifier.semantics { contentDescription = "Edit current selection" }) {
+                                        Icon(Icons.Default.Edit, null, Modifier.size(15.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(selectedRange.timeLabel())
+                                    }
+                                }
+                                TextButton(enabled = canEdit, onClick = { tool = Tool.NewRange }) {
+                                    Icon(Icons.Default.Add, null, Modifier.size(17.dp))
+                                    Text("New selection")
+                                }
                             }
                         }
                     }
@@ -601,7 +613,7 @@ internal fun Editor(
         }
         Tool.Range, Tool.NewRange -> RangeDialog(selectedRange.takeIf { tool == Tool.Range }, position, total, ::closeTool) {
             seek(it.start, true)
-            chooseRange(it, save = true)
+            chooseRange(it)
             closeTool()
         }
         Tool.BrowseSections -> {

@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectRepository
@@ -15,6 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,6 +31,139 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class DriveRecoveryTest {
+    @Test
+    fun accountRoutingOnlyOpensTheChooserForAnAmbiguityOrExplicitSwitch() {
+        val primary = FakeDrive.ACCOUNT
+        val another = "other@example.test"
+        assertEquals(DriveAccountRoute.Authorize(primary), driveAccountRoute(null, listOf(primary), false))
+        assertEquals(DriveAccountRoute.Choose, driveAccountRoute(null, listOf(primary, another), false))
+        assertEquals(DriveAccountRoute.Authorize(primary), driveAccountRoute(primary, listOf(primary, another), false))
+        assertEquals(DriveAccountRoute.Authorize(null), driveAccountRoute(null, emptyList(), false))
+        assertEquals(DriveAccountRoute.Choose, driveAccountRoute(primary, listOf(primary), true))
+        assertNull(driveRequest(null, pickFolder = false).account)
+        assertEquals(AuthorizationRequest.Prompt.NOT_SET, driveRequest(null, pickFolder = false).prompt)
+    }
+
+    @Test
+    fun folderConsentAndBackgroundAuthorizationUseTheSameAccount() {
+        val picker = driveRequest(FakeDrive.ACCOUNT, pickFolder = true)
+        val worker = driveRequest(FakeDrive.ACCOUNT, pickFolder = false)
+        assertEquals(FakeDrive.ACCOUNT, picker.account?.name)
+        assertEquals(GOOGLE_ACCOUNT_TYPE, picker.account?.type)
+        assertEquals(picker.account, worker.account)
+        assertEquals(AuthorizationRequest.Prompt.CONSENT, picker.prompt)
+        assertEquals(AuthorizationRequest.Prompt.NOT_SET, worker.prompt)
+        assertEquals("true", picker.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_ALLOW_FOLDER_SELECTION))
+        assertNull(worker.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER))
+        assertEquals(picker.requestedScopes, worker.requestedScopes)
+    }
+
+    @Test
+    fun folderAndAccountSurviveRestartAndFailedSwitchWithoutDriveReturningAnEmail() = runBlocking<Unit> {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val key = "drive-test-${UUID.randomUUID()}"
+        val context = object : ContextWrapper(target) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(if (name == "drive-backup") key else name, mode)
+        }
+        val fake = FakeDrive()
+        val accounts = mutableListOf<String>()
+        fun open() = DriveBackupStore(context, fake::connection) { accounts += it; "token" }
+        try {
+            open().rememberPickerAccount(FakeDrive.ACCOUNT)
+            assertEquals(FakeDrive.ACCOUNT, open().pickerAccount())
+            assertNull(open().selection())
+            val original = open().choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
+            open().rememberPickerAccount("another@example.test")
+            assertEquals(FakeDrive.ACCOUNT, open().pickerAccount())
+            val saved = requireNotNull(open().selection())
+            open().list(saved)
+            assertEquals(listOf(FakeDrive.ACCOUNT), accounts)
+            val expired = mutableListOf<String>()
+            val refreshed = DriveBackupStore(context, fake::connection, discardToken = { expired += it }) {
+                accounts += it
+                if (expired.isEmpty()) "old" else "renewed"
+            }
+            fake.expireNextListing = true
+            refreshed.list(saved)
+            assertEquals(listOf("old"), expired)
+            assertEquals(List(3) { FakeDrive.ACCOUNT }, accounts)
+            val completedListings = fake.listRequests
+            fake.accountId = "another-account"
+            try {
+                open().choose(saved.id, "token", "another@example.test", reconnect = saved)
+                throw AssertionError("Reconnecting must verify the same Drive identity")
+            } catch (expected: DriveAuthorizationRequired) {
+                assertEquals(original, open().selection())
+            }
+            try {
+                open().list(saved)
+                throw AssertionError("An unexpected token identity must not access the backup")
+            } catch (expected: DriveAuthorizationRequired) {
+                assertEquals(completedListings, fake.listRequests)
+            }
+            fake.accountId = original.account
+            assertEquals(original, open().choose(saved.id, "token", FakeDrive.ACCOUNT, reconnect = saved))
+        } finally {
+            target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun defaultFolderSurvivesLostCreateResponseAndWorksWithoutThePicker() = runBlocking<Unit> {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val key = "drive-test-${UUID.randomUUID()}"
+        val context = object : ContextWrapper(target) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(if (name == "drive-backup") key else name, mode)
+        }
+        val fake = FakeDrive()
+        val accounts = mutableListOf<String>()
+        fun open() = DriveBackupStore(context, fake::connection) { accounts += it; "token" }
+        val repository = ProjectRepository.open(target)
+        val book = repository.createProject("My Drive backup")
+        var restoredBook: String? = null
+        try {
+            try {
+                open().choose(null, "token", null)
+                throw AssertionError("Google must identify the account before a default folder is created")
+            } catch (expected: DriveAccountNameRequired) {
+                assertEquals(fake.accountId, expected.accountId)
+                assertEquals(0, fake.folderCreations)
+            }
+            fake.email = FakeDrive.ACCOUNT
+            fake.loseFolderCreateResponse = true
+            try {
+                open().choose(null, "token", null)
+                throw AssertionError("Simulated connection loss")
+            } catch (expected: IOException) {
+                assertNull(open().selection())
+            }
+            val folder = open().choose(null, "token", null)
+            assertEquals("Narratr Backups", folder.name)
+            assertEquals(FakeDrive.ACCOUNT, folder.email)
+            assertEquals(1, fake.folderCreations)
+            open().publish(folder, book.id, null) { _, _ -> }
+            val backup = open().list(folder).single()
+            val restoredId = open().restore(folder, backup.id)
+            restoredBook = restoredId
+            assertEquals("My Drive backup (restored)", repository.getProject(restoredId)?.title)
+            assertTrue(accounts.isNotEmpty() && accounts.all { it == FakeDrive.ACCOUNT })
+            context.getSharedPreferences("drive-backup", Context.MODE_PRIVATE).edit().clear().commit()
+            assertEquals(folder, open().choose(null, "token", null))
+            assertEquals(1, fake.folderCreations)
+            fake.trash(folder.id)
+            val replacement = open().choose(null, "token", null)
+            assertNotEquals(folder.id, replacement.id)
+            assertTrue(open().isDefault(replacement))
+            assertEquals(2, fake.folderCreations)
+        } finally {
+            restoredBook?.let { repository.deleteProject(it) }
+            repository.deleteProject(book.id)
+            target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
+
     @Test
     fun verificationFailureCanReuploadAudioAndMovedSnapshotsCannotBeRestored() = runBlocking<Unit> {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
@@ -47,7 +182,7 @@ class DriveRecoveryTest {
         try {
             repository.beginTake(project.id, "take", TakeKind.RETAKE)
             repository.commitTake(project.id, "take", listOf(PcmChunk(path, 16)), emptyList())
-            val folder = store.choose(FakeDrive.FOLDER, "token")
+            val folder = store.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
             fake.corruptNextUpload = true
             try {
                 store.publish(folder, project.id, network = null) { _, _ -> }
@@ -106,7 +241,7 @@ class DriveRecoveryTest {
         val original = repository.createProject("Drive recovery fixture")
         val fake = FakeDrive()
         val store = DriveBackupStore(context, fake::connection) { "token" }
-        val folder = store.choose(FakeDrive.FOLDER, "token")
+        val folder = store.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
         val firstBytes = ByteArray(4_096) { (it * 11).toByte() }
         val secondBytes = ByteArray(2 * FakeDrive.BLOCK) { (it * 7).toByte() }
         val directory = File(context.filesDir, "takes/test-${original.id}").apply { mkdirs() }
@@ -158,7 +293,7 @@ class DriveRecoveryTest {
 
         target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
         val freshStore = DriveBackupStore(context, fake::connection) { "token" }
-        val reselected = freshStore.choose(FakeDrive.FOLDER, "token")
+        val reselected = freshStore.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
         val restoredId = freshStore.restore(reselected, newBackup.id)
         assertNotEquals(original.id, restoredId)
         val restored = checkNotNull(repository.getProject(restoredId))
@@ -199,11 +334,21 @@ class DriveRecoveryTest {
         private val files = linkedMapOf<String, Published>()
         private val sessions = mutableMapOf<String, Upload>()
         private var nextId = 1
+        var accountId = "account"
+        var email: String? = null
+        var folderCreations = 0
+        var loseFolderCreateResponse = false
+        var listRequests = 0
+        var expireNextListing = false
         var interruptNextAudioBlock = false
         var corruptNextUpload = false
         var omitFirstAudioInNextListing = false
         var largeFileSessionCount = 0
         val largeFileUploadOffsets = mutableListOf<Long>()
+
+        fun trash(id: String) {
+            files.getValue(id).metadata.put("trashed", true)
+        }
 
         fun move(id: String) {
             files.getValue(id).metadata.put("parents", JSONArray().put("elsewhere"))
@@ -224,16 +369,34 @@ class DriveRecoveryTest {
 
         private fun respond(url: URL, method: String, range: String?, body: ByteArray): Response {
             val uri = Uri.parse(url.toString())
-            if (uri.path == "/drive/v3/about") return json(JSONObject("""{"user":{"permissionId":"account","emailAddress":"narrator@example.test"}}"""))
+            if (uri.path == "/drive/v3/about") return json(JSONObject().put("user", JSONObject().put("permissionId", accountId).put("emailAddress", email)))
             if (uri.path == "/drive/v3/files/generateIds") return json(JSONObject().put("ids", JSONArray().put("file-${nextId++}")))
             if (uri.path == "/drive/v3/files/$FOLDER") return json(JSONObject().put("id", FOLDER)
                 .put("name", "Fixture backups").put("mimeType", DRIVE_FOLDER_MIME)
                 .put("capabilities", JSONObject().put("canAddChildren", true)))
+            if (uri.path == "/drive/v3/files" && method == "POST") {
+                val metadata = JSONObject(body.decodeToString())
+                val id = metadata.getString("id")
+                if (files.containsKey(id)) return Response(409)
+                metadata.put("capabilities", JSONObject().put("canAddChildren", true))
+                files[id] = Published(metadata, byteArrayOf())
+                folderCreations++
+                if (loseFolderCreateResponse) {
+                    loseFolderCreateResponse = false
+                    throw IOException("Connection lost after creating folder")
+                }
+                return json(metadata)
+            }
             if (uri.path == "/drive/v3/files") {
+                if (expireNextListing) {
+                    expireNextListing = false
+                    return Response(401)
+                }
+                listRequests++
                 val query = uri.getQueryParameter("q").orEmpty()
                 val filters = Regex("key='([^']+)' and value='([^']+)'").findAll(query)
                     .map { it.groupValues[1] to it.groupValues[2] }.toList()
-                val matches = files.values.filter { file -> filters.all { (key, value) ->
+                val matches = files.values.filter { file -> !file.metadata.optBoolean("trashed") && filters.all { (key, value) ->
                     file.metadata.getJSONObject("appProperties").optString(key) == value
                 } }
                 val listed = if (omitFirstAudioInNextListing && ("narratrKind" to "audio-v1") in filters) {
@@ -296,6 +459,7 @@ class DriveRecoveryTest {
         private class Response(val code: Int, val bytes: ByteArray = byteArrayOf(), val headers: Map<String, String> = emptyMap())
 
         companion object {
+            const val ACCOUNT = "narrator@example.test"
             const val FOLDER = "folder"
             const val BLOCK = 1024 * 1024
         }

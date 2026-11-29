@@ -1,5 +1,6 @@
 package dev.narratr.backup
 
+import android.accounts.AccountManager
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -27,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +39,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import dev.narratr.data.ProjectRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -46,6 +50,8 @@ import kotlinx.coroutines.launch
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+
+private enum class DriveDestination { Default, Custom, Reconnect }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -68,7 +74,14 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     var backups by remember(folder) { mutableStateOf(emptyList<DriveBackupEntry>()) }
     var refresh by remember { mutableStateOf(0) }
     var loadingBackups by remember { mutableStateOf(false) }
-    var picking by remember { mutableStateOf(false) }
+    var accountName by rememberSaveable { mutableStateOf(store.pickerAccount()) }
+    var destination by rememberSaveable { mutableStateOf(DriveDestination.Custom) }
+    var expectedAccount by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickedFolderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var requestAccount by rememberSaveable { mutableStateOf(false) }
+    var awaitingResult by rememberSaveable { mutableStateOf(false) }
+    var authorizing by remember { mutableStateOf(false) }
+    var needsAuthorization by remember(folder) { mutableStateOf(false) }
     var restoringId by remember { mutableStateOf<String?>(null) }
     var restoreJob by remember { mutableStateOf<Job?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -84,9 +97,11 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         loadingBackups = true
         try {
             backups = store.list(selected)
+            needsAuthorization = false
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            needsAuthorization = failure is DriveAuthorizationRequired
             error = driveErrorMessage(failure)
         } finally {
             loadingBackups = false
@@ -94,13 +109,27 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     }
 
     suspend fun select(result: AuthorizationResult) {
-        val id = result.tokenResponseParams?.getString("picked_file_ids")?.trim()
-        val token = result.accessToken
-        if (id.isNullOrBlank() || ',' in id || token.isNullOrBlank()) {
-            error = "Select one Google Drive folder to continue."
+        val token = result.accessToken ?: throw DriveAuthorizationRequired()
+        val previous = if (destination == DriveDestination.Reconnect) requireNotNull(folder) else null
+        val id = when (destination) {
+            DriveDestination.Default -> null
+            DriveDestination.Reconnect -> previous?.id
+            DriveDestination.Custom -> pickedFolderId ?: result.tokenResponseParams?.getString("picked_file_ids")
+                ?.trim()?.takeIf { it.isNotEmpty() && ',' !in it }
+                ?: throw DriveBackupDataException("Google Drive did not return a folder. Choose one folder and confirm.")
+        }
+        try {
+            folder = store.choose(id, token, accountName, previous, expectedAccount)
+        } catch (failure: DriveAccountNameRequired) {
+            // Finish the same folder selection after Android identifies the otherwise hidden account.
+            expectedAccount = failure.accountId
+            pickedFolderId = id
+            requestAccount = true
             return
         }
-        folder = store.choose(id, token)
+        accountName = folder?.email
+        needsAuthorization = false
+        error = null
         refresh++
         ProjectRepository.open(context).listProjectIds().forEach { projectId ->
             DriveBackup.enqueueAutomatic(context, projectId)
@@ -108,47 +137,96 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        if (result.resultCode != Activity.RESULT_OK) {
-            picking = false
-        } else {
-            picking = true
+        awaitingResult = false
+        if (result.resultCode == Activity.RESULT_OK || result.data != null) {
+            authorizing = true
             scope.launch {
                 try {
                     select(authorization.fromIntent(result.data))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (failure: ApiException) {
+                    if (failure.statusCode != CommonStatusCodes.CANCELED) error = driveErrorMessage(failure)
                 } catch (failure: Exception) {
                     error = driveErrorMessage(failure)
                 } finally {
-                    picking = false
+                    authorizing = false
                 }
-            }
-        }
-    }
-    fun chooseFolder() {
-        error = null
-        picking = true
-        scope.launch {
-            var waitingForPicker = false
-            try {
-                val result = authorization.pickFolder()
-                val pending = result.pendingIntent
-                if (pending != null) {
-                    picker.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                    waitingForPicker = true
-                } else {
-                    select(result)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                error = driveErrorMessage(failure)
-            } finally {
-                if (!waitingForPicker) picking = false
             }
         }
     }
 
+    fun authorize(name: String?) {
+        error = null
+        accountName = name
+        authorizing = true
+        scope.launch {
+            try {
+                val result = authorization.authorize(name, pickFolder = destination == DriveDestination.Custom && pickedFolderId == null)
+                val pending = result.pendingIntent
+                if (pending == null) {
+                    select(result)
+                } else {
+                    awaitingResult = true
+                    picker.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                awaitingResult = false
+                error = driveErrorMessage(failure)
+            } finally {
+                authorizing = false
+            }
+        }
+    }
+
+    val accounts = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        awaitingResult = false
+        if (result.resultCode == Activity.RESULT_OK) {
+            val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+            if (result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE) == GOOGLE_ACCOUNT_TYPE && !name.isNullOrBlank()) {
+                store.rememberPickerAccount(name)
+                authorize(name)
+            } else {
+                error = "Choose a Google account on this device."
+            }
+        }
+    }
+    fun showAccounts() {
+        try {
+            awaitingResult = true
+            accounts.launch(chooseDriveAccount(store.pickerAccount()))
+        } catch (failure: Exception) {
+            awaitingResult = false
+            error = "The Google account chooser is unavailable on this device."
+        }
+    }
+    LaunchedEffect(requestAccount) {
+        if (requestAccount) {
+            requestAccount = false
+            showAccounts()
+        }
+    }
+
+    fun connect(target: DriveDestination, switchAccount: Boolean = false) {
+        error = null
+        destination = target
+        expectedAccount = null
+        pickedFolderId = null
+        val known = if (target == DriveDestination.Reconnect) folder?.email else store.pickerAccount()
+        val visible = if (known != null || switchAccount) emptyList() else try {
+            AccountManager.get(context).getAccountsByType(GOOGLE_ACCOUNT_TYPE).map { it.name }
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+        when (val route = driveAccountRoute(known, visible, switchAccount)) {
+            is DriveAccountRoute.Authorize -> authorize(route.name)
+            DriveAccountRoute.Choose -> showAccounts()
+        }
+    }
+
+    val picking = awaitingResult || authorizing
     val dates = remember { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault()) }
     val closeEnabled = !picking && restoringId == null
     Dialog(onDismissRequest = { if (closeEnabled) onDismiss() }) {
@@ -163,12 +241,27 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                             if (selected != null) {
                                 Text(selected.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
+                            val shownAccount = selected?.email ?: accountName
+                            if (shownAccount != null) {
+                                Text(shownAccount, style = MaterialTheme.typography.bodySmall)
+                            }
                             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = ::chooseFolder, enabled = closeEnabled) {
+                                if (selected == null || !store.isDefault(selected) || error != null || workError != null) {
+                                    Button(onClick = { connect(DriveDestination.Default) }, enabled = closeEnabled) {
+                                        Text("Use Narratr Backups")
+                                    }
+                                }
+                                TextButton(onClick = { connect(DriveDestination.Custom) }, enabled = closeEnabled) {
                                     Text(if (selected == null) "Choose Drive folder" else "Change folder")
                                 }
+                                if (selected != null && needsAuthorization) {
+                                    Button(onClick = { connect(DriveDestination.Reconnect) }, enabled = closeEnabled) { Text("Reconnect") }
+                                }
+                                if (shownAccount != null) {
+                                    TextButton(onClick = { connect(DriveDestination.Default, switchAccount = true) }, enabled = closeEnabled) { Text("Switch account") }
+                                }
                                 if (projectId != null && selected != null) {
-                                    Button(enabled = closeEnabled && running == null && !queued, onClick = {
+                                    Button(enabled = closeEnabled && !needsAuthorization && running == null && !queued, onClick = {
                                         error = null
                                         try {
                                             DriveBackup.enqueueManual(context, projectId)

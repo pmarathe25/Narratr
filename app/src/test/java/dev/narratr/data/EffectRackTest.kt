@@ -5,6 +5,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EffectRackTest {
+    @Test fun onlyCommittedPassageEffectsCreateSelectionMarkersAndUndoEntries() {
+        val baseline = TimelineState(spans = listOf(TimelineSpan("voice", 0, 100)), effects = emptyList())
+        val bookGain = AudioEffect(EffectKind.GAIN, EffectScope(), -2.0)
+        val book = ProjectSnapshot("p", "Audition", timeline = baseline.changeEffect(bookGain))
+        val scope = TimelineLayout(book.timeline.spans).passage(20, 70)
+        val inherited = bookGain.copy(scope = scope)
+        val bypass = inherited.copy(enabled = false)
+        val preview = book.timeline.changeEffect(bypass)
+        assertTrue(book.timeline.effectSelections.isEmpty())
+        assertTrue(book.undo.isEmpty())
+        assertSame(book, book.withEdit(book.timeline.changeEffect(inherited)))
+        assertSame(book, book.withEdit(book.timeline.changeEffect(inherited, remove = true)))
+        val committed = book.withEdit(preview)
+        assertEquals(listOf(book.timeline), committed.undo)
+        assertEquals(listOf(scope), committed.timeline.effectSelections)
+        assertEquals(listOf(SelectionMarker(scope, 1)), committed.timeline.selectionMarkers)
+        assertEquals(bypass, committed.timeline.effectsFor(scope).getValue(EffectKind.GAIN).effect)
+        assertSame(committed, committed.withEdit(committed.timeline.changeEffect(bypass)))
+    }
+
+    @Test fun oldGestureOnlyRangesDisappearWhileEditedRangesKeepTheirIdentity() {
+        val state = TimelineState(spans = listOf(TimelineSpan("voice", 0, 100)), effects = emptyList())
+        val layout = TimelineLayout(state.spans)
+        val gestures = (0..8).map { layout.passage(it.toLong(), 20) }
+        val edited = layout.passage(30, 50)
+        val effect = AudioEffect(EffectKind.GAIN, edited, -2.0, enabled = false)
+        val old = ProjectSnapshot("p", "Earlier book", timeline = state.changeEffect(effect).copy(
+            effectSelections = gestures + edited,
+            selectionMarkers = (gestures + edited).mapIndexed { index, scope -> SelectionMarker(scope, index + 1) }))
+        val json = Json { ignoreUnknownKeys = true }
+        val blob = json.encodeToString(ProjectSnapshot.serializer(), old).replace("\"effectSelections\"", "\"savedSelections\"")
+        val migrated = json.decodeFromString(ProjectSnapshot.serializer(), blob).restoreEffectInheritance().timeline
+        assertEquals(listOf(edited), migrated.effectSelections)
+        assertEquals(listOf(SelectionMarker(edited, 10)), migrated.markersForSelections())
+        assertEquals(BandStyle.Bypassed, migrated.selectionEffectBands(layout).single().style)
+        val restored = migrated.changeEffect(effect, remove = true)
+        assertEquals(migrated.selectionMarkers, restored.selectionMarkers)
+        assertEquals(listOf(edited), restored.effectSelections)
+    }
+
     @Test fun matchingDefaultsInheritAndLocalBypassesStayIndependentAcrossParentChanges() {
         val state = TimelineState(spans = listOf(TimelineSpan("a", 0, 100)),
             sections = listOf(Section("one", "One", 0), Section("two", "Two", 50)), effects = emptyList())
@@ -17,7 +57,7 @@ class EffectRackTest {
         val changed = eq.copy(eqBandsDb = listOf(4.0, 0.0, 0.0, 0.0, 0.0))
         val updated = old.changeEffect(changed)
         assertEquals(listOf(changed), updated.effectRack())
-        assertEquals(listOf(passage), updated.savedSelections)
+        assertEquals(listOf(passage), updated.effectSelections)
         assertEquals(old.markersForSelections(), updated.selectionMarkers)
         assertEquals(ScopedEffect(changed), updated.effectsFor(passage)[eq.kind])
         val customized = eq.copy(scope = section)
@@ -32,7 +72,7 @@ class EffectRackTest {
         val noOp = state.changeEffect(eq)
         assertSame(noOp, noOp.changeEffect(eq.copy(scope = passage)))
         val restored = ProjectSnapshot("p", "Earlier rack", timeline = old).restoreEffectInheritance().timeline
-        assertEquals(listOf(passage), restored.savedSelections)
+        assertEquals(listOf(passage), restored.effectSelections)
         assertEquals(listOf(BandStyle.Plain), restored.selectionEffectBands(TimelineLayout(restored.spans)).map { it.style })
     }
 
@@ -117,9 +157,9 @@ class EffectRackTest {
         val first = layout.passage(20, 40)
         val second = layout.passage(40, 60)
         val earlier = layout.passage(0, 20)
-        val saved = timeline.copy(savedSelections = listOf(first, second)).withMarkerIdentities()
-        val inserted = saved.copy(savedSelections = listOf(earlier) + saved.savedSelections).withMarkerIdentities()
-        val remaining = inserted.copy(savedSelections = inserted.savedSelections - first).withMarkerIdentities()
+        val saved = timeline.copy(effectSelections = listOf(first, second)).withMarkerIdentities()
+        val inserted = saved.copy(effectSelections = listOf(earlier) + saved.effectSelections).withMarkerIdentities()
+        val remaining = inserted.copy(effectSelections = inserted.effectSelections - first).withMarkerIdentities()
         assertEquals(mapOf(earlier to 3, second to 2), remaining.selectionMarkers.associate { it.scope to it.number })
         val enabled = saved.changeEffect(AudioEffect(EffectKind.GAIN, first, 2.0))
             .changeEffect(AudioEffect(EffectKind.GAIN, second, 2.0))

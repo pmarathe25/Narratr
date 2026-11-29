@@ -196,20 +196,12 @@ class ProjectRepository internal constructor(
     suspend fun setNormalization(id: String, targetLufs: Double?): ProjectSnapshot =
         mutate(id, backup = true) { it.withEdit(it.timeline.withNormalization(targetLufs)) }
 
-    internal suspend fun saveSelection(id: String, scope: EffectScope): ProjectSnapshot =
-        mutate(id, backup = true) { project ->
-            require(scope.passage.isNotEmpty())
-            val timeline = project.timeline.withMarkerIdentities()
-            if (scope in timeline.savedSelections) project
-            else project.withEdit(timeline.copy(savedSelections = timeline.savedSelections + scope).withMarkerIdentities())
-        }
-
     internal suspend fun removeSelection(id: String, scope: EffectScope): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             require(scope.passage.isNotEmpty())
             project.requireIdleRecording()
             val timeline = project.timeline.withMarkerIdentities()
-            val remaining = timeline.copy(savedSelections = timeline.savedSelections - scope)
+            val remaining = timeline.copy(effectSelections = timeline.effectSelections - scope)
             val rack = timeline.effectRack()
             val edited = if (rack.any { it.scope == scope }) {
                 remaining.copy(effects = rack.filterNot { it.scope == scope }).resolveRack()
@@ -578,7 +570,7 @@ private fun TimelineState.withSection(section: Section, anchor: SourcePosition?)
 )
 
 internal fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
-    if (timeline == edited) this else copy(timeline = edited, undo = undo + timeline, redo = emptyList())
+    if (timeline == edited) this else copy(timeline = edited.withMarkerIdentities(), undo = undo + timeline, redo = emptyList())
 
 private fun ProjectSnapshot.storeRetake(start: Long, end: Long, takeId: String, gainDb: Double, fadeFrames: Long): ProjectSnapshot {
     val existing = takeGroups.firstOrNull { group -> group.versions.any { it.id == takeId } }

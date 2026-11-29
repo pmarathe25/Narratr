@@ -13,6 +13,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -42,30 +44,78 @@ internal data class DriveBackupEntry(val id: String, val name: String, val modif
 internal class DriveBackupStore(
     private val context: Context,
     private val openConnection: ((URL) -> HttpURLConnection)? = null,
-    private val tokenProvider: suspend (String?) -> String = { DriveAuthorization(context).token(it) },
+    private val discardToken: suspend (String) -> Unit = { DriveAuthorization(context).discardToken(it) },
+    private val tokenProvider: suspend (String) -> String = { DriveAuthorization(context).token(it) },
 ) {
     private val preferences = context.getSharedPreferences("drive-backup", Context.MODE_PRIVATE)
-    private val authorization by lazy { DriveAuthorization(context) }
 
     fun selection(): DriveFolder? = preferences.getString("folder", null)?.let { json.decodeFromString(it) }
 
-    suspend fun choose(id: String, token: String): DriveFolder = withContext(Dispatchers.IO) {
+    fun pickerAccount(): String? = selection()?.email ?: preferences.getString("pickerAccount", null)
+
+    fun isDefault(folder: DriveFolder): Boolean = preferences.getString("defaultFolder.${folder.account}", null) == folder.id
+
+    fun rememberPickerAccount(accountName: String) {
+        preferences.edit().putString("pickerAccount", accountName).apply()
+    }
+
+    suspend fun choose(
+        id: String?,
+        token: String,
+        accountName: String?,
+        reconnect: DriveFolder? = null,
+        expectedAccount: String? = null,
+    ): DriveFolder = withContext(Dispatchers.IO) {
         val drive = DriveClient(token, openConnection = openConnection)
         val account = drive.account()
-        val selected = drive.metadata(id)
+        val name = accountName ?: account.email ?: throw DriveAccountNameRequired(account.id)
+        val expected = reconnect?.account ?: expectedAccount
+        if (expected != null && account.id != expected) throw DriveAuthorizationRequired()
+        if (reconnect != null) {
+            verifyFolder(reconnect)
+            check(id == reconnect.id)
+        }
+        val selected = if (id == null) defaultFolder(drive, account.id) else drive.metadata(id)
         if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed || !selected.canAddChildren) {
             throw DriveBackupDataException("Choose a Drive folder you can add files to.")
         }
-        val folder = DriveFolder(id, selected.name, account.permissionId, account.email)
+        val folder = DriveFolder(selected.id, selected.name, account.id, name)
         if (!preferences.edit().putString("folder", json.encodeToString(folder)).commit()) {
             throw IOException("Could not save the selected Drive folder.")
         }
         folder
     }
 
+    private suspend fun defaultFolder(drive: DriveClient, accountId: String): DriveFile = folderLock.withLock {
+        fun matches(file: DriveFile) = file.properties[DEFAULT_FOLDER_OWNER] == accountId &&
+            file.mimeType == DRIVE_FOLDER_MIME && !file.trashed && file.canAddChildren
+
+        val knownKey = "defaultFolder.$accountId"
+        val pendingKey = "pendingDefaultFolder.$accountId"
+        val known = preferences.getString(knownKey, null)
+        known?.let { drive.metadata(it) }?.takeIf(::matches)?.let { return@withLock it }
+        val pending = preferences.getString(pendingKey, null)
+        val existing = pending?.let { drive.metadata(it) }?.takeIf(::matches)
+            ?: drive.files(null, DEFAULT_FOLDER_OWNER to accountId).toList().filter(::matches).minByOrNull { it.id }
+        val verified = existing ?: run {
+            val id = pending ?: drive.generateId().also {
+                if (!preferences.edit().putString(pendingKey, it).commit()) throw IOException("Could not save the new folder ID.")
+            }
+            drive.createBackupFolder(id, accountId)
+            drive.metadata(id)?.takeIf(::matches) ?: throw DriveBackupDataException("Drive could not verify the new folder.")
+        }
+        if (!preferences.edit().putString(knownKey, verified.id).remove(pendingKey).commit()) {
+            throw IOException("Could not save the default folder ID.")
+        }
+        verified
+    }
+
     suspend fun list(folder: DriveFolder): List<DriveBackupEntry> = withContext(Dispatchers.IO) {
         val drive = connect(folder)
-        if (drive.metadata(folder.id)?.mimeType != DRIVE_FOLDER_MIME) throw DriveAuthorizationRequired()
+        val selected = drive.metadata(folder.id)
+        if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed) {
+            throw DriveBackupDataException("Drive could not open this folder. Choose the backup folder again.")
+        }
         drive.files(folder.id, KIND to SNAPSHOT).mapNotNull { file ->
             val modified = runCatching { Instant.parse(file.modifiedTime) }.getOrNull() ?: return@mapNotNull null
             DriveBackupEntry(file.id, file.name.removeSuffix(SNAPSHOT_SUFFIX), modified)
@@ -181,6 +231,10 @@ internal class DriveBackupStore(
         report: suspend (Int, Int) -> Unit,
     ) {
         val drive = connect(folder, network)
+        val selected = drive.metadata(folder.id)
+        if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed || !selected.canAddChildren) {
+            throw DriveBackupDataException("Choose a writable Drive folder to resume backups.")
+        }
         val repository = ProjectRepository.open(context)
         var current = repository.getProject(projectId) ?: return
         val directory = File(context.noBackupFilesDir, "drive/${digest("${folder.account}/${folder.id}/$projectId".encodeToByteArray())}")
@@ -256,11 +310,15 @@ internal class DriveBackupStore(
 
     private suspend fun connect(folder: DriveFolder, network: Network? = null): DriveClient {
         verifyFolder(folder)
-        val drive = DriveClient(tokenProvider(folder.email), refreshToken = { token ->
-            authorization.discardToken(token)
-            tokenProvider(folder.email)
+        val accountName = folder.email?.takeIf { it.isNotBlank() } ?: throw DriveAuthorizationRequired()
+        val drive = DriveClient(tokenProvider(accountName), refreshToken = { token ->
+            discardToken(token)
+            val renewed = tokenProvider(accountName)
+            val identity = DriveClient(renewed, network = network, openConnection = openConnection).account()
+            if (identity.id != folder.account) throw DriveAuthorizationRequired()
+            renewed
         }, network = network, openConnection = openConnection)
-        if (drive.account().permissionId != folder.account) throw DriveAuthorizationRequired()
+        if (drive.account().id != folder.account) throw DriveAuthorizationRequired()
         return drive
     }
 
@@ -416,6 +474,7 @@ internal class DriveBackupStore(
     }
 
     private companion object {
+        val folderLock = Mutex()
         const val FORMAT_VERSION = 1
         const val SNAPSHOT_SUFFIX = ".narratr.json"
         const val MAX_MANIFEST_BYTES = 64L * 1024 * 1024
@@ -461,6 +520,8 @@ private class ManifestInput(
         if (remaining != 0L || input.read() != -1) throw DriveBackupDataException("The backup manifest size changed.")
     }
 }
+
+internal class DriveAccountNameRequired(val accountId: String) : Exception()
 
 internal class DriveSelectionChanged : Exception("The selected Drive folder changed.")
 internal class DriveBackupDataException(message: String, cause: Throwable? = null) : IOException(message, cause)

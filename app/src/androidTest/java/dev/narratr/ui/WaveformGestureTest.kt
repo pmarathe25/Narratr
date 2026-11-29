@@ -157,7 +157,7 @@ class WaveformGestureTest {
         val timeline = TimelineState(spans = listOf(TimelineSpan("voice", 0, duration)))
         val layout = TimelineLayout(timeline.spans)
         val ranges = (1..4).map { layout.passage(it.toLong() * SAMPLE_RATE, duration) }
-        val marked = timeline.copy(savedSelections = ranges)
+        val marked = timeline.copy(effectSelections = ranges)
             .changeEffect(AudioEffect(EffectKind.GAIN, ranges.first(), 2.0))
             .changeEffect(AudioEffect(EffectKind.NOISE, ranges[1], 0.5, enabled = false))
         val book = ProjectSnapshot("book", "Overlaps", timeline = marked)

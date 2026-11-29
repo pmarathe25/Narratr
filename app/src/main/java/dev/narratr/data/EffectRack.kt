@@ -38,8 +38,13 @@ data class EffectScope(val sectionId: String? = null, val passage: List<SourceRa
 @Serializable
 data class SelectionMarker(val scope: EffectScope, val number: Int)
 
-internal fun TimelineState.markersForSelections(): List<SelectionMarker> {
-    val scopes = (savedSelections + effectRack().map { it.scope }.filter { it.passage.isNotEmpty() }).toSet()
+internal fun TimelineState.markersForSelections(): List<SelectionMarker> = markersForScopes(passageScopes())
+
+private fun TimelineState.passageScopes(): Set<EffectScope> = effectSelections.toMutableSet().apply {
+    effectRack().forEach { if (it.scope.passage.isNotEmpty()) add(it.scope) }
+}
+
+private fun TimelineState.markersForScopes(scopes: Set<EffectScope>): List<SelectionMarker> {
     val retained = selectionMarkers.filter { it.scope in scopes }
     val known = retained.mapTo(mutableSetOf()) { it.scope }
     var next = selectionMarkers.maxOfOrNull { it.number } ?: 0
@@ -47,8 +52,11 @@ internal fun TimelineState.markersForSelections(): List<SelectionMarker> {
 }
 
 internal fun TimelineState.withMarkerIdentities(): TimelineState {
-    val markers = markersForSelections()
-    return if (markers == selectionMarkers) this else copy(selectionMarkers = markers)
+    val scopes = passageScopes()
+    val markers = markersForScopes(scopes)
+    val selections = scopes.toList()
+    if (selections == effectSelections && markers == selectionMarkers) return this
+    return copy(effectSelections = selections, selectionMarkers = markers)
 }
 
 internal fun List<Section>.numberedSections(): List<Section> {
@@ -252,9 +260,9 @@ private fun TimelineState.retainInheritedPassages(before: List<AudioEffect>, aft
     if (before === after) return this
     val remaining = after.mapTo(mutableSetOf()) { it.scope }
     val lost = before.map { it.scope }.distinct().filter { scope ->
-        scope.passage.isNotEmpty() && scope !in remaining && scope !in savedSelections && known.any { it.scope == scope }
+        scope.passage.isNotEmpty() && scope !in remaining && scope !in effectSelections && known.any { it.scope == scope }
     }
-    return if (lost.isEmpty()) this else withMarkerIdentities().copy(savedSelections = savedSelections + lost)
+    return if (lost.isEmpty()) this else withMarkerIdentities().copy(effectSelections = effectSelections + lost)
 }
 
 internal data class ScopedEffect(val effect: AudioEffect, val mixed: Boolean = false, val multipleOrigins: Boolean = false)
@@ -368,9 +376,9 @@ internal fun TimelineState.selectionEffectBands(layout: TimelineLayout): List<Se
 
 /** Resolve narrow scopes last. Bypassed overrides retain their original settings in the rack. */
 internal fun TimelineState.resolveRack(): TimelineState {
-    val stored = effects ?: return this
+    val stored = effects ?: return withMarkerIdentities()
     val rack = inheritedRack(stored)
-    return retainInheritedPassages(stored, rack).compileRack(rack)
+    return retainInheritedPassages(stored, rack).compileRack(rack).withMarkerIdentities()
 }
 
 private fun TimelineState.compileRack(rack: List<AudioEffect>): TimelineState {
@@ -400,9 +408,10 @@ private fun TimelineState.compileRack(rack: List<AudioEffect>): TimelineState {
 /** Recompile indices and scope-based normalization only for saved racks that contained redundant overrides. */
 internal fun ProjectSnapshot.restoreEffectInheritance(): ProjectSnapshot {
     fun restore(state: TimelineState): TimelineState {
-        val stored = state.effects ?: return state
+        val stored = state.effects ?: return state.withMarkerIdentities()
         val rack = state.inheritedRack(stored)
-        return if (rack === stored) state else state.retainInheritedPassages(stored, rack).compileRack(rack).withMarkerIdentities()
+        val edited = if (rack === stored) state else state.retainInheritedPassages(stored, rack).compileRack(rack)
+        return edited.withMarkerIdentities()
     }
     val current = restore(timeline)
     val past = undo.map(::restore)

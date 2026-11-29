@@ -18,8 +18,7 @@ class RetakesTest {
 
     @Test fun wholeBookCutCanBeRestoredAtZeroAfterAppendingWithoutLosingEdits() {
         val marked = TimelineLayout(original.spans).passage(150, 250)
-        val timeline = original.copy(savedSelections = listOf(marked))
-            .changeEffect(AudioEffect(EffectKind.GAIN, marked, -3.0))
+        val timeline = original.changeEffect(AudioEffect(EffectKind.GAIN, marked, -3.0))
         val edited = book.copy(timeline = timeline)
         val empty = edited.cut(0, edited.durationFrames, "whole")
         assertEquals(0L, empty.durationFrames)
@@ -104,18 +103,32 @@ class RetakesTest {
         val stored = book.prepareTake("r2", 140, 260).keepVersion("r2", "r2", 0.0, 7, true)
         val scope = TimelineLayout(original.spans).passage(160, 254)
         val gain = AudioEffect(EffectKind.GAIN, scope, -3.0)
-        val edited = stored.copy(timeline = stored.timeline.copy(savedSelections = listOf(scope)).changeEffect(gain))
+        val edited = stored.copy(timeline = stored.timeline.changeEffect(gain))
         val cut = edited.cut(140, 260, "new")
-        assertEquals(listOf(scope), cut.timeline.savedSelections)
+        assertEquals(listOf(scope), cut.timeline.effectSelections)
         val moved = cut.copy(timeline = TimelineEditor.remove(cut.timeline, 20, 40)).previewTake("r2", "r2")
         assertEquals(120L, moved.start)
-        val projected = moved.book.timeline.savedSelections.single()
+        val projected = moved.book.timeline.effectSelections.single()
         assertEquals(listOf(SourceRange("r2", 9, 50)), projected.passage)
         assertEquals(-3.0, moved.book.timeline.spans.first { it.takeId == "r2" && it.sourceStart == 9L }.gainDb, .0)
         val original = moved.book.previewTake("r2", CUT_TAKE_VERSION).book.previewTake("r2", ORIGINAL_TAKE_VERSION)
         assertEquals(120L, original.start)
-        assertEquals(listOf(scope), original.book.timeline.savedSelections)
+        assertEquals(listOf(scope), original.book.timeline.effectSelections)
         assertEquals(edited.timeline.selectionMarkers, original.book.timeline.selectionMarkers)
+    }
+
+    @Test fun legacyTempoAndRetakeKeepTheSameSnapshotOnDiskAndInMemory() {
+        val tempo = book.withEdit(TimelineEditor.tempo(book.timeline, 0, 80, .8))
+        val scope = EffectScope(passage = listOf(SourceRange("a", 0, 80)))
+        assertEquals(listOf(scope), tempo.timeline.effectSelections)
+        val grouped = tempo.prepareTake("r2", 150, 240).keepVersion("r2", "r2", 0.0, 7, true)
+        val selected = grouped.withEdit(grouped.previewTake("r2", "r2").book.timeline)
+        val buffered = selected.withEdit(selected.timeline.withCleanup(CleanupSettings(70.0, .35), null))
+        val bytes = Json.encodeToString(ProjectSnapshot.serializer(), buffered)
+        val reopened = Json.decodeFromString<ProjectSnapshot>(bytes).restoreEffectInheritance()
+        assertEquals(buffered, reopened)
+        assertEquals(bytes, Json.encodeToString(ProjectSnapshot.serializer(), reopened))
+        assertEquals(listOf(scope), reopened.timeline.effectSelections)
     }
 
     @Test fun resettingLegacyTempoAfterRetakeSurvivesReopeningAndAppendingAudio() {
@@ -183,12 +196,14 @@ class RetakesTest {
         val crossing = layout.passage(100, 168)
         val gain = AudioEffect(EffectKind.GAIN, inside, -6.0)
         val tempo = AudioEffect(EffectKind.TEMPO, inside, .75)
-        val state = stored.timeline.copy(savedSelections = listOf(inside, crossing)).changeEffect(gain).changeEffect(tempo)
+        val crossingGain = AudioEffect(EffectKind.GAIN, crossing, -2.0)
+        val state = stored.timeline.changeEffect(gain).changeEffect(tempo)
+            .changeEffect(crossingGain).changeEffect(crossingGain, remove = true)
         val edited = stored.copy(timeline = state)
         val second = edited.previewTake("r2", "r2").book
         val middle = EffectScope(passage = listOf(SourceRange("r2", 9, 50)))
         assertEquals(listOf(middle, EffectScope(passage = listOf(SourceRange("a", 100, 140), SourceRange("r2", 0, 12)))),
-            second.timeline.savedSelections)
+            second.timeline.effectSelections)
         assertEquals(gain.copy(scope = middle), second.timeline.effectRack().single { it.kind == EffectKind.GAIN })
         assertEquals(tempo.copy(scope = middle), second.timeline.effectRack().single { it.kind == EffectKind.TEMPO })
         assertEquals(state.selectionMarkers.single { it.scope == inside }.number, second.timeline.selectionMarkers.single { it.scope == middle }.number)
@@ -197,7 +212,7 @@ class RetakesTest {
         assertEquals(.75, clip.playbackRate, .0)
         val third = second.previewTake("r2", "r3").book
         val restored = third.previewTake("r2", ORIGINAL_TAKE_VERSION).book
-        assertEquals(state.savedSelections, restored.timeline.savedSelections)
+        assertEquals(state.effectSelections, restored.timeline.effectSelections)
         assertEquals(state.effectRack(), restored.timeline.effectRack())
         assertEquals(state.selectionMarkers, restored.timeline.selectionMarkers)
         assertEquals(state.spans, restored.timeline.spans)

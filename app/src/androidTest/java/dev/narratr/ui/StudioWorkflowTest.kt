@@ -186,7 +186,7 @@ class StudioWorkflowTest {
             spans = listOf(TimelineSpan(take.id, 0, 60 * second)),
             sections = (0 until 30).map { Section("s$it", "Chapter $it", it * second) } +
                 Section("target", "Target chapter", 48 * second),
-            savedSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, 0, second)))),
+            effectSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, 0, second)))),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
         val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
@@ -240,7 +240,9 @@ class StudioWorkflowTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val model = StudioModel(app)
         val second = SAMPLE_RATE.toLong()
-        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("controls.pcm", 20 * second)), finished = true)
+        val audio = File(app.filesDir, "controls-${UUID.randomUUID()}.pcm")
+        audio.writeBytes(ByteArray((40 * second).toInt()))
+        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk(audio.name, 20 * second)), finished = true)
         val book = runBlocking { model.repository.createProject("Studio controls", take) }
         val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
         fun show(label: String) = list.performScrollToNode(hasText(label))
@@ -251,10 +253,21 @@ class StudioWorkflowTest {
             compose.onNodeWithText("Close").performClick()
             compose.onNodeWithContentDescription("Back").performClick()
         }
+        fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
         fun newRange() {
-            show("Selection")
+            val before = snapshot()
+            show("New selection")
             compose.onNodeWithText("New selection").performScrollTo().performClick()
             compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
+            compose.onNodeWithText("Play selection").assertExists()
+            val current = snapshot()
+            assertEquals(before.timeline.selectionMarkers, current.timeline.selectionMarkers)
+            assertEquals(before.undo.size, current.undo.size)
+        }
+        fun bypassNormalization() {
+            val toggle = hasContentDescription("Enable Normalization")
+            list.performScrollToNode(toggle)
+            compose.onNode(toggle).performScrollTo().performClick()
         }
         try {
             runBlocking { model.repository.setListeningPosition(book.id, 5 * second) }
@@ -276,7 +289,16 @@ class StudioWorkflowTest {
             show("Selection")
             compose.onNodeWithText("Selection").performScrollTo().performClick()
             newRange()
-            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 1 } }
+            compose.onNodeWithText("Play selection").performClick()
+            show("Add effect")
+            compose.onNodeWithText("Add effect").performScrollTo().performClick()
+            compose.onNodeWithText("Loudness").performClick()
+            compose.onNodeWithText("Preview").performScrollTo().performClick()
+            compose.onNodeWithText("Cancel").performClick()
+            assertTrue(snapshot().timeline.effectSelections.isEmpty())
+            compose.onNodeWithContentDescription("Selection list").assertDoesNotExist()
+            bypassNormalization()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 1 } }
             show("Section")
             compose.onNodeWithText("Section").performScrollTo().performClick()
             val inSections = hasAnyAncestor(hasContentDescription("Section list"))
@@ -284,7 +306,8 @@ class StudioWorkflowTest {
             compose.onNode(inSections and hasText("Introduction")).performClick()
             compose.onNodeWithText("Selection").performScrollTo().performClick()
             newRange()
-            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 2 } }
+            bypassNormalization()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 2 } }
             val firstRange = "${clock(5 * second, true)}–${clock(6 * second, true)}"
             val first = compose.onNode(hasAnyAncestor(hasContentDescription("Selection list")) and hasText(firstRange))
             first.performScrollTo().performClick()
@@ -295,7 +318,7 @@ class StudioWorkflowTest {
             first.assertIsSelected()
             compose.onNodeWithContentDescription("Delete selection $firstRange").performScrollTo().performClick()
             compose.onNodeWithText("Delete").performClick()
-            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 1 } }
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 1 } }
             first.assertDoesNotExist()
             compose.onNodeWithText("Section").performScrollTo().performClick()
             compose.onNodeWithContentDescription("Delete Section 2").performScrollTo().performClick()
@@ -306,6 +329,7 @@ class StudioWorkflowTest {
             compose.onNodeWithText("One MP3 per section").assertExists()
         } finally {
             runBlocking { model.repository.deleteProject(book.id) }
+            audio.delete()
         }
     }
 

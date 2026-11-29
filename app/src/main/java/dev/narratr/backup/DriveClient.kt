@@ -29,11 +29,16 @@ internal data class DriveFile(
     val trashed: Boolean,
 )
 
-internal data class DriveAccount(val permissionId: String, val email: String?)
+internal const val DEFAULT_FOLDER_OWNER = "narratrDefaultFor"
+
+internal data class DriveAccount(val id: String, val email: String?)
 
 internal class DriveHttpException(val status: Int, private val response: String) : IOException(
     when (status) {
-        403, 404 -> "Google Drive could not access the selected folder or a backup file."
+        403 -> if ("accessNotConfigured" in response || "SERVICE_DISABLED" in response) {
+            "The Google Drive API is disabled for this build’s Google Cloud project."
+        } else "Google Drive could not access the selected folder or a backup file."
+        404 -> "Google Drive could not find the selected folder or backup file."
         else -> "Google Drive returned an error ($status)."
     },
 ) {
@@ -53,7 +58,8 @@ internal class DriveClient(
 
     suspend fun account(): DriveAccount {
         val user = json(url(DRIVE, "about", "fields" to "user(permissionId,emailAddress)")).getJSONObject("user")
-        return DriveAccount(user.getString("permissionId"), user.optString("emailAddress").ifBlank { null })
+        val email = if (user.isNull("emailAddress")) null else user.getString("emailAddress").takeIf { it.isNotBlank() }
+        return DriveAccount(user.getString("permissionId"), email)
     }
 
     suspend fun metadata(id: String): DriveFile? = request(
@@ -61,11 +67,12 @@ internal class DriveClient(
         accepted = setOf(200, 404),
     ) { connection, status -> if (status == 404) null else connection.readJson().toDriveFile() }
 
-    fun files(folder: String, vararg properties: Pair<String, String>): Flow<DriveFile> = flow {
+    fun files(folder: String?, vararg properties: Pair<String, String>): Flow<DriveFile> = flow {
         val filters = properties.joinToString("") { (key, value) ->
             " and appProperties has { key='${queryLiteral(key)}' and value='${queryLiteral(value)}' }"
         }
-        val query = "'${queryLiteral(folder)}' in parents and trashed=false$filters"
+        val parent = folder?.let { "'${queryLiteral(it)}' in parents and " }.orEmpty()
+        val query = "${parent}trashed=false$filters"
         var pageToken: String? = null
         do {
             val page = json(url(
@@ -82,6 +89,14 @@ internal class DriveClient(
     suspend fun generateId(): String = json(
         url(DRIVE, "files/generateIds", "count" to "1", "space" to "drive"),
     ).getJSONArray("ids").getString(0)
+
+    suspend fun createBackupFolder(id: String, accountId: String) {
+        val metadata = JSONObject().put("id", id).put("name", "Narratr Backups").put("mimeType", DRIVE_FOLDER_MIME)
+            .put("appProperties", JSONObject().put(DEFAULT_FOLDER_OWNER, accountId))
+        request(url(DRIVE, "files", "fields" to "id"), method = "POST",
+            headers = mapOf("Content-Type" to "application/json; charset=UTF-8"),
+            payload = metadata.toString().encodeToByteArray(), accepted = setOf(200, 201, 409)) { _, _ -> }
+    }
 
     // A reserved ID makes retries idempotent if Drive commits a file before we see the response.
     suspend fun startUpload(

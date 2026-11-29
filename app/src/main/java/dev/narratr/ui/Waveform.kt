@@ -218,7 +218,7 @@ internal fun Waveform(
 
     val flagMeasurer = rememberTextMeasurer()
     val bands = remember(layout, book.timeline.effects, book.timeline.sections, book.timeline.cleanup,
-        book.timeline.savedSelections, book.timeline.selectionMarkers) {
+        book.timeline.effectSelections, book.timeline.selectionMarkers) {
         book.timeline.selectionEffectBands(layout)
     }
     val visibleBands = remember(bands, window) { bands.filter { it.start < window.end && it.end > window.start } }

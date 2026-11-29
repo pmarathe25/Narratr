@@ -139,7 +139,8 @@ data class TimelineState(
     val listeningPosition: SourcePosition? = null,
     val normalizationLufs: Double? = -19.0,
     val effects: List<AudioEffect>? = null,
-    val savedSelections: List<EffectScope> = emptyList(),
+    // A selection joins the project when a passage effect is edited.
+    val effectSelections: List<EffectScope> = emptyList(),
     val selectionMarkers: List<SelectionMarker> = emptyList(),
     val takePlacements: Map<String, TakePlacement> = emptyMap(),
 ) {

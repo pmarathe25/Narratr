@@ -14,8 +14,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.platform.app.InstrumentationRegistry
-import dev.narratr.data.TimelineLayout
-import dev.narratr.data.passage
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.performTouchInput
 import dev.narratr.data.ORIGINAL_TAKE_VERSION
 import dev.narratr.data.takeRegions
 import dev.narratr.data.PcmChunk
@@ -31,6 +31,7 @@ import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
@@ -68,13 +69,20 @@ class RetakeRecoveryTest {
         val book = runBlocking { model.repository.createProject("Full book cut", take) }
         fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
         try {
-            runBlocking { model.repository.saveSelection(book.id, TimelineLayout(book.timeline.spans).passage(0, frames)) }
             model.open(book.id)
             compose.setContent { NarratrApp(model) }
             val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
             compose.waitUntil(15_000) { runCatching { compose.onNodeWithContentDescription("Mark new section").fetchSemanticsNode() }.isSuccess }
-            list.performScrollToNode(hasText("Selection"))
-            compose.onNodeWithText("Selection").performScrollTo().performClick()
+            list.performScrollToNode(hasContentDescription("Timeline ruler"))
+            compose.onNodeWithContentDescription("Timeline ruler").performTouchInput {
+                down(Offset(0f, centerY))
+                moveTo(Offset(width.toFloat(), centerY))
+                up()
+            }
+            compose.onNodeWithText("Play selection").assertExists()
+            assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
+            assertEquals(book.undo.size, snapshot().undo.size)
+            list.performScrollToNode(hasText("Cut"))
             compose.onNodeWithText("Cut").performScrollTo().performClick()
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
             val restore = compose.onNodeWithContentDescription("Use Original")
@@ -93,6 +101,7 @@ class RetakeRecoveryTest {
             useVersion("Cut")
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
             assertEquals(listOf(take), snapshot().takes)
+            assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
         } finally {
             runBlocking { model.repository.deleteProject(book.id) }
             audio.delete()

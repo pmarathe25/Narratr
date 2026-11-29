@@ -138,6 +138,11 @@ internal fun driveErrorMessage(error: Exception): String = when (error) {
     is DriveAuthorizationRequired, is DriveSelectionChanged, is DriveBackupDataException, is DriveHttpException ->
         error.message ?: "Google Drive is unavailable."
     is IOException -> "Could not connect to Drive or write the backup. Check your connection and available storage."
-    is ApiException -> "Google Drive authorization failed. Check Google Play services and try choosing the folder again."
+    is ApiException -> when (error.statusCode) {
+        CommonStatusCodes.DEVELOPER_ERROR -> "Google OAuth is not configured for this app’s package and signing certificate (code 10)."
+        CommonStatusCodes.API_NOT_CONNECTED -> "Google Play services is unavailable. Check that it is installed and up to date."
+        CommonStatusCodes.NETWORK_ERROR, CommonStatusCodes.TIMEOUT -> "Could not reach Google. Check your connection and try again."
+        else -> "Google Play services could not authorize Drive (code ${error.statusCode})."
+    }
     else -> "Narratr could not complete the Drive operation."
 }

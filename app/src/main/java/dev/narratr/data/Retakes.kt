@@ -164,10 +164,10 @@ internal fun ProjectSnapshot.assembleTake(regionId: String, versionId: String, r
     // is inserted here, move those edits directly from the last audible recording to it.
     val rack = timeline.effects ?: timeline.effectRack().takeIf { rules -> rules.any { it.scope.passage.isNotEmpty() } }
     val markers = timeline.withMarkerIdentities().selectionMarkers
-    val scopes = (rack.orEmpty().map { it.scope } + timeline.savedSelections + markers.map { it.scope }).distinct()
+    val scopes = (rack.orEmpty().map { it.scope } + timeline.effectSelections + markers.map { it.scope }).distinct()
         .associateWith { mapper?.remap(it) ?: it }
     val remapped = timeline.copy(effects = rack?.map { it.copy(scope = scopes.getValue(it.scope)) },
-        savedSelections = timeline.savedSelections.map { scopes.getValue(it) }.distinct(),
+        effectSelections = timeline.effectSelections.map { scopes.getValue(it) }.distinct(),
         selectionMarkers = markers.map { it.copy(scope = scopes.getValue(it.scope)) })
     val length = target.spans.sumOf { it.frameCount }
     val joins = if (point) insertionJoins(placement.start, target, length) else target.joins
