@@ -205,15 +205,17 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
     private val byTake by lazy(LazyThreadSafetyMode.NONE) { placed.groupBy { it.span.takeId } }
     val duration: Long = placed.lastOrNull()?.end ?: 0L
 
-    private fun containing(frame: Long): PlacedSpan? {
+    private fun firstEndingAfter(frame: Long): Int {
         var low = 0
         var high = placed.size
         while (low < high) {
             val middle = low + (high - low) / 2
             if (frame < placed[middle].end) high = middle else low = middle + 1
         }
-        return placed.getOrNull(low) ?: placed.lastOrNull()
+        return low
     }
+
+    private fun containing(frame: Long): PlacedSpan? = placed.getOrNull(firstEndingAfter(frame)) ?: placed.lastOrNull()
 
     fun anchorAt(frame: Long): SourcePosition? {
         val position = containing(frame) ?: return null
@@ -247,25 +249,36 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
         return position.start + position.span.outputOffset(position.span.sourceAt(frame - position.start))
     }
 
-    fun intersecting(start: Long, end: Long): List<PlacedSpan> =
-        placed.filter { it.start < end && it.end > start && it.start < it.end }
-
-    fun splitAt(vararg cuts: Long): List<PlacedSpan> = buildList {
-        for (position in placed) {
-            val span = position.span
-            val sourceCuts = cuts.filter { it > position.start && it < position.end }
-                .map { span.sourceAt(it - position.start) }
-            if (sourceCuts.isEmpty()) {
-                add(position)
-                continue
+    fun intersecting(start: Long, end: Long): List<PlacedSpan> {
+        if (start >= end) return emptyList()
+        return buildList {
+            for (index in firstEndingAfter(start) until placed.size) {
+                val position = placed[index]
+                if (position.start >= end) break
+                if (position.start < position.end) add(position)
             }
-            val boundaries = (listOf(span.sourceStart) + sourceCuts + span.sourceEnd).distinct()
-            for ((start, end) in boundaries.zipWithNext()) {
-                add(PlacedSpan(
-                    span.copy(sourceStart = start, sourceEnd = end),
-                    position.start + span.outputOffset(start),
-                    position.start + span.outputOffset(end),
-                ))
+        }
+    }
+
+    fun splitAt(vararg cuts: Long): List<PlacedSpan> {
+        if (cuts.isEmpty()) return placed
+        val ordered = cuts.sortedArray()
+        var index = 0
+        return buildList {
+            for (position in placed) {
+                while (index < ordered.size && ordered[index] <= position.start) index++
+                val span = position.span
+                var start = span.sourceStart
+                while (index < ordered.size && ordered[index] < position.end) {
+                    val end = span.sourceAt(ordered[index++] - position.start)
+                    if (end > start && end < span.sourceEnd) {
+                        add(PlacedSpan(span.copy(sourceStart = start, sourceEnd = end),
+                            position.start + span.outputOffset(start), position.start + span.outputOffset(end)))
+                        start = end
+                    }
+                }
+                add(if (start == span.sourceStart) position else PlacedSpan(span.copy(sourceStart = start),
+                    position.start + span.outputOffset(start), position.end))
             }
         }
     }

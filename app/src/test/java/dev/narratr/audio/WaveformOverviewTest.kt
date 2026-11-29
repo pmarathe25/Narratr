@@ -68,4 +68,26 @@ class WaveformOverviewTest {
         assertTrue(peaks.dropLast(1).all { it == 0f })
         assertSame(peaks, cache.load(book, key))
     }
+
+    @Test fun overviewShowsShortEditsBetweenSamplingPoints() {
+        val duration = 480L * 60 * SAMPLE_RATE
+        val insertedAt = duration / 2 + 100
+        val layout = TimelineLayout(listOf(
+            TimelineSpan("silence", 0, insertedAt),
+            TimelineSpan("retake", 0, 2),
+            TimelineSpan("silence", insertedAt, duration - 2),
+        ))
+        var retakeReads = 0
+        val peaks = sampleOverviewPeaks(layout, 0, duration, 60, {}) { take, frame, buffer, count ->
+            if (take == "retake") {
+                retakeReads++
+                assertEquals(0L, frame)
+                assertEquals(2, count)
+            }
+            buffer.fill(if (take == "retake") 16384 else 0, 0, count)
+        }
+        assertEquals(1, retakeReads)
+        assertEquals(.5f, peaks[30], 0f)
+        assertEquals(1, peaks.count { it > 0f })
+    }
 }

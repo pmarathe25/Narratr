@@ -74,6 +74,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     var backups by remember(folder) { mutableStateOf(emptyList<DriveBackupEntry>()) }
     var refresh by remember { mutableStateOf(0) }
     var loadingBackups by remember { mutableStateOf(false) }
+    var listError by remember(folder) { mutableStateOf<String?>(null) }
     var accountName by rememberSaveable { mutableStateOf(store.pickerAccount()) }
     var destination by rememberSaveable { mutableStateOf(DriveDestination.Custom) }
     var expectedAccount by rememberSaveable { mutableStateOf<String?>(null) }
@@ -91,6 +92,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     val workError = if (running == null) {
         workInfo.maxByOrNull { it.outputData.getLong(FINISHED_AT, 0) }?.outputData?.getString(ERROR)
     } else null
+    val visibleError = error ?: listError ?: workError
 
     LaunchedEffect(folder, refresh, succeeded) {
         val selected = folder ?: return@LaunchedEffect
@@ -98,11 +100,12 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         try {
             backups = store.list(selected)
             needsAuthorization = false
+            listError = null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             needsAuthorization = failure is DriveAuthorizationRequired
-            error = driveErrorMessage(failure)
+            listError = driveErrorMessage(failure)
         } finally {
             loadingBackups = false
         }
@@ -246,7 +249,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                                 Text(shownAccount, style = MaterialTheme.typography.bodySmall)
                             }
                             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (selected == null || !store.isDefault(selected) || error != null || workError != null) {
+                                if (selected == null || !store.isDefault(selected) || visibleError != null) {
                                     Button(onClick = { connect(DriveDestination.Default) }, enabled = closeEnabled) {
                                         Text("Use Narratr Backups")
                                     }
@@ -288,13 +291,13 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                             } else if (queued) {
                                 Text("Backup queued", style = MaterialTheme.typography.bodySmall)
                             }
-                            (error ?: workError)?.let {
+                            visibleError?.let {
                                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                             }
                             if (selected != null) {
                                 HorizontalDivider()
                                 Text("Restore a backup", style = MaterialTheme.typography.titleMedium)
-                                if (backups.isEmpty() && !loadingBackups && error == null) {
+                                if (backups.isEmpty() && !loadingBackups && error == null && listError == null) {
                                     Text("No completed backups in this folder.", style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
@@ -332,7 +335,11 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     if (selected != null) {
-                        TextButton(enabled = closeEnabled && !loadingBackups, onClick = { error = null; refresh++ }) {
+                        TextButton(enabled = closeEnabled && !loadingBackups, onClick = {
+                            error = null
+                            listError = null
+                            refresh++
+                        }) {
                             Text("Refresh")
                         }
                     }

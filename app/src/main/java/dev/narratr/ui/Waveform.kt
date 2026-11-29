@@ -357,7 +357,7 @@ internal fun Waveform(
                         if (live != null && inTake) {
                             val first = ((left - capture.startFrame).coerceAtLeast(0) / PEAK_FRAMES).toInt()
                             val last = minOf(live.size.toLong(), (right - capture.startFrame + PEAK_FRAMES - 1) / PEAK_FRAMES).toInt()
-                            for (i in first until last) level = maxOf(level, live[i])
+                            level = maxOf(level, live.peakIn(first, last))
                         }
                         if (!hasSaved && (!inTake || live == null)) continue
                         val height = (sqrt(level) * mid * .84f).coerceAtLeast(1.dp.toPx())

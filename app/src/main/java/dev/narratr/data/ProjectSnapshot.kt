@@ -1,6 +1,5 @@
 package dev.narratr.data
 
-import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -81,17 +80,11 @@ data class TimelineSpan(
         if (divisor == RATE_SCALE) return sourceStart + frame
         if (frame == 0L) return sourceStart
         if (frame == frameCount) return sourceEnd
-        var left = sourceStart
-        var right = sourceEnd
-        while (left < right) {
-            val middle = left + (right - left) / 2
-            if (outputOffset(middle) < frame) left = middle + 1 else right = middle
-        }
-        return if (left > sourceStart && abs(outputOffset(left - 1) - frame) < abs(outputOffset(left) - frame)) {
-            left - 1
-        } else {
-            left
-        }
+        // Invert the rounded offset, splitting the product to keep long recordings within Long range.
+        val previous = frame - 1
+        val remainder = (previous % RATE_SCALE + 1) * divisor - phase
+        val source = sourceStart + previous / RATE_SCALE * divisor + (remainder + RATE_SCALE - 1) / RATE_SCALE
+        return if (frame - outputOffset(source - 1) < outputOffset(source) - frame) source - 1 else source
     }
 }
 

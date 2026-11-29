@@ -8,18 +8,35 @@ private const val PAGE_SIZE = 256
 
 /** Completed pages are immutable and shared across snapshots, even on long takes. */
 class LivePeaks internal constructor(
-    private val pages: List<FloatArray>,
+    private val pages: List<PeakPage>,
     private val tail: FloatArray,
 ) {
     internal val size = pages.size * PAGE_SIZE + tail.size
 
     internal operator fun get(index: Int): Float =
-        if (index / PAGE_SIZE < pages.size) pages[index / PAGE_SIZE][index % PAGE_SIZE]
+        if (index / PAGE_SIZE < pages.size) pages[index / PAGE_SIZE].bins[index % PAGE_SIZE]
         else tail[index % PAGE_SIZE]
+
+    internal fun peakIn(first: Int, end: Int): Float {
+        var index = first
+        var peak = 0f
+        while (index < end && index % PAGE_SIZE != 0) peak = maxOf(peak, this[index++])
+        val completeEnd = minOf(end, pages.size * PAGE_SIZE)
+        while (completeEnd - index >= PAGE_SIZE) {
+            peak = maxOf(peak, pages[index / PAGE_SIZE].peak)
+            index += PAGE_SIZE
+        }
+        while (index < end) peak = maxOf(peak, this[index++])
+        return peak
+    }
+}
+
+internal class PeakPage(val bins: FloatArray) {
+    val peak = bins.max()
 }
 
 internal class CapturePeaks {
-    private var pages = emptyList<FloatArray>()
+    private var pages = emptyList<PeakPage>()
     private var page = FloatArray(PAGE_SIZE)
     private var bins = 0
     private var frames = 0
@@ -33,7 +50,7 @@ internal class CapturePeaks {
                 peak = 0
                 frames = 0
                 if (bins == PAGE_SIZE) {
-                    pages = pages + listOf(page)
+                    pages = pages + PeakPage(page)
                     page = FloatArray(PAGE_SIZE)
                     bins = 0
                 }

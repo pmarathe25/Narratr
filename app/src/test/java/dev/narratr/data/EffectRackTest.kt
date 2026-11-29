@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EffectRackTest {
+    @Test fun passageExtentsCountOverlappingSourceRangesOnlyOnce() {
+        val layout = TimelineLayout(listOf(TimelineSpan("voice", 0, 100)))
+        val scope = EffectScope(passage = listOf(
+            SourceRange("voice", 20, 60),
+            SourceRange("voice", 10, 30),
+            SourceRange("voice", 40, 50),
+            SourceRange("voice", 80, 90),
+        ))
+        assertEquals(listOf(FrameInterval(10, 60), FrameInterval(80, 90)), layout.intervals(scope, emptyList()))
+        assertTrue(layout.intervals(EffectScope("deleted"), listOf(Section("intro", "Intro", 0))).isEmpty())
+    }
+
     @Test fun onlyCommittedPassageEffectsCreateSelectionMarkersAndUndoEntries() {
         val baseline = TimelineState(spans = listOf(TimelineSpan("voice", 0, 100)), effects = emptyList())
         val bookGain = AudioEffect(EffectKind.GAIN, EffectScope(), -2.0)

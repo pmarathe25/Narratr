@@ -108,11 +108,13 @@ internal data class FrameInterval(val start: Long, val end: Long)
 internal fun TimelineLayout.intervals(scope: EffectScope, sections: List<Section>): List<FrameInterval> {
     if (scope.passage.isEmpty()) {
         val index = sections.indexOfFirst { it.id == scope.sectionId }
+        if (scope.sectionId != null && index < 0) return emptyList()
         val from = sections.getOrNull(index)?.frame ?: 0L
         val until = if (scope.sectionId == null) duration else sections.getOrNull(index + 1)?.frame ?: duration
         return if (from < until) listOf(FrameInterval(from, until)) else emptyList()
     }
-    val byTake = scope.passage.groupBy { it.takeId }
+    // Retiming or switching to a shorter take can make source ranges share output frames.
+    val byTake = scope.passage.groupBy { it.takeId }.mapValues { (_, ranges) -> ranges.sortedBy { it.from } }
     return buildList {
         for (piece in intersecting(0, duration)) {
             for (part in byTake[piece.span.takeId].orEmpty()) {
@@ -122,8 +124,10 @@ internal fun TimelineLayout.intervals(scope: EffectScope, sections: List<Section
                 val start = piece.start + piece.span.outputOffset(from)
                 val end = piece.start + piece.span.outputOffset(until)
                 if (start >= end) continue
-                if (lastOrNull()?.end == start) this[lastIndex] = last().copy(end = end)
-                else add(FrameInterval(start, end))
+                val previous = lastOrNull()
+                if (previous != null && start <= previous.end) {
+                    if (end > previous.end) this[lastIndex] = previous.copy(end = end)
+                } else add(FrameInterval(start, end))
             }
         }
     }

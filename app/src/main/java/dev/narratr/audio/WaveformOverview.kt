@@ -26,27 +26,32 @@ internal fun sampleOverviewPeaks(
     fun boundary(slice: Int) = start + whole * slice + remainder * slice / sliceCount
     val buffer = ShortArray(FRAMES_PER_SLICE)
     var index = 0
-    var gain = 10.0.pow(spans.first().span.gainDb / 20).toFloat()
+    fun gainAt(index: Int) = 10.0.pow(spans[index].span.gainDb / 20).toFloat()
+    var gain = gainAt(index)
     for (slice in 0 until sliceCount) {
-        checkActive()
         val left = boundary(slice)
         val right = boundary(slice + 1)
         if (left == right) continue
-        val middle = left + (right - left) / 2
-        while (spans[index].end <= middle) {
-            index++
-            gain = 10.0.pow(spans[index].span.gainDb / 20).toFloat()
-        }
-        val placed = spans[index]
-        val span = placed.span
-        val frames = minOf(FRAMES_PER_SLICE.toLong(), span.sourceEnd - span.sourceStart).toInt()
-        val center = span.sourceAt(middle - placed.start)
-        val from = (center - frames / 2).coerceIn(span.sourceStart, span.sourceEnd - frames)
-        read(span.takeId, from, buffer, frames)
-        var peak = 0
-        for (sample in 0 until frames) peak = maxOf(peak, abs(buffer[sample].toInt()))
         val column = slice / SLICES_PER_COLUMN
-        peaks[column] = maxOf(peaks[column], (gain * peak / 32768f).coerceAtMost(1f))
+        while (index < spans.size && spans[index].start < right) {
+            checkActive()
+            val placed = spans[index]
+            val span = placed.span
+            // Sample both sides of an edit boundary so a short audible clip has a peak of its own.
+            val overlapStart = maxOf(left, placed.start)
+            val overlapEnd = minOf(right, placed.end)
+            val middle = overlapStart + (overlapEnd - overlapStart) / 2
+            val frames = minOf(FRAMES_PER_SLICE.toLong(), span.sourceEnd - span.sourceStart).toInt()
+            val center = span.sourceAt(middle - placed.start)
+            val from = (center - frames / 2).coerceIn(span.sourceStart, span.sourceEnd - frames)
+            read(span.takeId, from, buffer, frames)
+            var peak = 0
+            for (sample in 0 until frames) peak = maxOf(peak, abs(buffer[sample].toInt()))
+            peaks[column] = maxOf(peaks[column], (gain * peak / 32768f).coerceAtMost(1f))
+            if (placed.end > right) break
+            index++
+            if (index < spans.size) gain = gainAt(index)
+        }
     }
     return peaks
 }

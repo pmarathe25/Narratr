@@ -16,6 +16,8 @@ import dev.narratr.data.TimelineJoin
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import dev.narratr.data.changeEffect
+import dev.narratr.data.effectRack
+import dev.narratr.data.resolveRack
 import dev.narratr.data.keepVersion
 import dev.narratr.data.cutTake
 import dev.narratr.data.prepareTake
@@ -253,6 +255,27 @@ class AudioRendererTest {
         val expected = first + second
         assertArrayEquals(expected, rendered(renderer, book))
         assertArrayEquals(expected.copyOfRange(3, expected.size - 5), rendered(renderer, book, 3, take.frameCount - 5))
+    }
+
+    @Test
+    fun crossfadeKeepsTheCleanupOfEachLegacySection() {
+        val root = temporary.root
+        val before = source(root, "before", SAMPLE_RATE * 2) { 8_000 }
+        val after = source(root, "after", SAMPLE_RATE * 2) { 16_000 }
+        val join = SAMPLE_RATE.toLong()
+        val state = TimelineState(
+            spans = listOf(TimelineSpan(before.id, 0, join), TimelineSpan(after.id, join, join * 2)),
+            sections = listOf(Section("intro", "Intro", 0), Section("second", "Second", join, CleanupSettings(rumbleHz = 80.0))),
+            joins = listOf(TimelineJoin(join, 480)),
+        )
+        val book = ProjectSnapshot("book", "Legacy", listOf(before, after), state)
+        val modern = book.copy(timeline = state.copy(effects = state.effectRack()).resolveRack())
+        val renderer = AudioRenderer(root)
+        val start = join - 520
+        val end = join + 520
+        val expected = rendered(renderer, modern, start, end)
+        assertArrayEquals(expected, rendered(renderer, book, start, end))
+        assertArrayEquals(expected.copyOfRange(480, 640), rendered(renderer, book, start + 480, start + 640))
     }
 
     @Test

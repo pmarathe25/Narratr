@@ -392,11 +392,10 @@ class StudioWorkflowTest {
         try {
             model.open(book.id)
             compose.setContent { NarratrApp(model) }
-            val addEffect = compose.onNodeWithText("Add effect")
-            compose.waitUntil(15_000) { runCatching { addEffect.fetchSemanticsNode() }.isSuccess }
             val list = compose.onNode(hasScrollToIndexAction())
+            compose.waitUntil(15_000) { runCatching { list.fetchSemanticsNode() }.isSuccess }
             list.performScrollToNode(hasText("Add effect"))
-            addEffect.performScrollTo().assertIsDisplayed().performClick()
+            compose.onNodeWithText("Add effect").performScrollTo().assertIsDisplayed().performClick()
             compose.onNodeWithText("Graphic EQ").performClick()
             compose.onNodeWithContentDescription("3 kHz").performSemanticsAction(SemanticsActions.SetProgress) { it(4f) }
             compose.onNodeWithText("Add").performClick()

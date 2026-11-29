@@ -4,6 +4,8 @@ import dev.narratr.data.SourceTake
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 internal const val AUDIO_BLOCK = 4096
 
@@ -12,6 +14,7 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
     private val root = filesDir.canonicalFile.toPath()
     private val takesById = takes.associate { it.id to TakeLayout(it) }
     private val bytes = ByteArray(AUDIO_BLOCK * 2)
+    private val shorts = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     private var openPath: String? = null
     private var openFile: RandomAccessFile? = null
 
@@ -36,10 +39,8 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
                 if (relativeOffset != byteOffset) file.seek(byteOffset)
                 file.readFully(bytes, 0, frames * 2)
                 relativeOffset = byteOffset + frames * 2L
-                for (i in 0 until frames) {
-                    target[offset + i] =
-                        ((bytes[2 * i].toInt() and 0xff) or (bytes[2 * i + 1].toInt() shl 8)).toShort()
-                }
+                shorts.position(0)
+                shorts.get(target, offset, frames)
                 position += frames
                 offset += frames
             }

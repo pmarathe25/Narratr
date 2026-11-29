@@ -8,6 +8,47 @@ import org.junit.Test
 
 class TimelineEditorTest {
     @Test
+    fun tempoFrameLookupPreservesRoundingAndHandlesLongOffsets() {
+        val random = kotlin.random.Random(172)
+        val ranges = listOf(0L to 2_000L, 19L to 20_000L, 97L to Long.MAX_VALUE / 3,
+            Long.MAX_VALUE - 10_000L to Long.MAX_VALUE)
+        for (rate in listOf(.5, .7, .999999, 1.0, 1.000001, 1.25, 1.999999, 2.0)) {
+            for ((from, to) in ranges) {
+                val span = TimelineSpan("voice", from, to, rate)
+                repeat(1_000) {
+                    val frame = random.nextLong(1, span.frameCount)
+                    var first = from
+                    var last = to
+                    while (first < last) {
+                        val middle = first + (last - first) / 2
+                        if (span.outputOffset(middle) < frame) first = middle + 1 else last = middle
+                    }
+                    val prior = first - 1
+                    val expected = if (frame - span.outputOffset(prior) < span.outputOffset(first) - frame) prior else first
+                    assertEquals(expected, span.sourceAt(frame))
+                }
+                assertEquals(from, span.sourceAt(-1))
+                assertEquals(to, span.sourceAt(Long.MAX_VALUE))
+            }
+        }
+    }
+
+    @Test
+    fun windowLookupsSkipEmptySpansAndCutsStayInTimelineOrder() {
+        val first = TimelineSpan("first", 0, 10)
+        val empty = TimelineSpan("subframe", 1, 2, rate = 2.0)
+        val last = TimelineSpan("last", 0, 10)
+        val layout = TimelineLayout(listOf(first, empty, last))
+
+        assertEquals(0L, empty.frameCount)
+        assertEquals(listOf(first, last), layout.intersecting(9L, 11L).map { it.span })
+        assertEquals(listOf(last), layout.intersecting(10L, 20L).map { it.span })
+        assertTrue(layout.intersecting(11L, 11L).isEmpty())
+        assertEquals(listOf(0L, 2L, 6L, 10L, 10L, 16L),
+            layout.splitAt(16, 6, 6, 2, 10, 20, 0).map { it.start })
+    }
+
+    @Test
     fun restoreValidatesMarkerKeysAndOrderingAcrossUndoAndPendingSections() {
         val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 100)))
         val opening = Section("intro", "Introduction", 0)
