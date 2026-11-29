@@ -68,8 +68,8 @@ class ProjectRepository internal constructor(
             takes = listOfNotNull(importedTake),
             timeline = TimelineState(
                 spans = listOfNotNull(importedTake?.let { TimelineSpan(it.id, 0, it.frameCount) }),
-                sections = listOf(Section(newId(), "Introduction", 0L)),
-                cleanup = CleanupSettings(automatic = true),
+                sections = listOf(Section(newId(), "Introduction", 0L, markerNumber = 1)),
+                cleanup = CleanupSettings(rumbleHz = 80.0, automatic = true),
             ),
         )
         cache(project, database.withTransaction { write(project) })
@@ -116,7 +116,7 @@ class ProjectRepository internal constructor(
 
     suspend fun restoreProject(snapshot: ProjectSnapshot, title: String = snapshot.title): ProjectSnapshot {
         validateSnapshot(snapshot)
-        var restored = snapshot.copy(id = newId(), title = label(title))
+        var restored = snapshot.recoverTakeGroups().restoreEffectInheritance().copy(id = newId(), title = label(title))
         for (take in restored.takes.filterNot { it.finished }) {
             restored = restored.finish(take.id, interrupted = true)
         }
@@ -158,12 +158,15 @@ class ProjectRepository internal constructor(
         return project
     }
 
-    suspend fun addSection(id: String, title: String, frame: Long? = null): ProjectSnapshot =
+    suspend fun addSection(id: String, title: String? = null, frame: Long? = null): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             val state = project.timeline
             val position = frame ?: state.durationFrames
             require(position in 0L..state.durationFrames) { "Section lies outside the timeline" }
-            val section = Section(newId(), label(title), position)
+            if (title == null && state.sections.any { it.frame == position }) return@mutate project
+            val name = title?.let(::label) ?: generateSequence(state.sections.size + 1) { it + 1 }
+                .map { "Section $it" }.first { candidate -> state.sections.none { it.title == candidate } }
+            val section = Section(newId(), name, position)
             project.withEdit(state.withSection(section, TimelineLayout(state.spans).anchorAt(position)).resolveRack())
         }
 
@@ -179,7 +182,7 @@ class ProjectRepository internal constructor(
             val state = project.timeline
             require(state.sections.firstOrNull()?.id != sectionId) { "The first section starts at zero" }
             project.withEdit(state.copy(
-                sections = state.sections.filterNot { it.id == sectionId },
+                sections = state.sections.numberedSections().filterNot { it.id == sectionId },
                 sectionPositions = state.sectionPositions - sectionId,
                 effects = state.effects?.filterNot { it.scope.sectionId == sectionId },
             ).resolveRack())
@@ -191,7 +194,28 @@ class ProjectRepository internal constructor(
         }
 
     suspend fun setNormalization(id: String, targetLufs: Double?): ProjectSnapshot =
-        mutate(id, backup = true) { it.withEdit(it.timeline.copy(normalizationLufs = targetLufs)) }
+        mutate(id, backup = true) { it.withEdit(it.timeline.withNormalization(targetLufs)) }
+
+    internal suspend fun saveSelection(id: String, scope: EffectScope): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            require(scope.passage.isNotEmpty())
+            val timeline = project.timeline.withMarkerIdentities()
+            if (scope in timeline.savedSelections) project
+            else project.withEdit(timeline.copy(savedSelections = timeline.savedSelections + scope).withMarkerIdentities())
+        }
+
+    internal suspend fun removeSelection(id: String, scope: EffectScope): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            require(scope.passage.isNotEmpty())
+            project.requireIdleRecording()
+            val timeline = project.timeline.withMarkerIdentities()
+            val remaining = timeline.copy(savedSelections = timeline.savedSelections - scope)
+            val rack = timeline.effectRack()
+            val edited = if (rack.any { it.scope == scope }) {
+                remaining.copy(effects = rack.filterNot { it.scope == scope }).resolveRack()
+            } else remaining
+            project.withEdit(edited.withMarkerIdentities())
+        }
 
     internal suspend fun changeEffect(id: String, effect: AudioEffect, remove: Boolean = false): ProjectSnapshot =
         mutate(id, backup = true) { project ->
@@ -229,6 +253,38 @@ class ProjectRepository internal constructor(
             project.withEdit(TimelineEditor.remove(project.timeline, start, end).resolveRack())
         }
 
+    suspend fun prepareRetake(id: String, takeId: String, start: Long, end: Long): ProjectSnapshot =
+        mutate(id) { it.prepareTake(takeId, start, end) }
+
+    suspend fun keepRetake(id: String, start: Long, end: Long, takeId: String, gainDb: Double = 0.0,
+                           fadeFrames: Long = DEFAULT_FADE_FRAMES): ProjectSnapshot = mutate(id, backup = true) { project ->
+        project.storeRetake(start, end, takeId, gainDb, fadeFrames)
+    }
+
+    suspend fun selectTake(id: String, regionId: String, versionId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
+        project.requireIdleRecording()
+        project.withEdit(project.previewTake(regionId, versionId).book.timeline)
+    }
+
+    suspend fun setTakeFade(id: String, regionId: String, versionId: String, fadeFrames: Long): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            require(versionId != ORIGINAL_TAKE_VERSION && fadeFrames >= 0)
+            val group = project.takeGroups.first { it.id == regionId }
+            require(group.versions.any { it.id == versionId })
+            val region = project.takeRegions().firstOrNull { it.id == regionId && it.activeId == versionId }
+            val updated = project.copy(takeGroups = project.takeGroups.map { item ->
+                if (item.id != regionId) item else item.copy(versions = item.versions.map { version ->
+                    if (version.id == versionId) version.withEdgeFades(fadeFrames) else version
+                })
+            })
+            if (region == null) updated else {
+                val edges = setOf(region.start, region.end)
+                val joins = project.timeline.joins.filterNot { it.frame in edges } +
+                    edges.filter { it in 1 until project.durationFrames }.map { TimelineJoin(it, fadeFrames) }
+                updated.withEdit(project.timeline.copy(joins = joins.sortedBy { it.frame }))
+            }
+        }
+
     suspend fun applyRetake(
         id: String,
         start: Long,
@@ -238,16 +294,9 @@ class ProjectRepository internal constructor(
         fadeFrames: Long = DEFAULT_FADE_FRAMES,
     ): ProjectSnapshot = mutate(id, backup = true) { project ->
         project.requireIdleRecording()
-        val take = project.requireTake(takeId)
-        require(take.kind == TakeKind.RETAKE && take.finished && take.frameCount > 0L) {
-            "Finish recording the replacement before applying it"
-        }
-        require(project.revisions.none { state -> state.spans.any { it.takeId == takeId } }) {
-            "This replacement has already been used"
-        }
-        val replacement = TimelineSpan(takeId, 0L, take.frameCount, gainDb = gainDb,
-            matchGainDb = if (project.timeline.effects != null) gainDb else 0.0)
-        project.withEdit(TimelineEditor.retake(project.timeline, start, end, replacement, fadeFrames).resolveRack())
+        val stored = project.storeRetake(start, end, takeId, gainDb, fadeFrames)
+        val group = stored.takeGroups.first { group -> group.versions.any { it.id == takeId } }
+        stored.withEdit(stored.previewTake(group.id, takeId).book.timeline)
     }
 
     suspend fun setJoinFade(id: String, frame: Long, fadeFrames: Long): ProjectSnapshot =
@@ -306,6 +355,11 @@ class ProjectRepository internal constructor(
     suspend fun finishTake(projectId: String, takeId: String, interrupted: Boolean = false): ProjectSnapshot =
         mutate(projectId, backup = true, backupOnReplay = true) { it.finish(takeId, interrupted) }
 
+    suspend fun acknowledgeRecordingReview(projectId: String, takeId: String): ProjectSnapshot =
+        mutate(projectId) { project ->
+            if (project.pendingRecordingReview == takeId) project.copy(pendingRecordingReview = null) else project
+        }
+
     suspend fun commitTake(
         projectId: String,
         takeId: String,
@@ -342,10 +396,13 @@ class ProjectRepository internal constructor(
 
     suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id) { project ->
         if (project.takes.none { it.id == takeId }) return@mutate project
-        require(project.revisions.none { state -> state.spans.any { it.takeId == takeId } } &&
+        require(project.takeGroups.none { group -> group.versions.any { version -> version.spans.any { it.takeId == takeId } } } &&
+            project.revisions.none { state -> state.spans.any { it.takeId == takeId } } &&
             project.takes.none { it.roomToneTakeId == takeId }
         ) { "The take is still used by this project" }
-        project.copy(
+        val pending = project.pendingRetakes - takeId
+        val groups = project.takeGroups.filter { it.versions.size > 1 || it.id in pending.values }
+        project.withTakeGroups(groups, pending).copy(
             takes = project.takes.filterNot { it.id == takeId },
             pendingSections = project.pendingSections.filterNot { it.takeId == takeId },
         )
@@ -420,7 +477,7 @@ class ProjectRepository internal constructor(
                     return bytes.inputStream()
                 }
             }
-            json.decodeFromStream(ProjectSnapshot.serializer(), SequenceInputStream(parts))
+            json.decodeFromStream(ProjectSnapshot.serializer(), SequenceInputStream(parts)).recoverTakeGroups().restoreEffectInheritance()
         }
     }
 
@@ -516,12 +573,21 @@ private fun newId() = UUID.randomUUID().toString()
 private fun label(value: String): String = value.trim().also { require(it.isNotEmpty()) { "Enter a name" } }
 
 private fun TimelineState.withSection(section: Section, anchor: SourcePosition?): TimelineState = copy(
-    sections = (sections + section).sortedBy { it.frame },
+    sections = (sections.numberedSections() + section).numberedSections().sortedBy { it.frame },
     sectionPositions = if (anchor == null) sectionPositions else sectionPositions + (section.id to anchor),
 )
 
 private fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
     if (timeline == edited) this else copy(timeline = edited, undo = undo + timeline, redo = emptyList())
+
+private fun ProjectSnapshot.storeRetake(start: Long, end: Long, takeId: String, gainDb: Double, fadeFrames: Long): ProjectSnapshot {
+    val existing = takeGroups.firstOrNull { group -> group.versions.any { it.id == takeId } }
+    val prepared = if (existing != null || takeId in pendingRetakes) this else prepareTake(takeId, start, end)
+    val groupId = existing?.id ?: prepared.pendingRetakes.getValue(takeId)
+    val updated = prepared.keepVersion(takeId, groupId, gainDb, fadeFrames, levelMatched = true)
+    return if (existing != null && updated != this && takeRegions().any { it.id == groupId && it.activeId == takeId })
+        updated.withEdit(updated.assembleTake(groupId, takeId, refresh = true).book.timeline) else updated
+}
 
 private fun ProjectSnapshot.requireTake(takeId: String): SourceTake =
     requireNotNull(takes.firstOrNull { it.id == takeId }) { "Take does not exist" }
@@ -598,8 +664,18 @@ private fun ProjectSnapshot.publishSections(takeId: String): ProjectSnapshot {
 
 private fun ProjectSnapshot.finish(takeId: String, interrupted: Boolean): ProjectSnapshot {
     val take = requireTake(takeId)
-    return (if (take.finished) this else replaceTake(take.copy(finished = true, interrupted = interrupted)))
-        .publishSections(takeId)
+    if (take.finished) return publishSections(takeId)
+    val completed = replaceTake(take.copy(finished = true, interrupted = interrupted)).publishSections(takeId)
+    val groupId = completed.pendingRetakes[takeId]
+    if (groupId != null && take.kind == TakeKind.RETAKE && take.frameCount > 0L)
+        return completed.keepVersion(takeId, groupId, 0.0, DEFAULT_FADE_FRAMES, levelMatched = false)
+    if (interrupted || take.kind != TakeKind.RECORDING || take.frameCount == 0L) return completed
+    val anchor = SourcePosition(takeId, 0L)
+    val start = completed.timeline.spans.frameOf(anchor) ?: return completed
+    return completed.copy(
+        timeline = completed.timeline.copy(listeningFrame = start, listeningPosition = anchor),
+        pendingRecordingReview = takeId,
+    )
 }
 
 internal fun validateSnapshot(snapshot: ProjectSnapshot) {
@@ -613,6 +689,20 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         require(take.kind != TakeKind.ROOM_TONE && roomTone?.kind == TakeKind.ROOM_TONE) { "Invalid room-tone reference" }
     }
     val pendingIds = mutableSetOf<String>()
+    val groups = snapshot.takeGroups.associateBy { it.id }
+    require(groups.size == snapshot.takeGroups.size && snapshot.pendingRetakes.values.all { it in groups }) { "Invalid retake groups" }
+    for (group in snapshot.takeGroups) {
+        require(group.versions.firstOrNull()?.id == ORIGINAL_TAKE_VERSION &&
+            group.versions.map { it.id }.distinct().size == group.versions.size) { "Invalid take versions" }
+        for (version in group.versions) {
+            require(version.spans.isNotEmpty() && version.spans.all { span ->
+                val source = takeById[span.takeId]
+                source != null && source.kind != TakeKind.ROOM_TONE && span.sourceEnd <= source.frameCount
+            }) { "A take version has no source audio" }
+            val length = version.spans.sumOf { it.frameCount }
+            require(version.joins.all { it.frame in 0..length }) { "Invalid take version crossfade" }
+        }
+    }
     require(snapshot.pendingSections.all {
         takeById[it.takeId]?.kind == TakeKind.RECORDING && it.section.frame >= 0L &&
             it.section.id.isNotBlank() && pendingIds.add(it.section.id)
@@ -625,6 +715,10 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
             }
         }
         val duration = state.durationFrames
+        require(state.takePlacements.all { (key, placement) ->
+            placement.start >= 0 && placement.start < placement.end && placement.end <= duration &&
+                groups[key]?.versions?.any { it.id == placement.versionId } == true
+        }) { "Invalid take placement" }
         require(state.sections.firstOrNull()?.frame == 0L) { "Timeline has no opening section" }
         require(validMarkers(state.sections, duration, Section::id, Section::frame) &&
             state.sections.none { it.id in pendingIds }

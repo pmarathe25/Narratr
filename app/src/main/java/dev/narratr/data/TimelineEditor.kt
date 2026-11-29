@@ -7,16 +7,29 @@ object TimelineEditor {
     fun tempo(timeline: TimelineState, start: Long, end: Long, rate: Double): TimelineState {
         require(rate in 0.5..2.0) { "Tempo must be between 0.5× and 2.0×" }
         val newRate = (rate * 1_000_000).roundToLong() / 1_000_000.0
+        if (timeline.effects != null) {
+            requireRange(timeline, start, end)
+            val scope = TimelineLayout(timeline.spans).passage(start, end)
+            return timeline.changeEffect(AudioEffect(EffectKind.TEMPO, scope, newRate))
+        }
         return editSpans(timeline, start, end) { it.copy(rate = newRate, tempoEnabled = true) }
     }
 
-    fun setTempoEnabled(timeline: TimelineState, start: Long, end: Long, enabled: Boolean): TimelineState =
-        editSpans(timeline, start, end) { if (it.rate == 1.0) it else it.copy(tempoEnabled = enabled) }
+    fun setTempoEnabled(timeline: TimelineState, start: Long, end: Long, enabled: Boolean): TimelineState {
+        if (timeline.effects != null) return timeline.editRackRange(start, end, setOf(EffectKind.TEMPO)) { _, effect ->
+            effect?.takeIf { it.value != 1.0 }?.copy(enabled = enabled)
+        }
+        return editSpans(timeline, start, end) { if (it.rate == 1.0) it else it.copy(tempoEnabled = enabled) }
+    }
 
-    fun setCleanupEnabled(timeline: TimelineState, start: Long, end: Long, enabled: Boolean): TimelineState =
-        editSpans(timeline, start, end, remapTiming = false) {
+    fun setCleanupEnabled(timeline: TimelineState, start: Long, end: Long, enabled: Boolean): TimelineState {
+        if (timeline.effects != null) return timeline.editRackRange(start, end, setOf(EffectKind.NOISE, EffectKind.RUMBLE)) { _, effect ->
+            effect?.copy(enabled = enabled)
+        }
+        return editSpans(timeline, start, end, remapTiming = false) {
             it.copy(cleanupEnabled = if (enabled) null else false)
         }
+    }
 
     private fun editSpans(
         timeline: TimelineState,
@@ -57,6 +70,10 @@ object TimelineEditor {
         requireRange(timeline, start, end)
         require(adjustmentDb in -12.0..12.0) { "Choose a gain adjustment between −12 and +12 dB" }
         if (adjustmentDb == 0.0) return timeline
+        if (timeline.effects != null) return timeline.editRackRange(start, end, setOf(EffectKind.GAIN)) { kind, effect ->
+            val current = effect?.takeIf { it.enabled }?.value ?: 0.0
+            AudioEffect(kind, EffectScope(), current + adjustmentDb, gainBeforeMastering = effect?.gainBeforeMastering ?: true)
+        }
         val layout = TimelineLayout(timeline.spans)
         val from = layout.snapToSourceFrame(start)
         val to = layout.snapToSourceFrame(end)
@@ -77,14 +94,15 @@ object TimelineEditor {
     ): TimelineState {
         require(replacement.rate == 1.0) { "A retake starts at its recorded pace" }
         require(fadeFrames >= 0L) { "Invalid crossfade length" }
-        return splice(timeline, start, end, replacement, fadeFrames)
+        return replaceAudio(timeline, start, end, listOf(replacement),
+            listOf(TimelineJoin(0, fadeFrames), TimelineJoin(replacement.frameCount, fadeFrames)))
     }
 
     fun remove(timeline: TimelineState, start: Long, end: Long): TimelineState =
-        splice(timeline, start, end, replacement = null, fadeFrames = 0L)
+        replaceAudio(timeline, start, end, emptyList(), emptyList())
 
-    private fun splice(
-        timeline: TimelineState, start: Long, end: Long, replacement: TimelineSpan?, fadeFrames: Long,
+    internal fun replaceAudio(
+        timeline: TimelineState, start: Long, end: Long, replacement: List<TimelineSpan>, relativeJoins: List<TimelineJoin>,
     ): TimelineState {
         requireRange(timeline, start, end)
         val before = TimelineLayout(timeline.spans)
@@ -93,25 +111,24 @@ object TimelineEditor {
         require(cutStart < cutEnd) { "Select a range containing source audio" }
 
         val pieces = before.splitAt(cutStart, cutEnd)
-        val spans = pieces.filter { it.end <= cutStart }.map { it.span } +
-            listOfNotNull(replacement) + pieces.filter { it.start >= cutEnd }.map { it.span }
+        val spans = (pieces.filter { it.end <= cutStart }.map { it.span } +
+            replacement + pieces.filter { it.start >= cutEnd }.map { it.span }).coalesced()
         val after = TimelineLayout(spans)
-        val inserted = replacement?.frameCount ?: 0L
+        val inserted = replacement.sumOf { it.frameCount }
         val replacementEnd = Math.addExact(cutStart, inserted)
         val delta = replacementEnd - cutEnd
         val joins = timeline.joins
             .filter { it.frame < cutStart || it.frame > cutEnd }
             .map { if (it.frame > cutEnd) it.copy(frame = it.frame + delta) else it }
             .toMutableList()
-        if (replacement != null) {
-            if (cutStart > 0) joins += TimelineJoin(cutStart, fadeFrames)
-            if (replacementEnd < after.duration) joins += TimelineJoin(replacementEnd, fadeFrames)
-        }
+        joins += relativeJoins.map { it.copy(frame = cutStart + it.frame) }
 
-        return remap(timeline, before, after, joins) { frame, anchor ->
+        // Regions wholly inside the replaced audio return if that audio is restored by undo or take switching.
+        val retained = timeline.takePlacements.filterValues { it.start < cutStart || it.end > cutEnd }
+        return remap(timeline.copy(takePlacements = retained), before, after, joins) { frame, anchor ->
             when {
                 frame < cutStart -> LocatedFrame(frame, anchor)
-                frame == cutEnd && replacement == null -> LocatedFrame(cutStart, after.anchorAt(cutStart))
+                frame == cutEnd && replacement.isEmpty() -> LocatedFrame(cutStart, after.anchorAt(cutStart))
                 frame >= cutEnd -> LocatedFrame(frame + delta, anchor)
                 else -> {
                     val newFrame = cutStart + proportionalFrame(
@@ -127,7 +144,7 @@ object TimelineEditor {
         require(start >= 0L && start < end && end <= timeline.durationFrames) { "Invalid timeline range" }
     }
 
-    private fun proportionalFrame(value: Long, scale: Long, divisor: Long): Long {
+    internal fun proportionalFrame(value: Long, scale: Long, divisor: Long): Long {
         val denominator = BigInteger.valueOf(divisor)
         return BigInteger.valueOf(value).multiply(BigInteger.valueOf(scale))
             .add(denominator.shiftRight(1)).divide(denominator).toLong()
@@ -149,6 +166,13 @@ object TimelineEditor {
             }
         }.sortedBy { it.frame }
         val listening = map(state.listeningFrame, state.listeningPosition ?: before.anchorAt(state.listeningFrame))
+        val placements = buildMap {
+            for ((id, placement) in state.takePlacements) {
+                val from = map(placement.start, before.anchorAt(placement.start)).frame
+                val to = map(placement.end, before.anchorAt(placement.end)).frame
+                if (from < to) put(id, placement.copy(start = from, end = to))
+            }
+        }
         return state.copy(
             spans = after.spans,
             joins = joins.filter { it.frame in 1 until after.duration }.distinctBy { it.frame }.sortedBy { it.frame },
@@ -156,6 +180,7 @@ object TimelineEditor {
             listeningFrame = listening.frame,
             sectionPositions = sectionPositions,
             listeningPosition = listening.anchor,
+            takePlacements = placements,
         )
     }
 

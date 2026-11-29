@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -81,7 +80,6 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     } else null
 
     LaunchedEffect(folder, refresh, succeeded) {
-        if (projectId != null) return@LaunchedEffect
         val selected = folder ?: return@LaunchedEffect
         loadingBackups = true
         try {
@@ -127,120 +125,120 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
             }
         }
     }
+    fun chooseFolder() {
+        error = null
+        picking = true
+        scope.launch {
+            var waitingForPicker = false
+            try {
+                val result = authorization.pickFolder()
+                val pending = result.pendingIntent
+                if (pending != null) {
+                    picker.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                    waitingForPicker = true
+                } else {
+                    select(result)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = driveErrorMessage(failure)
+            } finally {
+                if (!waitingForPicker) picking = false
+            }
+        }
+    }
+
+    val dates = remember { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault()) }
     val closeEnabled = !picking && restoringId == null
     Dialog(onDismissRequest = { if (closeEnabled) onDismiss() }) {
         Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
             Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(if (projectId == null) "Drive backups" else "Back up audiobook",
+                Text("Drive backups",
                     style = MaterialTheme.typography.headlineSmall)
                 val selected = folder
-                if (selected != null) {
-                    Text(selected.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                } else if (projectId != null) {
-                    Text("Choose a Drive folder from Library options.", style = MaterialTheme.typography.bodyMedium)
-                }
-                if (picking || restoringId != null || loadingBackups) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-                val progress = running?.progress
-                if (progress != null) {
-                    val total = progress.getInt(TOTAL, 0)
-                    val complete = progress.getInt(COMPLETE, 0)
-                    if (total > 0) {
-                        LinearProgressIndicator(progress = { complete.toFloat() / total }, modifier = Modifier.fillMaxWidth())
-                        Text("Backing up audio · $complete of $total files", style = MaterialTheme.typography.bodySmall)
-                    } else {
-                        Text("Backing up to Drive…", style = MaterialTheme.typography.bodySmall)
-                    }
-                } else if (queued) {
-                    Text("Backup queued", style = MaterialTheme.typography.bodySmall)
-                }
-                (error ?: workError)?.let {
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-                }
-
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val choosing = {
-                        error = null
-                        picking = true
-                        scope.launch {
-                            var waitingForPicker = false
-                            try {
-                                val result = authorization.pickFolder()
-                                val pending = result.pendingIntent
-                                if (pending != null) {
-                                    picker.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                                    waitingForPicker = true
-                                } else {
-                                    select(result)
+                LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (selected != null) {
+                                Text(selected.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = ::chooseFolder, enabled = closeEnabled) {
+                                    Text(if (selected == null) "Choose Drive folder" else "Change folder")
                                 }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Exception) {
-                                error = driveErrorMessage(failure)
-                            } finally {
-                                if (!waitingForPicker) picking = false
-                            }
-                        }
-                        Unit
-                    }
-                    if (projectId == null) {
-                        Button(onClick = choosing, enabled = closeEnabled) {
-                            Text(if (selected == null) "Choose Drive folder" else "Change folder")
-                        }
-                    } else if (selected != null) {
-                        Button(enabled = closeEnabled && running == null && !queued, onClick = {
-                            error = null
-                            try {
-                                DriveBackup.enqueueManual(context, projectId)
-                            } catch (failure: Exception) {
-                                error = driveErrorMessage(failure)
-                            }
-                        }) { Text("Back up now") }
-                    }
-                }
-
-                if (projectId == null && selected != null) {
-                    HorizontalDivider()
-                    Text("Restore a backup", style = MaterialTheme.typography.titleMedium)
-                    if (backups.isEmpty() && !loadingBackups && error == null) {
-                        Text("No completed backups in this folder.", style = MaterialTheme.typography.bodyMedium)
-                    }
-                    if (backups.isNotEmpty()) {
-                        val dates = remember { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault()) }
-                        LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 260.dp)) {
-                            items(backups, key = { it.id }) { backup ->
-                                Row(
-                                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(backup.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        Text(dates.format(backup.modifiedAt), style = MaterialTheme.typography.bodySmall)
-                                    }
-                                    TextButton(enabled = closeEnabled, onClick = {
+                                if (projectId != null && selected != null) {
+                                    Button(enabled = closeEnabled && running == null && !queued, onClick = {
                                         error = null
-                                        restoringId = backup.id
-                                        restoreJob = scope.launch {
-                                            try {
-                                                onRestored(store.restore(selected, backup.id))
-                                            } catch (cancelled: CancellationException) {
-                                                throw cancelled
-                                            } catch (failure: Exception) {
-                                                error = driveErrorMessage(failure)
-                                            } finally {
-                                                restoringId = null
-                                                restoreJob = null
-                                            }
+                                        try {
+                                            DriveBackup.enqueueManual(context, projectId)
+                                        } catch (failure: Exception) {
+                                            error = driveErrorMessage(failure)
                                         }
-                                    }) { Text(if (restoringId == backup.id) "Restoring…" else "Restore") }
+                                    }) { Text("Back up now") }
                                 }
+                            }
+
+                            if (picking || restoringId != null || loadingBackups) {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
+                            val progress = running?.progress
+                            if (progress != null) {
+                                val total = progress.getInt(TOTAL, 0)
+                                val complete = progress.getInt(COMPLETE, 0)
+                                if (total > 0) {
+                                    LinearProgressIndicator(progress = { complete.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+                                    Text("Backing up audio · $complete of $total files", style = MaterialTheme.typography.bodySmall)
+                                } else {
+                                    Text("Backing up to Drive…", style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else if (queued) {
+                                Text("Backup queued", style = MaterialTheme.typography.bodySmall)
+                            }
+                            (error ?: workError)?.let {
+                                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                            }
+                            if (selected != null) {
+                                HorizontalDivider()
+                                Text("Restore a backup", style = MaterialTheme.typography.titleMedium)
+                                if (backups.isEmpty() && !loadingBackups && error == null) {
+                                    Text("No completed backups in this folder.", style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                        }
+                    }
+                    if (selected != null) {
+                        items(backups, key = { it.id }) { backup ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(backup.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(dates.format(backup.modifiedAt), style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(enabled = closeEnabled, onClick = {
+                                    error = null
+                                    restoringId = backup.id
+                                    restoreJob = scope.launch {
+                                        try {
+                                            onRestored(store.restore(selected, backup.id))
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (failure: Exception) {
+                                            error = driveErrorMessage(failure)
+                                        } finally {
+                                            restoringId = null
+                                            restoreJob = null
+                                        }
+                                    }
+                                }) { Text(if (restoringId == backup.id) "Restoring…" else "Restore") }
                             }
                         }
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    if (projectId == null && selected != null) {
+                    if (selected != null) {
                         TextButton(enabled = closeEnabled && !loadingBackups, onClick = { error = null; refresh++ }) {
                             Text("Refresh")
                         }

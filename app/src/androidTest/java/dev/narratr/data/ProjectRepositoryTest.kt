@@ -20,6 +20,105 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class ProjectRepositoryTest {
     @Test
+    fun retakeCompletionKeepsAlternativesAcrossReopenUndoAndBackupRestore() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        try {
+            val repo = ProjectRepository(context, database)
+            val source = SourceTake("source", TakeKind.RECORDING, listOf(PcmChunk("source.pcm", 200)), finished = true)
+            val book = repo.createProject("Retakes", source)
+            suspend fun record(id: String, count: Long) {
+                repo.prepareRetake(book.id, id, 40, 100)
+                repo.beginTake(book.id, id, TakeKind.RETAKE)
+                repo.commitTake(book.id, id, listOf(PcmChunk("$id.pcm", count)), emptyList())
+            }
+            record("dub2", 90)
+            record("dub3", 35)
+            val reopened = ProjectRepository(context, database)
+            val group = reopened.getProject(book.id)!!.takeRegions().single()
+            assertEquals(ORIGINAL_TAKE_VERSION, group.activeId)
+            assertEquals(3, group.versions.size)
+            val selected = TimelineLayout(book.timeline.spans).passage(50, 89)
+            repo.saveSelection(book.id, selected)
+            val edited = repo.changeEffect(book.id, AudioEffect(EffectKind.GAIN, selected, -3.0))
+            val active = reopened.selectTake(book.id, group.id, "dub3")
+            assertEquals(175L, active.durationFrames)
+            assertEquals("dub3", active.timeline.savedSelections.single().passage.single().takeId)
+            val undone = repo.undo(book.id)
+            assertEquals(ORIGINAL_TAKE_VERSION, undone.takeRegions().single().activeId)
+            assertEquals(edited.timeline.savedSelections, undone.timeline.savedSelections)
+            assertEquals(edited.timeline.selectionMarkers, undone.timeline.selectionMarkers)
+            assertEquals(edited.timeline.effectRack(), undone.timeline.effectRack())
+            assertEquals("dub3", repo.redo(book.id).takeRegions().single().activeId)
+            assertTrue(runCatching { reopened.discardTake(book.id, "dub2") }.isFailure)
+            val restored = reopened.restoreProject(active)
+            assertEquals(230L, reopened.selectTake(restored.id, group.id, "dub2").durationFrames)
+            assertEquals(edited.timeline.spans, reopened.selectTake(restored.id, group.id, ORIGINAL_TAKE_VERSION).timeline.spans)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun newAndImportedBooksGetDefaultsWhileReopenedAndRestoredBooksKeepTheirEdits() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        try {
+            val repository = ProjectRepository(context, database)
+            val audio = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("audio/voice.pcm", 200)), finished = true)
+            val defaults = setOf(
+                AudioEffect(EffectKind.NOISE, EffectScope(), -1.0),
+                AudioEffect(EffectKind.NORMALIZE, EffectScope(), -19.0),
+                AudioEffect(EffectKind.RUMBLE, EffectScope(), 80.0),
+            )
+            val empty = repository.createProject("New")
+            val imported = repository.createProject("Imported", audio)
+            assertEquals(defaults, empty.timeline.effectRack().toSet())
+            assertEquals(defaults, imported.timeline.effectRack().toSet())
+
+            val rumble = defaults.single { it.kind == EffectKind.RUMBLE }
+            val noise = defaults.single { it.kind == EffectKind.NOISE }
+            repository.changeEffect(imported.id, rumble, remove = true)
+            val edited = repository.changeEffect(imported.id, noise.copy(enabled = false))
+            val expected = defaults - rumble - noise + noise.copy(enabled = false)
+            val reopened = ProjectRepository(context, database)
+            assertEquals(expected, reopened.getProject(edited.id)?.timeline?.effectRack()?.toSet())
+            assertEquals(expected, reopened.restoreProject(edited).timeline.effectRack().toSet())
+
+            val older = empty.copy(timeline = empty.timeline.copy(cleanup = CleanupSettings(automatic = true)))
+            assertEquals(defaults - rumble, reopened.restoreProject(older).timeline.effectRack().toSet())
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun deletingAnEditedSelectionRemovesOnlyItsOverridesAndUndoRestoresTheRange() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        try {
+            val repo = ProjectRepository(context, database)
+            val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 48000)), finished = true)
+            val book = repo.createProject("Selected audio", take)
+            val passage = TimelineLayout(book.timeline.spans).passage(12000, 36000)
+            repo.saveSelection(book.id, passage)
+            val gain = AudioEffect(EffectKind.GAIN, EffectScope(), 2.0)
+            repo.changeEffect(book.id, gain)
+            val tempo = AudioEffect(EffectKind.TEMPO, passage, .5)
+            val edited = repo.changeEffect(book.id, tempo)
+            val removed = repo.removeSelection(book.id, passage)
+            assertEquals(listOf(take), removed.takes)
+            assertEquals(book.durationFrames, removed.durationFrames)
+            assertTrue(removed.timeline.savedSelections.isEmpty())
+            assertTrue(gain in removed.timeline.effectRack())
+            assertTrue(tempo !in removed.timeline.effectRack())
+            assertEquals(edited.timeline, repo.undo(book.id).timeline)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
     fun legacyDatabaseKeepsSnapshotPartsThroughMigrations() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "migration-${UUID.randomUUID()}.db"

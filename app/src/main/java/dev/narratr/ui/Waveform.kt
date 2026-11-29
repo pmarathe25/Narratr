@@ -1,6 +1,7 @@
 package dev.narratr.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -27,6 +28,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -46,12 +50,22 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
+import dev.narratr.data.BandStyle
+import dev.narratr.data.SelectionEffectBand
+import dev.narratr.data.selectionEffectBands
 import dev.narratr.data.TimelineLayout
+import dev.narratr.data.TakeRegion
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
 import kotlinx.coroutines.CancellationException
@@ -65,6 +79,7 @@ import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 private const val PEAK_COUNT = 840
+private const val EXACT_PEAK_WINDOW = 90L * SAMPLE_RATE
 
 internal class WaveformCache(private val renderer: AudioRenderer) {
     private val windows = object : LinkedHashMap<WindowKey, FloatArray>(16, 0.75f, true) {
@@ -82,6 +97,9 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
         if (end <= start) return FloatArray(PEAK_COUNT)
         val peaks = withContext(Dispatchers.Default) {
             val scope = currentCoroutineContext()
+            if (end - start > EXACT_PEAK_WINDOW) {
+                return@withContext renderer.waveformOverview(book, start, end, PEAK_COUNT) { scope.ensureActive() }
+            }
             val result = FloatArray(PEAK_COUNT)
             val duration = end - start
             val whole = duration / PEAK_COUNT
@@ -141,6 +159,10 @@ internal fun Waveform(
     onSeek: (Long) -> Unit,
     onWindow: (WaveWindow) -> Unit,
     onSelect: ((Selection) -> Unit)?,
+    onSelectionFinished: (Selection) -> Unit = {},
+    takeRegions: List<TakeRegion> = emptyList(),
+    expandedRegion: String? = null,
+    onTakeRegion: (String) -> Unit = {},
 ) {
     val (start, length) = window
     val end = window.end
@@ -182,12 +204,20 @@ internal fun Waveform(
     val currentSelection = rememberUpdatedState(selection)
     val currentWindow by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
+    val hitRegions by rememberUpdatedState(takeRegions)
+    val openRegion by rememberUpdatedState(onTakeRegion)
     val seek by rememberUpdatedState(onSeek)
     val transform by rememberUpdatedState(onWindow)
     val layout = remember(book.timeline.spans) { TimelineLayout(book.timeline.spans) }
     val visibleSpans = remember(layout, window) { layout.intersecting(start, end) }
 
-    TimeRuler(window, total, selection, onSelect)
+    val flagMeasurer = rememberTextMeasurer()
+    val bands = remember(layout, book.timeline.effects, book.timeline.sections, book.timeline.cleanup,
+        book.timeline.savedSelections, book.timeline.selectionMarkers) {
+        book.timeline.selectionEffectBands(layout)
+    }
+    val visibleBands = remember(bands, window) { bands.filter { it.start < window.end && it.end > window.start } }
+    TimeRuler(window, total, selection, onSelect, onSelectionFinished, visibleBands)
     Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
@@ -252,7 +282,13 @@ internal fun Waveform(
                                             view = next
                                             transform(view)
                                         }
-                                    } else seek(initial.frame(finger.position.x / width).coerceAtMost(duration))
+                                    } else {
+                                        val frame = initial.frame(finger.position.x / width).coerceAtMost(duration)
+                                        val region = if (down.position.y >= size.height - 24.dp.toPx())
+                                            hitRegions.filter { frame in it.start until it.end }.minByOrNull { it.end - it.start }
+                                        else null
+                                        if (region == null) seek(frame) else openRegion(region.id)
+                                    }
                                     finger.consume()
                                 }
                             }
@@ -294,12 +330,21 @@ internal fun Waveform(
                         path.moveTo(at, mid - height)
                         path.lineTo(at, mid + height)
                     }
+                    val flags = sections.filter { it.frame in start..end }.map { chapter ->
+                        chapter to flagMeasurer.measure(AnnotatedString(chapter.markerNumber.toString()),
+                            TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold))
+                    }
                     onDrawBehind {
                         repeat(9) { step ->
                             val at = size.width * step / 8
                             drawLine(MeterMuted.copy(alpha = .16f), Offset(at, 0f), Offset(at, size.height))
                         }
                         drawLine(MeterMuted.copy(alpha = .55f), Offset(0f, mid), Offset(size.width, mid))
+                        for (band in visibleBands) {
+                            val left = x(maxOf(start, band.start))
+                            val right = x(minOf(end, band.end))
+                            if (band.style == BandStyle.Enabled) drawRect(selectionInk(band.number).copy(alpha = .065f), Offset(left, 0f), Size(right - left, size.height))
+                        }
                         currentSelection.value?.let {
                             val left = x(it.start).coerceIn(0f, size.width)
                             val right = x(it.end).coerceIn(0f, size.width)
@@ -307,11 +352,15 @@ internal fun Waveform(
                         }
                         drawPath(savedPath, MeterInk, style = stroke)
                         drawPath(livePath, MeterLive, style = stroke)
-                        for (section in sections) {
-                            if (section.frame in start..end) {
-                                val at = x(section.frame)
-                                drawLine(MeterInk, Offset(at, 0f), Offset(at, 16.dp.toPx()), 2.dp.toPx())
-                            }
+                        flags.forEachIndexed { index, (chapter, number) ->
+                            val ink = sectionInk(chapter.markerNumber)
+                            val at = x(chapter.frame)
+                            val room = (flags.getOrNull(index + 1)?.first?.let { x(it.frame) } ?: size.width) - at
+                            val width = minOf(room, number.size.width + 8.dp.toPx()).coerceAtLeast(1.dp.toPx())
+                            drawLine(ink, Offset(at, 0f), Offset(at, 20.dp.toPx()), 2.dp.toPx())
+                            drawRect(ink, Offset(at, 0f), Size(width - 1.dp.toPx(), number.size.height.toFloat()))
+                            if (width > number.size.width + 3.dp.toPx()) drawText(number, color = MeterFace,
+                                topLeft = Offset(at + 3.dp.toPx(), 0f))
                         }
                         for ((span, left, right) in visibleSpans) {
                             val from = x(left).coerceAtLeast(0f)
@@ -323,6 +372,16 @@ internal fun Waveform(
                             if (span.cleanupEnabled == false) {
                                 drawLine(MeterMuted, Offset(from, 4.dp.toPx()), Offset(to, 4.dp.toPx()), 2.dp.toPx())
                             }
+                        }
+                        for (region in takeRegions) {
+                            if (region.end <= start || region.start >= end) continue
+                            val left = x(region.start).coerceAtLeast(0f)
+                            val right = x(region.end).coerceAtMost(size.width)
+                            val ink = if (region.id == expandedRegion) TakeInk else TakeInk.copy(alpha = .8f)
+                            val base = size.height - 2.dp.toPx()
+                            drawLine(ink, Offset(left, base), Offset(maxOf(right, left + 2.dp.toPx()), base), 2.dp.toPx())
+                            if (region.start >= start) drawLine(ink, Offset(left, base - 6.dp.toPx()), Offset(left, base), 2.dp.toPx())
+                            if (region.end <= end) drawLine(ink, Offset(right, base - 6.dp.toPx()), Offset(right, base), 2.dp.toPx())
                         }
                         val playhead = currentPlayhead.value
                         if (total > 0 && playhead in start..end) {
@@ -343,7 +402,10 @@ internal fun Waveform(
 }
 
 @Composable
-private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, onSelect: ((Selection) -> Unit)?) {
+private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, onSelect: ((Selection) -> Unit)?,
+                      onSelectionFinished: (Selection) -> Unit, bands: List<SelectionEffectBand>) {
+    val measurer = rememberTextMeasurer()
+    val finish by rememberUpdatedState(onSelectionFinished)
     val select by rememberUpdatedState(onSelect)
     val view by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
@@ -368,23 +430,54 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                     else -> range.start
                 }
             } ?: bounds.frame(down.position.x / width).coerceAtMost(duration)
+            var finalRange: Selection? = null
             fun update(x: Float) {
                 val range = Selection.between(anchor, bounds.frame(x / width).coerceAtMost(duration))
-                if (range.length > 0) select?.invoke(range)
+                if (range.length > 0) {
+                    finalRange = range
+                    select?.invoke(range)
+                }
             }
             val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
                 ?: return@awaitEachGesture
             update(drag.position.x)
-            horizontalDrag(drag.id) { change ->
+            val completed = horizontalDrag(drag.id) { change ->
                 update(change.position.x)
                 change.consume()
             }
+            if (completed) finalRange?.let(finish)
         }
     }
-    Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-        .background(MeterInk.copy(alpha = .08f)).semantics { contentDescription = "Timeline ruler" }.then(gesture)
+    val lanes = remember(bands) { bands.map { it.lane }.distinct().sorted() }
+    var page by remember(lanes) { mutableStateOf(0) }
+    val visibleLanes = lanes.drop(page * 3).take(3)
+    val pageBands = remember(bands, visibleLanes) { bands.filter { it.lane in visibleLanes } }
+    val hiddenCount = remember(bands, visibleLanes) { bands.filterNot { it.lane in visibleLanes }.distinctBy { it.number }.size }
+    val laneHeight = with(LocalDensity.current) { maxOf(13.dp, 11.sp.toDp()) }
+    val trackHeight = laneHeight * visibleLanes.size
+    Box(Modifier.fillMaxWidth().height(maxOf(48.dp, 32.dp + trackHeight)).clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+        .background(MeterInk.copy(alpha = .08f)).semantics {
+            contentDescription = "Timeline ruler"
+            if (pageBands.isNotEmpty()) stateDescription = pageBands.groupBy { it.number }.entries.take(12).joinToString(". ") { (number, segments) ->
+                val states = segments.map { it.style }.distinct().joinToString(", ") {
+                    when (it) {
+                        BandStyle.Plain -> "saved range"
+                        BandStyle.Enabled -> "effects enabled"
+                        BandStyle.Bypassed -> "effects bypassed"
+                        BandStyle.Overridden -> "effects overridden"
+                    }
+                }
+                "Selection $number, $states"
+            }
+        }.then(gesture)
         .drawWithCache {
             fun x(frame: Long) = ((frame - window.start).toDouble() / window.length * size.width).toFloat().coerceIn(0f, size.width)
+            val type = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            val labels = pageBands.map { band ->
+                val text = if (band.style == BandStyle.Plain) "${band.number}" else "${band.number} FX"
+                band to measurer.measure(AnnotatedString(text), type)
+            }
+            val dotted = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()))
             onDrawBehind {
                 if (selection != null) {
                     val left = x(selection.start)
@@ -394,6 +487,27 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                     val at = size.width * tick / 16
                     val height = if (tick % 4 == 0) 10.dp.toPx() else 5.dp.toPx()
                     drawLine(MeterMuted, Offset(at, size.height - height), Offset(at, size.height))
+                }
+                for ((band, label) in labels) {
+                    val left = x(band.start)
+                    val width = (x(band.end) - left - 1.dp.toPx()).coerceAtLeast(1.dp.toPx())
+                    val top = size.height - trackHeight.toPx() + visibleLanes.indexOf(band.lane) * laneHeight.toPx()
+                    val height = laneHeight.toPx() - 1.dp.toPx()
+                    val origin = Offset(left, top)
+                    val area = Size(width, height)
+                    val ink = selectionInk(band.number)
+                    when (band.style) {
+                        BandStyle.Enabled -> drawRect(ink, origin, area)
+                        BandStyle.Plain -> drawLine(ink, Offset(left, top + height), Offset(left + width, top + height))
+                        BandStyle.Bypassed, BandStyle.Overridden -> {
+                            drawRect(MeterFace, origin, area)
+                            drawRect(ink, origin, area, style = Stroke(1.dp.toPx(),
+                                pathEffect = dotted.takeIf { band.style == BandStyle.Overridden }))
+                        }
+                    }
+                    if (width > label.size.width + 5.dp.toPx()) drawText(label,
+                        color = if (band.style == BandStyle.Enabled) MeterFace else ink,
+                        topLeft = Offset(left + 3.dp.toPx(), top + (height - label.size.height) / 2))
                 }
                 fun handle(frame: Long) {
                     if (frame in window.start..window.end) {
@@ -408,10 +522,16 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                 }
             }
         }) {
-        Row(Modifier.fillMaxWidth().align(Alignment.Center).padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).height(if (lanes.isEmpty()) 48.dp else 32.dp).padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             for (frame in listOf(window.start, window.frame(.5f), window.end)) {
-                Text(clock(frame, precise = window.length < 4L * SAMPLE_RATE),
+                if (frame == window.frame(.5f) && hiddenCount > 0) {
+                    Text("+$hiddenCount ›", Modifier.clip(RoundedCornerShape(6.dp)).background(MeterFace)
+                        .clickable(role = Role.Button, onClickLabel = "Show more selection lanes") {
+                            page = (page + 1) % ((lanes.size + 2) / 3)
+                        }.semantics { contentDescription = if (hiddenCount == 1) "Show 1 more selection" else "Show $hiddenCount more selections" }.padding(horizontal = 8.dp, vertical = 4.dp),
+                        color = MeterInk, style = MaterialTheme.typography.labelMedium)
+                } else Text(clock(frame, precise = window.length < 4L * SAMPLE_RATE),
                     color = MeterInk, style = MaterialTheme.typography.labelSmall)
             }
         }

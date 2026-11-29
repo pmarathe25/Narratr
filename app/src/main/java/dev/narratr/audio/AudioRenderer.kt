@@ -7,8 +7,10 @@ import dev.narratr.data.TimelineJoin
 import dev.narratr.data.coalesced
 import dev.narratr.data.EffectScope
 import dev.narratr.data.TimelineLayout
-import dev.narratr.data.TimelineEditor
-import dev.narratr.data.resolveRack
+import dev.narratr.data.TakeKind
+import dev.narratr.data.assembleTake
+import dev.narratr.data.keepVersion
+import dev.narratr.data.prepareTake
 import dev.narratr.data.intervals
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
@@ -47,6 +49,15 @@ class AudioRenderer(private val filesDir: File) {
             session.renderPcm(start, endExclusive, mastering, emit)
         }
     }
+
+    /** Long visual overviews use source peaks at edited positions without running the playback DSP. */
+    internal fun waveformOverview(book: ProjectSnapshot, start: Long, end: Long, columns: Int,
+                                  checkActive: () -> Unit): FloatArray =
+        PcmFiles(filesDir, book.takes).use { files ->
+            sampleOverviewPeaks(TimelineLayout(book.timeline.spans), start, end, columns, checkActive) { takeId, frame, buffer, count ->
+                files.read(files[takeId], frame, buffer, count)
+            }
+        }
 
     /** Measure the assembled, cleaned book once and reuse this profile for every export mode. */
     fun scanMastering(book: ProjectSnapshot, checkActive: () -> Unit = {}): MasteringProfile =
@@ -159,19 +170,18 @@ class AudioRenderer(private val filesDir: File) {
             val context = 3L * SAMPLE_RATE
             session.render((start - context).coerceAtLeast(0), start, surroundings::accept)
             session.render(endExclusive, endExclusive + minOf(context, book.durationFrames - endExclusive), surroundings::accept)
-            if (book.timeline.effects == null || start == endExclusive || retake.frameCount == 0L) {
+            if (retake.kind != TakeKind.RETAKE || !retake.finished || start == endExclusive || retake.frameCount == 0L) {
                 session.useSectionAt(start)
                 measureExcerpts(0, retake.frameCount) { from, to -> session.source(retake, from, to, replacement::accept) }
             } else {
-                // Match what the replacement will sound like with its inherited effects already active.
-                val inserted = TimelineEditor.retake(book.timeline, start, endExclusive,
-                    TimelineSpan(retake.id, 0, retake.frameCount), fadeFrames = 0)
-                val proposal = inserted.resolveRack()
-                val before = TimelineLayout(inserted.spans)
-                val after = TimelineLayout(proposal.spans)
-                val position = TimelineLayout(book.timeline.spans).snapToSourceFrame(start)
-                RenderSession(filesDir, project.copy(timeline = proposal), true, checkActive).use { preview ->
-                    measureExcerpts(after.mapFrame(before, position), after.mapFrame(before, position + retake.frameCount)) { from, to ->
+                // Measure the same mapped passage effects as an audition, before level matching or edge fades.
+                val group = project.takeGroups.firstOrNull { group -> group.versions.any { it.id == retake.id } }
+                val prepared = if (group != null) project else project.prepareTake(retake.id, start, endExclusive)
+                val groupId = group?.id ?: prepared.pendingRetakes.getValue(retake.id)
+                val neutral = prepared.keepVersion(retake.id, groupId, 0.0, 0, levelMatched = false)
+                val proposal = neutral.assembleTake(groupId, retake.id, refresh = true)
+                RenderSession(filesDir, proposal.book, true, checkActive).use { preview ->
+                    measureExcerpts(proposal.start, proposal.end) { from, to ->
                         preview.render(from, to, replacement::accept)
                     }
                 }
@@ -334,7 +344,7 @@ private class RenderSession(
             val stop = minOf(end, starts[index + 1])
             val localEnd = stop - starts[index]
             val cleanSpan = cleanup != null && (span.cleanupEnabled != false)
-            if (raw != null && !cleanSpan && span.playbackRate == 1.0 && span.gainDb == 0.0) {
+            if (raw != null && !cleanSpan && (!cleaned || span.voice == null) && span.playbackRate == 1.0 && span.gainDb == 0.0) {
                 var sourceFrame = span.sourceStart + localStart
                 val sourceEnd = span.sourceStart + localEnd
                 while (sourceFrame < sourceEnd) {
@@ -353,7 +363,9 @@ private class RenderSession(
                 emit(samples, count)
             }
             if (span.playbackRate == 1.0) {
-                source(take, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted, cleanSpan)
+                processVoice(span, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted) { from, to, sink ->
+                    source(take, from, to, sink, cleanSpan)
+                }
             } else {
                 // Gain and mastering boundaries must not restart the time stretcher.
                 if (tempoSpan < 0 || index !in tempoSpan..tempoLastSpan) {
@@ -370,9 +382,30 @@ private class RenderSession(
                     tempo = tempo(span.copy(sourceStart = spans[first].sourceStart, sourceEnd = spans[last].sourceEnd), take)
                 }
                 val offset = starts[index] - starts[tempoSpan]
-                checkNotNull(tempo).render(offset + localStart, offset + localEnd, adjusted)
+                processVoice(span, offset + localStart, offset + localEnd, adjusted, checkNotNull(tempo)::render)
             }
             cursor = stop
+        }
+    }
+
+    private fun processVoice(span: TimelineSpan, start: Long, end: Long, emit: (FloatArray, Int) -> Unit,
+                             read: (Long, Long, (FloatArray, Int) -> Unit) -> Unit) {
+        val settings = span.voice
+        if (!cleaned || settings == null) {
+            read(start, end, emit)
+            return
+        }
+        val processor = VoiceProcessor(settings)
+        // Restore filter and detector history on seeks, including across gain-only boundaries.
+        var position = (start - 2L * SAMPLE_RATE).coerceAtLeast(0)
+        read(position, end) { samples, count ->
+            val skip = (start - position).coerceIn(0, count.toLong()).toInt()
+            for (i in 0 until count) {
+                val output = processor.process(samples[i])
+                if (i >= skip) samples[i - skip] = output
+            }
+            if (count > skip) emit(samples, count - skip)
+            position += count
         }
     }
 
@@ -529,9 +562,11 @@ private class RenderSession(
             for (frame in 0 until frames) result[count++] = values[frame] * gain
         }
         if (span.playbackRate == 1.0) {
-            source(take, sourceStart + first, sourceStart + last, collect, span.cleanupEnabled != false)
+            processVoice(span, sourceStart + first, sourceStart + last, collect) { from, to, sink ->
+                source(take, from, to, sink, span.cleanupEnabled != false)
+            }
         } else {
-            tempo(handleSpan, take).render(first, last, collect)
+            processVoice(span, first, last, collect, tempo(handleSpan, take)::render)
         }
         return result
     }

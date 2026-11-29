@@ -32,12 +32,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -53,13 +51,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -70,7 +67,6 @@ import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.TakeKind
 import dev.narratr.export.ExportDestination
 import dev.narratr.export.wholeBookMp3Name
-import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
@@ -143,32 +139,33 @@ internal fun NarratrApp(model: StudioModel) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
             val id = selected
-            if (settingsOpen) {
-                RecordingSettings(model, onDrive = { driveOpen = true }) { settingsOpen = false }
-            } else if (id == null) {
-                val books by model.library.collectAsStateWithLifecycle(initialValue = null)
-                val exporting by model.exporting.collectAsStateWithLifecycle()
-                val importing by model.importing.collectAsStateWithLifecycle()
-                Library(
-                    books,
-                    capture,
-                    exporting?.projectId,
-                    onDelete = model::deleteProject,
-                    onSettings = { settingsOpen = true },
-                    onOpen = model::open,
-                    onCreate = { newProject = true },
-                    onImport = { audioFile.launch(arrayOf("audio/*")) }, importing = importing,
-                )
-            } else {
-                key(id) {
-                    val selectedFlow = remember(id) { model.repository.observeProject(id) }
-                    val book by selectedFlow.collectAsStateWithLifecycle(initialValue = null)
-                    val current = book
-                    BackHandler { model.open(null) }
-                    if (current == null) {
-                        Text("Opening project…", Modifier.padding(24.dp), color = Muted)
-                    } else {
-                        Editor(current, capture, model, { model.open(null) }, { driveOpen = true }, ::chooseExport)
+            key(id) {
+                val screenState = rememberSaveableStateHolder()
+                val openSettings = { settingsOpen = true }
+                val book = if (id == null) null else {
+                    remember(id) { model.repository.observeProject(id) }.collectAsStateWithLifecycle(initialValue = null).value
+                }
+                when {
+                    settingsOpen -> GlobalSettings(model, onDrive = { driveOpen = true }) { settingsOpen = false }
+                    id == null -> screenState.SaveableStateProvider("library") {
+                        val books by model.library.collectAsStateWithLifecycle(initialValue = null)
+                        val exporting by model.exporting.collectAsStateWithLifecycle()
+                        val importing by model.importing.collectAsStateWithLifecycle()
+                        Library(
+                            books, capture, exporting?.projectId,
+                            onDelete = model::deleteProject,
+                            onSettings = openSettings,
+                            onOpen = model::open,
+                            onCreate = { newProject = true },
+                            onImport = { audioFile.launch(arrayOf("audio/*")) }, importing = importing,
+                        )
+                    }
+                    else -> {
+                        BackHandler { model.open(null) }
+                        if (book == null) Text("Opening project…", Modifier.padding(24.dp), color = Muted)
+                        else screenState.SaveableStateProvider("studio") {
+                            Editor(book, capture, model, { model.open(null) }, openSettings, ::chooseExport)
+                        }
                     }
                 }
             }
@@ -199,7 +196,7 @@ internal fun NarratrApp(model: StudioModel) {
 }
 
 @Composable
-internal fun RecordingSettings(model: StudioModel, onDrive: () -> Unit, onDismiss: () -> Unit) {
+private fun GlobalSettings(model: StudioModel, onDrive: () -> Unit, onDismiss: () -> Unit) {
     val enabled by model.promptForRoomTone.collectAsStateWithLifecycle()
     BackHandler(onBack = onDismiss)
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().background(Background)) {
@@ -401,41 +398,5 @@ internal fun RecordingNotice(book: ProjectSnapshot, capture: CaptureState) {
             color = RecordingRed,
             style = MaterialTheme.typography.bodyMedium,
         )
-    }
-}
-
-@Composable
-internal fun RetakeCaptureControls(capture: CaptureState) {
-    val context = LocalContext.current
-    val recordable = capture.phase == CapturePhase.Recording || capture.phase == CapturePhase.Paused
-    val status = when (capture.phase) {
-        CapturePhase.Starting -> "Starting"
-        CapturePhase.Paused -> "Paused"
-        CapturePhase.Saving -> "Saving"
-        else -> "Recording"
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("$status  ·  ${clock(capture.capturedFrames, true).dropLast(2)}", color = RecordingRed,
-            fontFamily = FontFamily.Monospace)
-        androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(48.dp)) {
-            val peaks = capture.peaks ?: return@Canvas
-            val spacing = 3.dp.toPx()
-            val columns = (size.width / spacing).toInt()
-            val first = (peaks.size - columns).coerceAtLeast(0)
-            for (i in first until peaks.size) {
-                val x = (i - first + .5f) * spacing
-                val mid = size.height / 2
-                val level = (kotlin.math.sqrt(peaks[i]) * mid).coerceAtLeast(1f)
-                drawLine(RecordingRed, Offset(x, mid - level), Offset(x, mid + level), spacing * .65f)
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(enabled = recordable,
-                onClick = { RecordingService.command(context, CaptureCommand.PauseResume) },
-            ) { Text(if (capture.phase == CapturePhase.Paused) "Resume" else "Pause") }
-            Button(enabled = recordable, onClick = { RecordingService.command(context, CaptureCommand.Finish) }) {
-                Text("Finish")
-            }
-        }
     }
 }

@@ -2,6 +2,7 @@ package dev.narratr.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,8 +34,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,29 +71,36 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.narratr.data.numberedSections
+import dev.narratr.data.markersForSelections
 import dev.narratr.R
+import dev.narratr.data.AudioEffect
 import dev.narratr.data.EffectScope
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.Section
-import dev.narratr.data.TakeKind
+import dev.narratr.data.SourcePosition
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.intervals
 import dev.narratr.data.effectRack
 import dev.narratr.data.passage
+import dev.narratr.data.takeRegions
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
+import kotlinx.serialization.json.Json
 import java.util.UUID
 
-private enum class Tool { GoTo, Range, Retake, Section, BrowseSections, TargetSection, Overlay }
+private enum class Tool { GoTo, Range, NewRange, Section, BrowseSections, Overlay }
 
-private enum class EditorPage { Studio, Export, Settings }
+private enum class EditorPage { Studio, Export }
 
-private val SelectionSaver = Saver<Selection?, LongArray>(
-    save = { selection -> selection?.let { longArrayOf(it.start, it.end) } },
-    restore = { Selection(it[0], it[1]) },
+internal enum class ScopeTab { Book, Section, Selection }
+
+private val PassageSaver = Saver<EffectScope?, String>(
+    save = { it?.let { scope -> Json.encodeToString(EffectScope.serializer(), scope) } },
+    restore = { Json.decodeFromString(EffectScope.serializer(), it) },
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -104,7 +110,7 @@ internal fun Editor(
     capture: CaptureState,
     model: StudioModel,
     onBack: () -> Unit,
-    onDrive: () -> Unit,
+    onSettings: () -> Unit,
     onExport: (ProjectSnapshot, Boolean) -> Unit,
 ) {
     val id = book.id
@@ -120,18 +126,28 @@ internal fun Editor(
     val layout = remember(timeline.spans) { TimelineLayout(timeline.spans) }
     val total = maxOf(layout.duration, live?.positionFrames ?: 0)
     val sections = remember(timeline.sections, live?.sections) {
-        (timeline.sections + live?.sections.orEmpty()).distinctBy { it.id }
+        (timeline.sections + live?.sections.orEmpty()).distinctBy { it.id }.numberedSections()
     }
     val active by model.listening.collectAsStateWithLifecycle()
     val exporting by model.exporting.collectAsStateWithLifecycle()
     val playing = active?.takeIf { it.projectId == id && !it.preview }
-    var reviewTakeId by rememberSaveable { mutableStateOf<String?>(null) }
+    var expandedRegion by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements) { book.takeRegions() }
+    fun toggleRegion(regionId: String) {
+        model.stopPlayback()
+        expandedRegion = if (expandedRegion == regionId) null else regionId
+    }
     var tool by rememberSaveable { mutableStateOf<Tool?>(null) }
     var sectionToEdit by remember { mutableStateOf<Section?>(null) }
+    var scopeToDelete by remember { mutableStateOf<EffectScope?>(null) }
     val bookDuration = remember(book.timeline.spans) { book.durationFrames }
-    var selection by rememberSaveable(id, stateSaver = SelectionSaver) { mutableStateOf(null) }
-    var savedPassageIndex by rememberSaveable(id) { mutableStateOf<Int?>(null) }
+    var tab by rememberSaveable(id) { mutableStateOf(ScopeTab.Book) }
+    var selectedPassage by rememberSaveable(id, stateSaver = PassageSaver) { mutableStateOf(null) }
+    var draftRange by remember(id) { mutableStateOf<Selection?>(null) }
     var zoom by rememberSaveable { mutableLongStateOf(DEFAULT_WINDOW) }
+    var recordingZoom by rememberSaveable(id, live?.takeId) { mutableLongStateOf(DEFAULT_WINDOW) }
     var cursor by rememberSaveable(id, live?.takeId, timeline.spans) { mutableStateOf<Long?>(null) }
     var following by rememberSaveable(id, live?.takeId) { mutableStateOf(true) }
     var followPlayback by rememberSaveable { mutableStateOf(true) }
@@ -139,7 +155,7 @@ internal fun Editor(
     val inspecting = live != null && !following
     val position = (if (live != null && following) total else playing?.frame ?: cursor ?: timeline.listeningFrame)
         .coerceIn(0L, total)
-    val width = if (live != null || total == 0L) zoom else minOf(zoom, total)
+    val width = if (live != null) recordingZoom else if (total == 0L) DEFAULT_WINDOW else minOf(zoom, total)
     var left by rememberSaveable { mutableLongStateOf((position - width / 2).coerceAtLeast(0)) }
     val start = if (live != null && following) (total - width * 4 / 5).coerceAtLeast(0)
         else left.coerceIn(0L, if (live == null) (total - width).coerceAtLeast(0) else total)
@@ -151,37 +167,45 @@ internal fun Editor(
     val openPdf = rememberOpenPdf(model)
     var page by rememberSaveable { mutableStateOf(if (projectExport != null) EditorPage.Export else EditorPage.Studio) }
     val editingScroll = rememberLazyListState()
-    val recoveredTake = remember(book.takes) {
-        book.takes.lastOrNull { it.kind == TakeKind.RECORDING && it.finished }?.takeIf { it.interrupted }?.id
-    }
-    val savedTake = capture.takeId.takeIf {
-        capture.projectId == id && capture.mode == CaptureMode.Append &&
-            capture.phase == CapturePhase.Finished && capture.capturedFrames > 0
-    } ?: recoveredTake.takeIf { !capture.isActive }
-    val reviewFrame = remember(book.timeline.spans, savedTake) {
-        savedTake?.let { takeId ->
-            var frame = 0L
-            for (span in book.timeline.spans) {
-                if (span.takeId == takeId) return@remember frame
-                frame += span.frameCount
-            }
-            null
-        }
-    }
     val availableSections = remember(book.timeline.sections, bookDuration) {
         book.timeline.sections.filterIndexed { i, section ->
             section.frame < (book.timeline.sections.getOrNull(i + 1)?.frame ?: bookDuration)
         }
     }
-    var targetId by rememberSaveable { mutableStateOf<String?>(null) }
-    var wholeBook by rememberSaveable { mutableStateOf(true) }
-    val target = if (wholeBook) null else availableSections.find { it.id == targetId } ?: availableSections.firstOrNull()
-    val targetEnd = target?.let { availableSections.getOrNull(availableSections.indexOf(it) + 1)?.frame } ?: bookDuration
+    val sectionAtPlayhead = timeline.sections.lastOrNull { it.frame <= position }
+    val target = sectionAtPlayhead.takeIf { tab == ScopeTab.Section }
+    val targetEnd = target?.let { timeline.sections.getOrNull(timeline.sections.indexOf(it) + 1)?.frame } ?: bookDuration
     val targetRange = Selection(target?.frame ?: 0, targetEnd)
-    val selectedRange = selection?.takeIf { it.end <= bookDuration }
+    val passageEffects = remember(timeline.spans, timeline.effects, timeline.sections, timeline.cleanup) {
+        timeline.effectRack().filter { it.scope.passage.isNotEmpty() }.groupBy { it.scope }
+    }
+    val markerNumbers = remember(timeline.savedSelections, timeline.effects, timeline.selectionMarkers, passageEffects) {
+        timeline.markersForSelections().associate { it.scope to it.number }
+    }
+    val savedPassages = remember(timeline.savedSelections, passageEffects, layout) {
+        (timeline.savedSelections + passageEffects.keys).distinct().mapNotNull { scope ->
+                layout.selectionFor(scope)?.let { scope to it }
+            }.sortedWith(compareBy({ it.second.start }, { it.second.end }))
+    }
+    val passageRange = remember(selectedPassage, layout) { selectedPassage?.let(layout::selectionFor) }
+    val selectedRange = (draftRange ?: passageRange).takeIf { tab == ScopeTab.Selection }
     val effectsRange = selectedRange ?: targetRange
+    fun clearSelection() {
+        draftRange = null
+        if (tab == ScopeTab.Selection) tab = ScopeTab.Book
+    }
+    fun chooseRange(range: Selection, save: Boolean) {
+        val scope = runCatching { layout.passage(range.start, range.end) }.getOrNull() ?: return
+        tab = ScopeTab.Selection
+        draftRange = null
+        selectedPassage = scope
+        if (save) model.action { model.repository.saveSelection(id, scope) }
+    }
     val askForSample by model.promptForRoomTone.collectAsStateWithLifecycle()
     var preparing by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
+    var retakeStart by rememberSaveable(id) { mutableLongStateOf(0L) }
+    var retakeEnd by rememberSaveable(id) { mutableLongStateOf(0L) }
+    var registeringTake by remember { mutableStateOf(false) }
     var sampleId by rememberSaveable { mutableStateOf<String?>(null) }
     var useOverlay by rememberSaveable { mutableStateOf(false) }
     var overlayTake by rememberSaveable { mutableStateOf<String?>(null) }
@@ -190,12 +214,24 @@ internal fun Editor(
 
     fun launchTake(mode: CaptureMode, sample: String?) {
         val takeId = UUID.randomUUID().toString()
-        if (mode == CaptureMode.Retake) selection?.let { rememberRetakeRange(context, id, takeId, book, it) }
         if (mode == CaptureMode.Append && useOverlay) overlayTake = takeId
         useOverlay = false
         preparing = null
         sampleId = null
-        startRecording(mode, sample, takeId)
+        if (mode == CaptureMode.Retake) {
+            val start = retakeStart
+            val end = retakeEnd
+            registeringTake = true
+            model.action {
+                try {
+                    model.repository.prepareRetake(id, takeId, start, end)
+                    recordedVersion = takeId
+                    startRecording(mode, sample, takeId)
+                } finally {
+                    registeringTake = false
+                }
+            }
+        } else startRecording(mode, sample, takeId)
     }
     fun requestTake(mode: CaptureMode) {
         if (askForSample) {
@@ -204,8 +240,14 @@ internal fun Editor(
             preparing = mode
         } else launchTake(mode, null)
     }
+    fun recordVersion(range: Selection) {
+        model.stopPlayback()
+        retakeStart = range.start
+        retakeEnd = range.end
+        requestTake(CaptureMode.Retake)
+    }
     fun record(overlay: Boolean) {
-        selection = null
+        clearSelection()
         page = EditorPage.Studio
         useOverlay = overlay
         requestTake(CaptureMode.Append)
@@ -234,8 +276,38 @@ internal fun Editor(
         if (reveal && frame !in start..window.end) left = (frame - width / 2).coerceAtLeast(0)
         if (live == null) model.remember(id, frame.coerceIn(0L, total))
     }
+    LaunchedEffect(regions, recordedVersion, live?.takeId) {
+        val recorded = recordedVersion ?: return@LaunchedEffect
+        if (live == null) regions.firstOrNull { region -> region.versions.any { it.id == recorded } }?.let {
+            expandedRegion = it.id
+            newestVersion = recorded
+            recordedVersion = null
+            seek(it.start, true)
+            editingScroll.requestScrollToItem(0)
+        }
+    }
+    var reviewedTake by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    val pendingReview = book.pendingRecordingReview.takeIf { live == null && page == EditorPage.Studio }
+    LifecycleResumeEffect(pendingReview) {
+        if (pendingReview != null) {
+            if (reviewedTake != pendingReview) {
+                layout.frameOf(SourcePosition(pendingReview, 0L))?.let { frame ->
+                    clearSelection()
+                    tab = ScopeTab.Book
+                    scrub(frame)
+                    left = 0L
+                    zoom = bookDuration
+                    followPlayback = true
+                    editingScroll.requestScrollToItem(0)
+                }
+                reviewedTake = pendingReview
+            }
+            model.action { model.repository.acknowledgeRecordingReview(id, pendingReview) }
+        }
+        onPauseOrDispose {}
+    }
     fun goToMarker(frame: Long) {
-        selection = null
+        clearSelection()
         seek(frame, true)
         editingScroll.requestScrollToItem(0)
     }
@@ -246,14 +318,9 @@ internal fun Editor(
     LaunchedEffect(frameOutsideWindow) {
         frameOutsideWindow?.let { left = (it - width / 8).coerceAtLeast(0) }
     }
-    fun remapSelection(result: ProjectSnapshot) {
+    fun remapWindow(result: ProjectSnapshot) {
         if (result.timeline.spans == timeline.spans) return
         val next = TimelineLayout(result.timeline.spans)
-        selection = selectedRange?.let {
-            val first = next.mapFrame(layout, it.start)
-            val last = next.mapFrame(layout, it.end)
-            if (last > first) Selection(first, last) else null
-        }
         left = next.mapFrame(layout, start)
     }
 
@@ -263,7 +330,7 @@ internal fun Editor(
         model.stopPlayback()
         model.action {
             try {
-                remapSelection(edit())
+                remapWindow(edit())
             } finally {
                 editingEffect = false
             }
@@ -271,24 +338,16 @@ internal fun Editor(
     }
 
     val currentSection = sections.lastOrNull { it.frame <= position }
-    var passageMenu by remember { mutableStateOf(false) }
-    val savedPassages = remember(timeline.effects, timeline.spans, layout) {
-        timeline.effectRack().map { it.scope }.filter { it.passage.isNotEmpty() }.distinct().mapNotNull { scope ->
-            val parts = layout.intervals(scope, timeline.sections)
-            if (parts.isEmpty()) null else scope to Selection(parts.first().start, parts.last().end)
-        }.distinct()
-    }
-    val effectScope = remember(selectedRange, layout, target, savedPassageIndex, savedPassages) {
-        if (selectedRange == null) EffectScope(target?.id) else {
-            savedPassageIndex?.let(savedPassages::getOrNull)?.takeIf { it.second == selectedRange }?.first
-                ?: runCatching { layout.passage(selectedRange.start, selectedRange.end) }.getOrNull()
+    val effectScope = remember(tab, target, draftRange, selectedPassage, selectedRange, layout) {
+        when (tab) {
+            ScopeTab.Book -> EffectScope()
+            ScopeTab.Section -> target?.let { EffectScope(it.id) }
+            ScopeTab.Selection -> if (draftRange != null && selectedRange != null) {
+                runCatching { layout.passage(selectedRange.start, selectedRange.end) }.getOrNull()
+            } else selectedPassage.takeIf { selectedRange != null }
         }
     }
-    val scopeLabel = selectedRange?.let { "${clock(it.start, true)}–${clock(it.end, true)}" } ?: target?.title ?: "Whole book"
-    if (page == EditorPage.Settings) {
-        RecordingSettings(model, onDrive) { page = EditorPage.Studio }
-        return
-    }
+    val scopeLabel = selectedRange?.timeLabel() ?: target?.title ?: "Whole book"
     BackHandler(enabled = page == EditorPage.Export) { page = EditorPage.Studio }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -304,8 +363,8 @@ internal fun Editor(
                     Spacer(Modifier.width(6.dp))
                     Text("Export")
                 }
-                IconButton(onClick = { model.stopPlayback(); page = EditorPage.Settings }) { Glyph(R.drawable.ic_settings, "Settings") }
             }
+            IconButton(onClick = { model.stopPlayback(); onSettings() }) { Glyph(R.drawable.ic_settings, "Settings") }
         }
         HorizontalDivider(color = FineLine)
         if (capture.isActive && live == null) capture.projectId?.let { activeBook ->
@@ -340,7 +399,7 @@ internal fun Editor(
                                     onClick = { tool = Tool.BrowseSections },
                                 ).semantics { contentDescription = "Sections" }.heightIn(min = 48.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Glyph(R.drawable.ic_section, tint = MeterMuted, modifier = Modifier.size(16.dp))
+                                    Glyph(R.drawable.ic_section, tint = sectionInk(currentSection?.markerNumber ?: 1), modifier = Modifier.size(16.dp))
                                     Text(currentSection?.title ?: "Sections", Modifier.weight(1f, fill = false),
                                         color = MeterMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                         style = MaterialTheme.typography.labelLarge)
@@ -350,13 +409,18 @@ internal fun Editor(
                             if (live == null) {
                                 val colors = IconButtonDefaults.iconButtonColors(contentColor = MeterInk,
                                     disabledContentColor = MeterMuted.copy(alpha = .42f))
+                                IconButton(enabled = canEdit && total > 0 && sections.none { it.frame == position },
+                                    colors = colors, onClick = {
+                                        val frame = position
+                                        model.action { model.repository.addSection(id, frame = frame) }
+                                    }) { Glyph(R.drawable.overlay_section, "Mark new section", modifier = Modifier.size(20.dp)) }
                                 IconButton(enabled = canEdit && book.undo.isNotEmpty(), colors = colors, onClick = {
-                                    selection = null
+                                    clearSelection()
                                     model.stopPlayback()
                                     model.action { model.repository.undo(id) }
                                 }) { Icon(painterResource(R.drawable.ic_undo), "Undo", Modifier.size(19.dp)) }
                                 IconButton(enabled = canEdit && book.redo.isNotEmpty(), colors = colors, onClick = {
-                                    selection = null
+                                    clearSelection()
                                     model.stopPlayback()
                                     model.action { model.repository.redo(id) }
                                 }) { Icon(painterResource(R.drawable.ic_redo), "Redo", Modifier.size(19.dp)) }
@@ -376,63 +440,104 @@ internal fun Editor(
                         }
                         Waveform(displayBook, cache, window, total, position, live, sections, live != null && following,
                             selection = selectedRange.takeUnless { separateTake },
-                            onSeek = { selection = selectedRange?.takeIf { range -> it in range.start until range.end }; seek(it, true) },
+                            onSeek = { frame ->
+                                if (selectedRange != null && frame !in selectedRange.start until selectedRange.end) clearSelection()
+                                seek(frame, true)
+                            },
                             onWindow = { next ->
                                 if (live != null && following) cursor = position
                                 following = false
                                 followPlayback = false
-                                zoom = next.length
+                                if (live == null) zoom = next.length else recordingZoom = next.length
                                 left = next.start
                             }, onSelect = if (!canEdit) null else { range ->
                                 model.stopPlayback(savePosition = false)
                                 cursor = range.start
-                                savedPassageIndex = null
-                                selection = range
-                            })
+                                tab = ScopeTab.Selection
+                                draftRange = range
+                            }, onSelectionFinished = { chooseRange(it, save = true) },
+                            takeRegions = if (live == null) regions else emptyList(),
+                            expandedRegion = expandedRegion, onTakeRegion = ::toggleRegion)
                         if (live == null && selectedRange != null) FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             TextButton(onClick = { tool = Tool.Range }) { Text(scopeLabel, color = MeterInk) }
-                            TextButton(enabled = canEdit, onClick = { reviewTakeId = null; tool = Tool.Retake }) {
-                                Text("Replace", color = MeterMuted)
+                            val hasTakes = regions.any { it.start == selectedRange.start && it.end == selectedRange.end }
+                            if (!hasTakes) TextButton(enabled = canEdit && !registeringTake, onClick = { recordVersion(selectedRange) }) {
+                                Text("Record take", color = MeterLive)
                             }
                             TextButton(enabled = canEdit, onClick = {
-                                selection = null
+                                clearSelection()
                                 model.stopPlayback()
                                 model.action { model.repository.removeRange(id, selectedRange.start, selectedRange.end) }
                             }) { Text("Cut", color = MeterMuted) }
+                        }
+                        if (live == null) {
+                            TakeLanes(book, regions, window, position, expandedRegion, newestVersion, cache, model, canEdit && !registeringTake,
+                                onToggle = ::toggleRegion, onNavigate = { region ->
+                                    expandedRegion = region.id
+                                    seek(region.start, true)
+                                }, onRecord = ::recordVersion,
+                                onUse = { frame -> clearSelection(); seek(frame, true) })
+                            SavedTakeShelf(book, selectedRange, model, canEdit,
+                                onSelectPassage = { tool = Tool.NewRange },
+                                onAttach = { recordedVersion = it })
                         }
                         if (inspecting) TextButton(onClick = { following = true; cursor = null }) { Text("Back to live", color = MeterInk) }
                     }
                 }
                 RecordingNotice(book, capture)
-                if (live == null && reviewFrame != null) TextButton(onClick = { seek(reviewFrame, true); selection = null }) {
-                    Text(if (savedTake == recoveredTake) "Review recovered take" else "Review take")
-                }
-                if (projectExport == null) SavedRetakeButton(book, capture) { range, takeId ->
-                    model.stopPlayback(); selection = range; reviewTakeId = takeId; tool = Tool.Retake
-                }
                 if (live?.mode == CaptureMode.Append) TextButton(onClick = openPdf) { Text("Open PDF") }
             }
             if (live == null) item {
                 EffectRack(book, effectScope, effectsRange, scopeLabel, canEdit, model,
                     onChange = { effect, remove -> updateEffect { model.repository.changeEffect(id, effect, remove) } },
                 ) {
-                    Box {
-                        ScopeBar(if (selectedRange != null) 2 else if (target != null) 1 else 0,
-                            canEdit, bookDuration > 0, availableSections.isNotEmpty(),
-                            onBook = { selection = null; wholeBook = true },
-                            onSection = { tool = Tool.TargetSection },
-                            onSelection = { if (savedPassages.isEmpty()) tool = Tool.Range else passageMenu = true })
-                        DropdownMenu(passageMenu, { passageMenu = false }) {
-                            DropdownMenuItem(text = { Text("Set range") }, onClick = { passageMenu = false; tool = Tool.Range })
-                            savedPassages.forEachIndexed { index, (_, range) ->
-                                DropdownMenuItem(text = { Text("${clock(range.start, true)}–${clock(range.end, true)}") }, onClick = {
-                                    passageMenu = false
+                    Column {
+                        ScopeBar(tab, canEdit, bookDuration > 0, availableSections.isNotEmpty(),
+                            onBook = {
+                                if (playing != null && tab != ScopeTab.Book) seek(position)
+                                tab = ScopeTab.Book
+                            },
+                            onSection = {
+                                if (playing != null) seek(position)
+                                tab = ScopeTab.Section
+                                draftRange = null
+                            },
+                            onSelection = {
+                                if (playing != null && tab != ScopeTab.Selection) seek(position)
+                                tab = ScopeTab.Selection
+                                if (draftRange == null && passageRange == null) {
+                                    val nearby = savedPassages.firstOrNull { (_, range) -> position in range.start until range.end }
+                                    selectedPassage = (nearby ?: savedPassages.firstOrNull())?.first
+                                }
+                            })
+                        if (tab == ScopeTab.Section) {
+                            ScopeList("Section list", sections.size, sections.indexOfFirst { it.id == target?.id }) { index ->
+                                val section = sections[index]
+                                ScopeRow(section.title, clock(section.frame), section.id == target?.id,
+                                    markerNumber = section.markerNumber, onChoose = { seek(section.frame, true) }) {
+                                    if (canEdit && index > 0) IconButton(onClick = { scopeToDelete = EffectScope(section.id) }) {
+                                        Glyph(R.drawable.ic_delete_project, "Delete ${section.title}", tint = Muted, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                            }
+                        } else if (tab == ScopeTab.Selection) {
+                            ScopeList("Selection list", savedPassages.size, savedPassages.indexOfFirst { it.first == selectedPassage }) { index ->
+                                val (scope, range) = savedPassages[index]
+                                ScopeRow(range.timeLabel(), null, scope == selectedPassage, markerNumber = markerNumbers.getValue(scope), effects = passageEffects[scope].orEmpty(), onChoose = {
                                     seek(range.start, true)
-                                    savedPassageIndex = index
-                                    selection = range
-                                })
+                                    draftRange = null
+                                    selectedPassage = scope
+                                }) {
+                                    if (canEdit) IconButton(onClick = { scopeToDelete = scope }) {
+                                        Glyph(R.drawable.ic_delete_project, "Delete selection ${range.timeLabel()}", tint = Muted, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                            }
+                            TextButton(enabled = canEdit, onClick = { tool = Tool.NewRange }) {
+                                Icon(Icons.Default.Add, null, Modifier.size(17.dp))
+                                Text("New selection")
                             }
                         }
                     }
@@ -450,7 +555,7 @@ internal fun Editor(
         if (page == EditorPage.Studio || live != null) {
             HorizontalDivider(color = FineLine)
             RecorderTransport(live, inspecting, hasAudio = total > 0, playing = playing != null,
-                canRecord = canEdit, canPlay = !capture.isActive && !editingEffect,
+                canRecord = canEdit, canPlay = !capture.isActive && !editingEffect && effectsRange.length > 0,
                 playLabel = when {
                     selectedRange != null -> "Play selection"
                     target != null -> "Play section"
@@ -478,29 +583,16 @@ internal fun Editor(
             seek(it, true)
             closeTool()
         }
-        Tool.Range -> RangeDialog(selection, position, total, ::closeTool) {
+        Tool.Range, Tool.NewRange -> RangeDialog(selectedRange.takeIf { tool == Tool.Range }, position, total, ::closeTool) {
             seek(it.start, true)
-            savedPassageIndex = null
-            selection = it
+            chooseRange(it, save = true)
             closeTool()
         }
-        Tool.Retake -> selection?.let { selected ->
-            RetakeDialog(book, selected, capture, captureRequest == CaptureMode.Retake || preparing == CaptureMode.Retake, model, ::requestTake, ::closeTool, initialDraftId = reviewTakeId) {
-                selection = null
-                closeTool()
-            }
-        }
-        Tool.BrowseSections, Tool.TargetSection -> {
-            val choosingTarget = tool == Tool.TargetSection
-            val markers = if (choosingTarget) availableSections else sections
+        Tool.BrowseSections -> {
             SectionsSheet(
-                markers = markers, selectedId = if (choosingTarget) target?.id else currentSection?.id,
+                markers = sections, selectedId = currentSection?.id,
                 canEdit = canEdit, canAdd = canEdit && total > 0, onDismiss = ::closeTool,
                 onSelect = { section ->
-                    if (choosingTarget || !wholeBook) {
-                        targetId = section.id
-                        wholeBook = availableSections.none { it.id == section.id }
-                    }
                     goToMarker(section.frame)
                     closeTool()
                 },
@@ -514,6 +606,23 @@ internal fun Editor(
             closeTool()
         }
         null -> Unit
+    }
+
+    scopeToDelete?.let { scope ->
+        val section = scope.sectionId
+        val kind = if (section == null) "selection" else "section"
+        ConfirmDialog("Delete $kind?", "This removes the $kind and its effects. The recording is kept.", "Delete",
+            onDismiss = { scopeToDelete = null }) {
+            scopeToDelete = null
+            if (section == null && selectedPassage == scope) {
+                selectedPassage = null
+                draftRange = null
+            }
+            updateEffect {
+                if (section == null) model.repository.removeSelection(id, scope)
+                else model.repository.removeSection(id, section)
+            }
+        }
     }
 
     sectionToEdit?.let { section ->
@@ -572,6 +681,28 @@ internal fun Editor(
     }
 }
 
+private fun TimelineLayout.selectionFor(scope: EffectScope): Selection? {
+    val parts = intervals(scope, emptyList())
+    return if (parts.isEmpty()) null else Selection(parts.first().start, parts.last().end)
+}
+
+private fun Selection.timeLabel() = "${clock(start, true)}–${clock(end, true)}"
+
+@Composable
+private fun ScopeList(label: String, count: Int, currentIndex: Int, row: @Composable (Int) -> Unit) {
+    if (count == 0) return
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
+    LaunchedEffect(currentIndex) {
+        if (currentIndex >= 0 && state.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }) {
+            state.scrollToItem(currentIndex)
+        }
+    }
+    LazyColumn(Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = 156.dp)
+        .semantics { contentDescription = label }, state = state) {
+        items(count) { row(it) }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SectionsSheet(
@@ -598,8 +729,11 @@ private fun SectionsSheet(
             else LazyColumn(state = rememberLazyListState(
                 initialFirstVisibleItemIndex = markers.indexOfFirst { it.id == selectedId }.coerceAtLeast(0))) {
                 items(markers, key = { it.id }) { section ->
-                    SectionRow(section.title, section.frame, section.id == selectedId, { onSelect(section) },
-                        "Edit ${section.title}", onAction = if (canEdit) ({ onRename(section) }) else null)
+                    ScopeRow(section.title, clock(section.frame), section.id == selectedId, { onSelect(section) }, markerNumber = section.markerNumber) {
+                        if (canEdit) IconButton(onClick = { onRename(section) }) {
+                            Icon(Icons.Default.Edit, "Edit ${section.title}", tint = Muted, modifier = Modifier.size(17.dp))
+                        }
+                    }
                 }
             }
         }
@@ -607,23 +741,35 @@ private fun SectionsSheet(
 }
 
 @Composable
-private fun SectionRow(title: String, frame: Long, current: Boolean, onSeek: () -> Unit, action: String, onAction: (() -> Unit)?) {
+private fun ScopeRow(title: String, time: String?, current: Boolean, onChoose: () -> Unit,
+                     markerNumber: Int, effects: List<AudioEffect> = emptyList(), action: @Composable () -> Unit) {
     val shape = RoundedCornerShape(12.dp)
     Row(Modifier.fillMaxWidth().clip(shape).background(if (current) PanelRaised else Panel),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).semantics { selected = current }
-            .clickable(onClickLabel = "Go to ${clock(frame)}", onClick = onSeek)
-            .heightIn(min = 54.dp).padding(horizontal = 12.dp),
+            .clickable(role = Role.Button, onClick = onChoose)
+            .heightIn(min = 48.dp).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.width(3.dp).height(18.dp).background(
-                if (current) Accent else FineLine, CircleShape))
+            val chapter = time != null
+            val ink = if (chapter) sectionInk(markerNumber) else selectionInk(markerNumber)
+            val active = effects.count { it.enabled }
+            val bypassed = effects.isNotEmpty() && active == 0
+            val identity = if (effects.isEmpty()) markerNumber.toString() else "$markerNumber FX"
+            Surface(color = if (bypassed) Panel else ink, border = if (bypassed) BorderStroke(1.dp, Muted) else null,
+                shape = if (chapter) RoundedCornerShape(2.dp, 6.dp, 6.dp, 0.dp) else RoundedCornerShape(5.dp)) {
+                Text(identity, Modifier.semantics {
+                    contentDescription = when {
+                        chapter -> "Section marker $markerNumber"
+                        effects.isEmpty() -> "Selection $markerNumber"
+                        else -> "Selection $markerNumber, $active of ${effects.size} effects enabled"
+                    }
+                }.padding(horizontal = 6.dp, vertical = 2.dp), color = MeterFace, style = MaterialTheme.typography.labelSmall)
+            }
             Text(title, Modifier.weight(1f), color = if (current) Accent else Paper, maxLines = 2,
                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
-            Text(clock(frame), color = Muted, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+            if (time != null) Text(time, color = Muted, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
         }
-        if (onAction != null) IconButton(onClick = onAction) {
-            Icon(Icons.Default.Edit, action, tint = Muted, modifier = Modifier.size(17.dp))
-        }
+        action()
     }
 }
 
@@ -662,7 +808,7 @@ private fun RecorderTransport(
                 Spacer(Modifier.width(6.dp))
                 Text(if (inspecting) "Mark live" else "Section")
             }
-            if (live.mode is CaptureMode.RoomTone) TextButton(
+            if (live.mode != CaptureMode.Append) TextButton(
                 onClick = { RecordingService.command(context, CaptureCommand.Cancel) }, enabled = recordable,
             ) { Text("Discard") }
             val paused = live.phase == CapturePhase.Paused

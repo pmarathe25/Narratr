@@ -10,7 +10,14 @@ import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
@@ -29,6 +36,11 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.core.app.ActivityOptionsCompat
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.narratr.data.AudioEffect
+import dev.narratr.data.changeEffect
+import dev.narratr.data.EffectKind
+import dev.narratr.data.EffectScope
+import dev.narratr.data.SourceRange
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
@@ -127,10 +139,9 @@ class StudioWorkflowTest {
             assertTrue(narration.frameCount > 0)
             assertEquals(narration.frameCount, saved.durationFrames)
 
-            val review = compose.onNodeWithText("Review take")
-            compose.waitUntil(10_000) { runCatching { review.fetchSemanticsNode() }.isSuccess }
-            review.performClick()
-            val list = compose.onNode(hasScrollToIndexAction())
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Play").fetchSemanticsNode() }.isSuccess }
+            compose.onNodeWithText("Review take").assertDoesNotExist()
+            val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
             list.performScrollToNode(hasContentDescription("Enable Noise reduction"))
             val cleanup = compose.onNodeWithContentDescription("Enable Noise reduction")
             cleanup.performClick()
@@ -174,12 +185,12 @@ class StudioWorkflowTest {
             spans = listOf(TimelineSpan(take.id, 0, 60 * second)),
             sections = (0 until 30).map { Section("s$it", "Chapter $it", it * second) } +
                 Section("target", "Target chapter", 48 * second),
+            savedSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, 0, second)))),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
-        val list = compose.onNode(hasScrollToIndexAction())
+        val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
         list.performScrollToNode(hasText("Selection"))
         compose.onNodeWithText("Selection").performClick()
-        compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
         compose.onNodeWithText("Play selection").assertExists()
         list.performScrollToNode(hasContentDescription("Sections"))
         compose.onNodeWithContentDescription("Sections").performClick()
@@ -189,7 +200,7 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Play selection").assertDoesNotExist()
     }
 
-    @Test fun cleanupPreviewUsesTheChosenSectionEvenWhenThePlayheadIsInAnother() {
+    @Test fun sectionTabUsesThePlayheadAndItsListSwitchesThePreview() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val model = StudioModel(app)
         val second = SAMPLE_RATE.toLong()
@@ -198,19 +209,21 @@ class StudioWorkflowTest {
         val book = ProjectSnapshot("scope-test", "Test book", listOf(take), TimelineState(
             spans = listOf(TimelineSpan(take.id, 0, length)),
             sections = listOf(Section("one", "Opening", 0), Section("two", "Chapter two", 30 * second)),
-            listeningFrame = 5 * second,
+            listeningFrame = 35 * second,
         ))
-        var backupOpens = 0
-        compose.setContent { Editor(book, CaptureState(), model, {}, { backupOpens++ }, { _, _ -> }) }
+        compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
         compose.onNodeWithContentDescription("Undo").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Redo").assertIsNotEnabled()
-        val list = compose.onNode(hasScrollToIndexAction())
+        val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
         list.performScrollToNode(hasText("Normalization"))
         compose.onNodeWithText("Section").performClick()
-        compose.onNodeWithText("Chapter two").performClick()
+        compose.onNodeWithText("0:35.0").assertExists()
+        val inSections = hasAnyAncestor(hasContentDescription("Section list"))
+        compose.onNode(inSections and hasText("Chapter two")).assertIsSelected()
+        compose.onNode(inSections and hasText("Opening")).performClick()
         compose.onNodeWithText("Add effect").performClick()
         compose.onNodeWithText("Loudness").performClick()
-        compose.onNode(hasText("Chapter two") and hasAnyAncestor(isDialog())).assertExists()
+        compose.onNode(hasText("Opening") and hasAnyAncestor(isDialog())).assertExists()
         compose.onNodeWithText("+3.0 dB").assertExists()
         compose.onNodeWithText("Cancel").performClick()
         compose.onNodeWithText("Add effect").performClick()
@@ -218,13 +231,157 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Automatic").assertExists()
         compose.onNodeWithText("Preview").assertExists()
         compose.onNodeWithText("Cancel").performClick()
-        compose.onNodeWithContentDescription("Settings").performClick()
-        compose.onNodeWithText("Room tone before recording").assertIsDisplayed()
-        compose.onNodeWithText("Drive backups").performClick()
-        compose.runOnIdle { assertEquals(1, backupOpens) }
-        compose.onNodeWithContentDescription("Back").performClick()
-        compose.onNodeWithText("Section").assertExists()
         compose.onNodeWithText("Export").performClick()
         compose.onNodeWithText("One MP3 per section").assertExists()
+    }
+
+    @Test fun markerSelectionsAndGlobalDriveSettingsSurviveNavigation() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val model = StudioModel(app)
+        val second = SAMPLE_RATE.toLong()
+        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("controls.pcm", 20 * second)), finished = true)
+        val book = runBlocking { model.repository.createProject("Studio controls", take) }
+        val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
+        fun show(label: String) = list.performScrollToNode(hasText(label))
+        fun openGlobalDrive() {
+            compose.onNodeWithContentDescription("Settings").performClick()
+            compose.onNodeWithText("Drive backups").performClick()
+            compose.onNodeWithText("Choose Drive folder").assertIsEnabled()
+            compose.onNodeWithText("Close").performClick()
+            compose.onNodeWithContentDescription("Back").performClick()
+        }
+        fun newRange() {
+            show("Selection")
+            compose.onNodeWithText("New selection").performClick()
+            compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
+        }
+        try {
+            runBlocking { model.repository.setListeningPosition(book.id, 5 * second) }
+            compose.setContent { NarratrApp(model) }
+            openGlobalDrive()
+            compose.onNodeWithText(book.title).performClick()
+            val mark = compose.onNodeWithContentDescription("Mark new section")
+            compose.waitUntil(15_000) { runCatching { mark.fetchSemanticsNode() }.isSuccess }
+            mark.performClick()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.sections?.last()?.frame == 5 * second } }
+            compose.waitUntil(10_000) { runCatching { mark.assertIsNotEnabled() }.isSuccess }
+            val markerNumbers = runBlocking { model.repository.getProject(book.id)!!.timeline.sections.map { it.markerNumber } }
+            assertEquals(listOf(1, 2), markerNumbers)
+            compose.onNodeWithContentDescription("Undo").performClick()
+            compose.waitUntil(10_000) { runCatching { mark.assertIsEnabled() }.isSuccess }
+            compose.onNodeWithContentDescription("Redo").performClick()
+            compose.waitUntil(10_000) { runCatching { mark.assertIsNotEnabled() }.isSuccess }
+
+            show("Selection")
+            compose.onNodeWithText("Selection").performClick()
+            newRange()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 1 } }
+            show("Section")
+            compose.onNodeWithText("Section").performClick()
+            val inSections = hasAnyAncestor(hasContentDescription("Section list"))
+            compose.onNode(inSections and hasText("Section 2")).assertIsSelected()
+            compose.onNode(inSections and hasText("Introduction")).performClick()
+            compose.onNodeWithText("Selection").performClick()
+            newRange()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 2 } }
+            val firstRange = "${clock(5 * second, true)}–${clock(6 * second, true)}"
+            val first = compose.onNode(hasAnyAncestor(hasContentDescription("Selection list")) and hasText(firstRange))
+            first.performClick()
+            first.assertIsSelected()
+            openGlobalDrive()
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Play selection").fetchSemanticsNode() }.isSuccess }
+            show("Selection")
+            first.assertIsSelected()
+            compose.onNodeWithContentDescription("Delete selection $firstRange").performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 1 } }
+            first.assertDoesNotExist()
+            compose.onNodeWithText("Section").performClick()
+            compose.onNodeWithContentDescription("Delete Section 2").performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.sections?.size == 1 } }
+            compose.onNodeWithText("Export").performClick()
+            openGlobalDrive()
+            compose.onNodeWithText("One MP3 per section").assertExists()
+        } finally {
+            runBlocking { model.repository.deleteProject(book.id) }
+        }
+    }
+
+    @Test fun rackKeepsInheritedLabelsAndPassageBypassSurvivesEditing() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val model = StudioModel(app)
+        val length = 4L * SAMPLE_RATE
+        val chapter = EffectScope(sectionId = "chapter")
+        val passage = EffectScope(passage = listOf(SourceRange("voice", SAMPLE_RATE.toLong(), 2L * SAMPLE_RATE)))
+        val rumble = AudioEffect(EffectKind.RUMBLE, EffectScope(), 80.0)
+        val timeline = TimelineState(spans = listOf(TimelineSpan("voice", 0, length)),
+            sections = listOf(Section("chapter", "First chapter", 0)), effects = listOf(rumble), normalizationLufs = null)
+        val book = mutableStateOf(ProjectSnapshot("inheritance", "Inheritance", timeline = timeline))
+        val scope = mutableStateOf(chapter)
+        compose.setContent {
+            NarratrTheme {
+                EffectRack(book.value, scope.value, Selection(0, length), "First chapter", true, model,
+                    onChange = { effect, remove -> book.value = book.value.copy(timeline = book.value.timeline.changeEffect(effect, remove)) },
+                    scopeControls = {})
+            }
+        }
+        val toggle = compose.onNodeWithContentDescription("Enable Rumble filter")
+        val adjust = compose.onNodeWithText("Rumble filter")
+        compose.onNodeWithText("From book").assertExists()
+        toggle.performClick().assertIsOff()
+        compose.onNodeWithText("From book").assertDoesNotExist()
+        compose.runOnIdle { scope.value = passage }
+        compose.onNodeWithText("From section").assertExists()
+        toggle.assertIsOff()
+        adjust.performClick()
+        compose.onNodeWithText("Save").performClick()
+        toggle.assertIsOff()
+        compose.onNodeWithText("From section").assertExists()
+        compose.runOnIdle {
+            book.value = book.value.copy(timeline = book.value.timeline.changeEffect(rumble.copy(scope = chapter, value = 110.0)))
+        }
+        toggle.assertIsOn().performClick().assertIsOff()
+        compose.runOnIdle {
+            book.value = book.value.copy(timeline = book.value.timeline.changeEffect(rumble.copy(scope = chapter, value = 100.0)))
+        }
+        toggle.assertIsOff()
+        compose.onNodeWithText("From section").assertDoesNotExist()
+        adjust.performClick()
+        compose.onNodeWithText("Remove effect").performClick()
+        toggle.assertIsOn()
+        compose.onNodeWithText("From section").assertExists()
+        toggle.performClick().assertIsOff()
+        toggle.performClick().assertIsOn()
+        compose.onNodeWithText("From section").assertExists()
+        compose.runOnIdle { scope.value = chapter }
+        val local = book.value.timeline.effects!!.single { it.scope == chapter }
+        compose.runOnIdle { book.value = book.value.copy(timeline = book.value.timeline.changeEffect(local.copy(value = 80.0))) }
+        compose.onNodeWithText("From book").assertExists()
+    }
+
+    @Test fun graphicEqEditsOneBandAndRetainsItsSettingsWhenBypassed() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val model = StudioModel(app)
+        val book = runBlocking { model.repository.createProject("EQ test") }
+        try {
+            model.open(book.id)
+            compose.setContent { NarratrApp(model) }
+            val addEffect = compose.onNodeWithText("Add effect")
+            compose.waitUntil(15_000) { runCatching { addEffect.fetchSemanticsNode() }.isSuccess }
+            addEffect.performClick()
+            compose.onNodeWithText("Graphic EQ").performClick()
+            compose.onNodeWithContentDescription("3 kHz").performSemanticsAction(SemanticsActions.SetProgress) { it(4f) }
+            compose.onNodeWithText("Add").performClick()
+            fun eq() = runBlocking { model.repository.getProject(book.id)?.timeline?.effects?.find { it.kind == EffectKind.EQUALIZER } }
+            compose.waitUntil(10_000) { eq()?.eqBandsDb == listOf(0.0, 0.0, 0.0, 4.0, 0.0) }
+            val list = compose.onNode(hasScrollToIndexAction())
+            list.performScrollToNode(hasContentDescription("Enable Graphic EQ"))
+            compose.onNodeWithContentDescription("Enable Graphic EQ").performClick()
+            compose.waitUntil(10_000) { eq()?.enabled == false }
+            assertEquals(4.0, eq()?.eqBandsDb?.get(3))
+        } finally {
+            runBlocking { model.repository.deleteProject(book.id) }
+        }
     }
 }

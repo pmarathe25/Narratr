@@ -3,10 +3,13 @@ package dev.narratr.ui
 import android.app.Application
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.narratr.data.ORIGINAL_TAKE_VERSION
+import dev.narratr.data.takeRegions
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
@@ -42,7 +45,7 @@ class RetakeRecoveryTest {
         }
     }
 
-    @Test fun reopenInterruptedReplacementKeepForLaterAndApplyToOriginalPassage() {
+    @Test fun recoveredTakeCanBeAuditionedAndSwappedWithOriginalWithoutLosingEither() {
         val model = StudioModel(app)
         val audio = File(app.filesDir, "retake-review-${UUID.randomUUID()}.pcm")
         val replacementAudio = File(app.filesDir, "replacement-review-${UUID.randomUUID()}.pcm")
@@ -62,23 +65,31 @@ class RetakeRecoveryTest {
             rememberRetakeRange(app, book.id, retake.id, book, range)
             model.open(book.id)
             compose.setContent { NarratrApp(model) }
-            val review = compose.onNodeWithText("Review saved replacement")
-            compose.waitUntil(15_000) { runCatching { review.fetchSemanticsNode() }.isSuccess }
-            review.performScrollTo().performClick()
-            compose.onNodeWithText("Only part of the replacement was saved.").assertExists()
-            compose.onNodeWithText("Keep for later").performClick()
-            review.performScrollTo().performClick()
-            val accept = compose.onNodeWithText("Accept retake")
-            compose.waitUntil(15_000) { runCatching { accept.assertIsEnabled() }.isSuccess }
-            accept.performClick()
-            compose.waitUntil(15_000) {
-                runBlocking { model.repository.getProject(book.id)?.timeline?.spans?.any { it.takeId == retake.id } == true }
-            }
-            val result = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
-            assertEquals(range.start, result.timeline.spans.first().sourceEnd)
-            assertEquals(retake.id, result.timeline.spans[1].takeId)
-            assertEquals(range.end, result.timeline.spans.last().sourceStart)
-            compose.waitUntil(10_000) { runCatching { review.fetchSemanticsNode() }.isFailure }
+            fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
+            fun activeVersion() = snapshot().takeRegions().singleOrNull()?.activeId
+            val expand = compose.onNodeWithContentDescription("Expand takes at ${clock(range.start, true)}")
+            compose.waitUntil(20_000) { runCatching { expand.fetchSemanticsNode() }.isSuccess }
+            expand.performScrollTo().performClick()
+            compose.onNodeWithText("Interrupted").assertExists()
+            val preview = compose.onNodeWithContentDescription("Preview Take 2")
+            compose.waitUntil(15_000) { runCatching { preview.assertIsEnabled() }.isSuccess }
+            preview.performScrollTo().performClick()
+            assertEquals(ORIGINAL_TAKE_VERSION, activeVersion())
+            val use = compose.onNodeWithContentDescription("Use Take 2")
+            use.performScrollTo().performClick()
+            compose.waitUntil(15_000) { activeVersion() == retake.id }
+            val edited = snapshot()
+            assertEquals(range.start, edited.timeline.spans.first().sourceEnd)
+            assertEquals(retake.id, edited.timeline.spans[1].takeId)
+            assertEquals(range.end, edited.timeline.spans.last().sourceStart)
+            assertEquals(listOf(original, retake), edited.takes)
+            val switchBack = compose.onNodeWithContentDescription("Use Original")
+            compose.waitUntil(15_000) { runCatching { switchBack.assertIsEnabled() }.isSuccess }
+            switchBack.performScrollTo().performClick()
+            compose.waitUntil(15_000) { activeVersion() == ORIGINAL_TAKE_VERSION }
+            assertEquals(frames, snapshot().durationFrames)
+            assertEquals(listOf(original.id), snapshot().timeline.spans.map { it.takeId }.distinct())
+            assertEquals(setOf(ORIGINAL_TAKE_VERSION, retake.id), snapshot().takeRegions().single().versions.map { it.id }.toSet())
         } finally {
             runBlocking { model.repository.deleteProject(book.id) }
             clearRetakeRanges(app, book.id)

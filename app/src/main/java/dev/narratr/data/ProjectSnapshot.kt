@@ -47,6 +47,7 @@ data class TimelineSpan(
     val normalizationIndex: Int? = null,
     val matchGainDb: Double = 0.0,
     val outputGainDb: Double = 0.0,
+    val voice: VoiceSettings? = null,
 ) {
     init {
         require(sourceStart >= 0L && sourceEnd > sourceStart) { "Invalid source range" }
@@ -102,7 +103,8 @@ data class TimelineJoin(val frame: Long, val fadeFrames: Long) {
 }
 
 @Serializable
-data class Section(val id: String, val title: String, val frame: Long, val cleanup: CleanupSettings? = null)
+data class Section(val id: String, val title: String, val frame: Long, val cleanup: CleanupSettings? = null,
+                   val markerNumber: Int = 0)
 
 @Serializable
 data class CleanupSettings(
@@ -137,6 +139,9 @@ data class TimelineState(
     val listeningPosition: SourcePosition? = null,
     val normalizationLufs: Double? = -19.0,
     val effects: List<AudioEffect>? = null,
+    val savedSelections: List<EffectScope> = emptyList(),
+    val selectionMarkers: List<SelectionMarker> = emptyList(),
+    val takePlacements: Map<String, TakePlacement> = emptyMap(),
 ) {
     init {
         require(normalizationLufs == null || normalizationLufs in -24.0..-14.0) { "Invalid normalization target" }
@@ -159,6 +164,9 @@ data class ProjectSnapshot(
     val pendingSections: List<PendingTakeSection> = emptyList(),
     val recordedSectionIds: Set<String> = emptySet(),
     val redo: List<TimelineState> = emptyList(),
+    val pendingRecordingReview: String? = null,
+    val takeGroups: List<TakeGroup> = emptyList(),
+    val pendingRetakes: Map<String, String> = emptyMap(),
 ) {
     val durationFrames: Long get() = timeline.durationFrames
 }
@@ -167,10 +175,33 @@ internal val ProjectSnapshot.revisions: Sequence<TimelineState>
     get() = sequenceOf(timeline) + undo.asSequence() + redo.asSequence()
 
 internal fun TimelineState.withCleanup(settings: CleanupSettings, sectionId: String?): TimelineState {
-    if (sectionId == null) return copy(cleanup = settings, sections = sections.map { it.copy(cleanup = null) })
-    require(sections.any { it.id == sectionId }) { "Section no longer exists" }
-    val sectionSettings = settings.takeUnless { it == cleanup }
-    return copy(sections = sections.map { section ->
-        if (section.id == sectionId) section.copy(cleanup = sectionSettings) else section
-    })
+    val updated = if (sectionId == null) copy(cleanup = settings, sections = sections.map { it.copy(cleanup = null) })
+    else {
+        require(sections.any { it.id == sectionId }) { "Section no longer exists" }
+        copy(sections = sections.map { section ->
+            if (section.id == sectionId) section.copy(cleanup = settings.takeUnless { it == cleanup }) else section
+        })
+    }
+    val rack = effects ?: return updated
+    val scope = EffectScope(sectionId)
+    val kinds = setOf(EffectKind.NOISE, EffectKind.RUMBLE)
+    // The original whole-book control also reset section cleanup; passage bypasses still belong to their ranges.
+    val kept = rack.filterNot { it.kind in kinds && it.scope.passage.isEmpty() && (sectionId == null || it.scope == scope) }
+    val noise = if (settings.automatic) -1.0 else settings.noiseReduction
+    val controls = buildList {
+        for ((kind, value) in listOf(EffectKind.NOISE to noise, EffectKind.RUMBLE to settings.rumbleHz)) {
+            if (value != 0.0) add(AudioEffect(kind, scope, value))
+            else if (sectionId != null) kept.lastOrNull { it.kind == kind && it.scope == EffectScope() && it.enabled }
+                ?.let { add(it.copy(scope = scope, enabled = false)) }
+        }
+    }
+    return updated.copy(effects = kept + controls).resolveRack()
+}
+
+internal fun TimelineState.withNormalization(targetLufs: Double?): TimelineState {
+    val updated = copy(normalizationLufs = targetLufs)
+    val rack = effects ?: return updated
+    val existing = rack.firstOrNull { it.kind == EffectKind.NORMALIZE && it.scope == EffectScope() }
+    return if (targetLufs != null) updated.changeEffect(AudioEffect(EffectKind.NORMALIZE, EffectScope(), targetLufs))
+        else if (existing != null) updated.changeEffect(existing, remove = true) else updated
 }

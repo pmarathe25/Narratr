@@ -3,7 +3,25 @@ package dev.narratr.data
 import kotlinx.serialization.Serializable
 
 @Serializable
-enum class EffectKind { NORMALIZE, GAIN, TEMPO, NOISE, RUMBLE }
+enum class EffectKind { NORMALIZE, GAIN, TEMPO, NOISE, RUMBLE, EQUALIZER, COMPRESSOR, DEESSER }
+
+val EQ_BAND_FREQUENCIES = listOf(100, 300, 1000, 3000, 8000)
+internal val FLAT_EQ_BANDS_DB = List(EQ_BAND_FREQUENCIES.size) { 0.0 }
+
+private fun validBands(bands: List<Double>) = bands.size == EQ_BAND_FREQUENCIES.size && bands.all { it in -12.0..12.0 }
+
+@Serializable
+data class VoiceSettings(
+    val eqBandsDb: List<Double> = FLAT_EQ_BANDS_DB,
+    val compression: Double = 0.0,
+    val deEssing: Double = 0.0,
+) {
+    init {
+        require(validBands(eqBandsDb) && compression in 0.0..1.0 && deEssing in 0.0..1.0)
+    }
+
+    internal val active get() = eqBandsDb.any { it != 0.0 } || compression > 0.0 || deEssing > 0.0
+}
 
 @Serializable
 data class SourceRange(val takeId: String, val from: Long, val until: Long) {
@@ -18,12 +36,35 @@ data class EffectScope(val sectionId: String? = null, val passage: List<SourceRa
 }
 
 @Serializable
+data class SelectionMarker(val scope: EffectScope, val number: Int)
+
+internal fun TimelineState.markersForSelections(): List<SelectionMarker> {
+    val scopes = (savedSelections + effectRack().map { it.scope }.filter { it.passage.isNotEmpty() }).toSet()
+    val retained = selectionMarkers.filter { it.scope in scopes }
+    val known = retained.mapTo(mutableSetOf()) { it.scope }
+    var next = selectionMarkers.maxOfOrNull { it.number } ?: 0
+    return retained + scopes.filterNot { it in known }.map { SelectionMarker(it, ++next) }
+}
+
+internal fun TimelineState.withMarkerIdentities(): TimelineState {
+    val markers = markersForSelections()
+    return if (markers == selectionMarkers) this else copy(selectionMarkers = markers)
+}
+
+internal fun List<Section>.numberedSections(): List<Section> {
+    if (all { it.markerNumber > 0 }) return this
+    var next = maxOfOrNull { it.markerNumber } ?: 0
+    return map { if (it.markerNumber > 0) it else it.copy(markerNumber = ++next) }
+}
+
+@Serializable
 data class AudioEffect(
     val kind: EffectKind,
     val scope: EffectScope,
     val value: Double,
     val enabled: Boolean = true,
     val gainBeforeMastering: Boolean = false,
+    val eqBandsDb: List<Double> = FLAT_EQ_BANDS_DB,
 ) {
     init {
         require(when (kind) {
@@ -32,6 +73,8 @@ data class AudioEffect(
             EffectKind.TEMPO -> value in 0.5..2.0
             EffectKind.NOISE -> value == -1.0 || value in 0.0..1.0
             EffectKind.RUMBLE -> value in 0.0..<SAMPLE_RATE / 2.0
+            EffectKind.EQUALIZER -> value == 0.0 && validBands(eqBandsDb)
+            EffectKind.COMPRESSOR, EffectKind.DEESSER -> value in 0.0..1.0
         })
     }
 }
@@ -97,7 +140,8 @@ internal fun TimelineState.effectRack(): List<AudioEffect> = effects ?: buildLis
     for (span in spans) {
         val scope = EffectScope(passage = listOf(SourceRange(span.takeId, span.sourceStart, span.sourceEnd)))
         if (span.rate != 1.0) add(AudioEffect(EffectKind.TEMPO, scope, span.rate, span.tempoEnabled))
-        if (span.gainDb != 0.0) add(AudioEffect(EffectKind.GAIN, scope, span.gainDb, gainBeforeMastering = true))
+        val adjustment = span.gainDb - span.matchGainDb
+        if (adjustment != 0.0) add(AudioEffect(EffectKind.GAIN, scope, adjustment, gainBeforeMastering = true))
     }
     // A 1.5 bypass covers both cleanup controls. Preserve the value of each configured
     // control so the first press of its switch restores the sound it previously had.
@@ -114,11 +158,14 @@ internal fun TimelineState.effectRack(): List<AudioEffect> = effects ?: buildLis
 }
 
 internal fun TimelineState.changeEffect(effect: AudioEffect, remove: Boolean = false): TimelineState {
-    val rack = effectRack().toMutableList()
+    // Normalize older matching overrides before changing a parent, while its old setting is still known.
+    val original = effectRack()
+    val inherited = inheritedRack(original)
+    val baseline = retainInheritedPassages(original, inherited)
+    val rack = inherited.toMutableList()
     val index = rack.indexOfFirst { it.kind == effect.kind && it.scope == effect.scope }
     if (remove) {
-        if (index < 0) return this
-        rack.removeAt(index)
+        if (index >= 0) rack.removeAt(index)
     } else {
         // A fresh adjustment should win throughout this passage, including portions
         // later edited by another passage of the same kind. Keep both edits reversible.
@@ -132,14 +179,89 @@ internal fun TimelineState.changeEffect(effect: AudioEffect, remove: Boolean = f
         if (shadowed) rack.removeAt(index)
         if (shadowed || index < 0) rack += effect else rack[index] = effect
     }
-    return copy(effects = rack).resolveRack()
+    val next = inheritedRack(rack)
+    val kept = baseline.retainInheritedPassages(rack, next, known = original)
+    if (next == original && kept === this && (effects != null || index < 0)) return this
+    return kept.withMarkerIdentities().compileRack(next).withMarkerIdentities()
 }
 
-internal data class ScopedEffect(val effect: AudioEffect, val mixed: Boolean = false)
+private fun AudioEffect.sameSetting(other: AudioEffect?) = other != null && kind == other.kind &&
+    enabled == other.enabled && value == other.value &&
+    (kind != EffectKind.GAIN || gainBeforeMastering == other.gainBeforeMastering) &&
+    (kind != EffectKind.EQUALIZER || eqBandsDb == other.eqBandsDb)
+
+/** Preserve each effective value when the original range-based API toggles or increments a mixed passage. */
+internal fun TimelineState.editRackRange(start: Long, end: Long, kinds: Set<EffectKind>,
+                                        edit: (EffectKind, AudioEffect?) -> AudioEffect?): TimelineState {
+    require(start >= 0L && start < end && end <= durationFrames) { "Invalid timeline range" }
+    val layout = TimelineLayout(spans)
+    val scope = layout.passage(start, end)
+    val rack = effectRack().filter { it.kind in kinds }
+    val writes = linkedMapOf<AudioEffect, MutableList<SourceRange>>()
+    forEachEffectRegion(layout, rack, scope) { piece, from, until, applicable ->
+        for (kind in kinds) {
+            val current = applicable[kind]?.value
+            val next = edit(kind, current) ?: continue
+            if (next.sameSetting(current)) continue
+            val parts = writes.getOrPut(next.copy(scope = EffectScope())) { mutableListOf() }
+            val last = parts.lastOrNull()
+            if (last?.takeId == piece.span.takeId && last.until == from) parts[parts.lastIndex] = last.copy(until = until)
+            else parts += SourceRange(piece.span.takeId, from, until)
+        }
+    }
+    return writes.entries.fold(this) { state, (effect, parts) -> state.changeEffect(effect.copy(scope = EffectScope(passage = parts))) }
+}
+
+/** Keep bypasses explicit; drop enabled copies only when every source frame inherits that setting. */
+private fun TimelineState.inheritedRack(rack: List<AudioEffect>): List<AudioEffect> {
+    if (rack.size < 2) return rack
+    val layout by lazy(LazyThreadSafetyMode.NONE) { TimelineLayout(spans) }
+    val predecessors = mutableMapOf<EffectKind, MutableList<AudioEffect>>()
+    val redundant = mutableSetOf<Int>()
+    for ((index, effect) in rack.withIndex().sortedBy { it.value.scope.priority }) {
+        val prior = predecessors.getOrPut(effect.kind) { mutableListOf() }
+        val inherited = when {
+            !effect.enabled || effect.scope.priority == 0 -> false
+            effect.scope.sectionId != null -> effect.sameSetting(prior.lastOrNull { it.scope.priority == 0 })
+            else -> {
+                val intersecting = prior.filter { other -> other.scope.passage.isEmpty() || other.scope.passage.any { otherPart ->
+                    effect.scope.passage.any { part -> part.takeId == otherPart.takeId && part.from < otherPart.until && otherPart.from < part.until }
+                } }
+                if (intersecting.none(effect::sameSetting)) {
+                    prior += effect
+                    continue
+                }
+                var covered = 0L
+                var uniform = true
+                forEachEffectRegion(layout, intersecting, effect.scope) { _, from, until, applicable ->
+                    covered += until - from
+                    if (!effect.sameSetting(applicable[effect.kind]?.value)) uniform = false
+                }
+                // A dormant fragment may return on undo or when switching takes. Preserve its setting.
+                uniform && covered == effect.scope.passage.sumOf { it.until - it.from }
+            }
+        }
+        if (inherited) redundant += index else prior += effect
+    }
+    return if (redundant.isEmpty()) rack else rack.filterIndexed { index, _ -> index !in redundant }
+}
+
+/** An existing effects-only range remains selectable after its last local setting becomes inherited. */
+private fun TimelineState.retainInheritedPassages(before: List<AudioEffect>, after: List<AudioEffect>,
+                                                  known: List<AudioEffect> = before): TimelineState {
+    if (before === after) return this
+    val remaining = after.mapTo(mutableSetOf()) { it.scope }
+    val lost = before.map { it.scope }.distinct().filter { scope ->
+        scope.passage.isNotEmpty() && scope !in remaining && scope !in savedSelections && known.any { it.scope == scope }
+    }
+    return if (lost.isEmpty()) this else withMarkerIdentities().copy(savedSelections = savedSelections + lost)
+}
+
+internal data class ScopedEffect(val effect: AudioEffect, val mixed: Boolean = false, val multipleOrigins: Boolean = false)
 
 /** Settings displayed in the rack. On a passage, account for every audible override in it. */
 internal fun TimelineState.effectsFor(scope: EffectScope): Map<EffectKind, ScopedEffect> {
-    val rack = effectRack()
+    val rack = inheritedRack(effectRack())
     if (scope.passage.isEmpty()) {
         return rack.filter { it.scope == EffectScope() || it.scope == scope }
             .sortedBy { it.scope.priority }.associate { it.kind to ScopedEffect(it) }
@@ -151,9 +273,10 @@ internal fun TimelineState.effectsFor(scope: EffectScope): Map<EffectKind, Scope
     }
     return buildMap {
         for ((kind, settings) in values) {
-            val representative = rack.find { it.kind == kind && it.scope == scope }
-                ?: settings.firstOrNull { it != null } ?: continue
-            put(kind, ScopedEffect(representative, settings.size > 1 || representative !in settings))
+            val representative = settings.firstOrNull { it?.scope == scope } ?: settings.firstOrNull { it != null } ?: continue
+            val mixed = settings.any { !representative.sameSetting(it) }
+            val levels = settings.filterNotNull().map { if (it.scope == scope) 3 else it.scope.priority }.distinct()
+            put(kind, ScopedEffect(representative, mixed, multipleOrigins = !mixed && levels.size > 1))
         }
     }
 }
@@ -166,7 +289,7 @@ private inline fun TimelineState.forEachEffectRegion(
     layout: TimelineLayout,
     rack: List<AudioEffect>,
     within: EffectScope? = null,
-    visit: (TimelineSpan, Long, Long, Map<EffectKind, IndexedValue<AudioEffect>>) -> Unit,
+    visit: (TimelineLayout.PlacedSpan, Long, Long, Map<EffectKind, IndexedValue<AudioEffect>>) -> Unit,
 ) {
     val ordered = rack.withIndex().sortedBy { it.value.scope.priority }
     val sectionCuts = if (rack.any { it.scope.sectionId != null }) sections.map { it.frame }.toLongArray() else longArrayOf()
@@ -183,29 +306,106 @@ private inline fun TimelineState.forEachEffectRegion(
                 val scope = effect.scope
                 (scope.sectionId == null || section == scope.sectionId) && scope.contains(span.takeId, from)
             }.associateBy { it.value.kind }
-            visit(span, from, until, applicable)
+            visit(piece, from, until, applicable)
+        }
+    }
+}
+
+internal enum class BandStyle { Plain, Enabled, Bypassed, Overridden }
+
+internal data class SelectionEffectBand(val start: Long, val end: Long, val number: Int, val lane: Int, val style: BandStyle)
+
+/** Place each selection on its own lane where it overlaps another. The fill follows audible effect precedence. */
+internal fun TimelineState.selectionEffectBands(layout: TimelineLayout): List<SelectionEffectBand> {
+    val markers = markersForSelections()
+    if (markers.isEmpty()) return emptyList()
+    val passages = effectRack().filter { it.scope.passage.isNotEmpty() }
+    val local = passages.groupBy { it.scope }
+    val audible = mutableMapOf<EffectScope, MutableList<Pair<FrameInterval, BandStyle>>>()
+    if (passages.isNotEmpty()) forEachEffectRegion(layout, passages) { piece, from, until, applicable ->
+        val start = piece.start + piece.span.outputOffset(from)
+        val end = piece.start + piece.span.outputOffset(until)
+        if (start < end) for ((scope, effects) in applicable.values.groupBy { it.value.scope }) {
+            val style = if (effects.any { it.value.enabled }) BandStyle.Enabled else BandStyle.Bypassed
+            audible.getOrPut(scope) { mutableListOf() }.add(FrameInterval(start, end) to style)
+        }
+    }
+    val extents = markers.map { it to layout.intervals(it.scope, emptyList()) }.filter { it.second.isNotEmpty() }
+        .sortedWith(compareBy({ it.second.first().start }, { it.first.number }))
+    val laneEnds = mutableListOf<Long>()
+    return buildList {
+        for ((marker, intervals) in extents) {
+            val available = laneEnds.indexOfFirst { it <= intervals.first().start }
+            val lane = if (available >= 0) available else laneEnds.size.also { laneEnds += 0 }
+            laneEnds[lane] = intervals.last().end
+            val uncovered = when {
+                marker.scope !in local -> BandStyle.Plain
+                local.getValue(marker.scope).any { it.enabled } -> BandStyle.Overridden
+                else -> BandStyle.Bypassed
+            }
+            fun append(from: Long, until: Long, style: BandStyle) {
+                if (from >= until) return
+                val last = lastOrNull()
+                if (last != null && last.number == marker.number && last.end == from && last.style == style) {
+                    this[lastIndex] = last.copy(end = until)
+                } else add(SelectionEffectBand(from, until, marker.number, lane, style))
+            }
+            val wins = audible[marker.scope].orEmpty()
+            var index = 0
+            for (extent in intervals) {
+                var cursor = extent.start
+                while (index < wins.size && wins[index].first.start < extent.end) {
+                    val (range, style) = wins[index++]
+                    append(cursor, range.start, uncovered)
+                    append(range.start, range.end, style)
+                    cursor = range.end
+                }
+                append(cursor, extent.end, uncovered)
+            }
         }
     }
 }
 
 /** Resolve narrow scopes last. Bypassed overrides retain their original settings in the rack. */
 internal fun TimelineState.resolveRack(): TimelineState {
-    val rack = effects ?: return this
+    val stored = effects ?: return this
+    val rack = inheritedRack(stored)
+    return retainInheritedPassages(stored, rack).compileRack(rack)
+}
+
+private fun TimelineState.compileRack(rack: List<AudioEffect>): TimelineState {
     val layout = TimelineLayout(spans)
     val output = buildList {
-        forEachEffectRegion(layout, rack) { span, from, until, applicable ->
+        forEachEffectRegion(layout, rack) { piece, from, until, applicable ->
+            val span = piece.span
             val active = applicable.filterValues { it.value.enabled }
             val noise = active[EffectKind.NOISE]?.value?.value ?: 0.0
             val cleanup = CleanupSettings(active[EffectKind.RUMBLE]?.value?.value ?: 0.0,
                 noise.coerceAtLeast(0.0), automatic = noise == -1.0)
             val gain = active[EffectKind.GAIN]?.value
+            val voice = VoiceSettings(active[EffectKind.EQUALIZER]?.value?.eqBandsDb ?: FLAT_EQ_BANDS_DB,
+                active[EffectKind.COMPRESSOR]?.value?.value ?: 0.0, active[EffectKind.DEESSER]?.value?.value ?: 0.0)
             add(span.copy(sourceStart = from, sourceEnd = until,
                 rate = active[EffectKind.TEMPO]?.value?.value ?: 1.0, tempoEnabled = true,
                 gainDb = span.matchGainDb + (gain?.value ?: 0.0),
                 outputGainDb = gain?.takeUnless { it.gainBeforeMastering }?.value ?: 0.0,
                 cleanupEnabled = null, processing = cleanup.takeIf { it.configured },
+                voice = voice.takeIf { it.active },
                 normalizationIndex = active[EffectKind.NORMALIZE]?.index))
         }
     }.coalesced()
-    return TimelineEditor.retime(this, layout, output)
+    return TimelineEditor.retime(if (rack === effects) this else copy(effects = rack), layout, output)
+}
+
+/** Recompile indices and scope-based normalization only for saved racks that contained redundant overrides. */
+internal fun ProjectSnapshot.restoreEffectInheritance(): ProjectSnapshot {
+    fun restore(state: TimelineState): TimelineState {
+        val stored = state.effects ?: return state
+        val rack = state.inheritedRack(stored)
+        return if (rack === stored) state else state.retainInheritedPassages(stored, rack).compileRack(rack).withMarkerIdentities()
+    }
+    val current = restore(timeline)
+    val past = undo.map(::restore)
+    val future = redo.map(::restore)
+    return if (current === timeline && past == undo && future == redo) this else copy(timeline = current, undo = past, redo = future)
 }

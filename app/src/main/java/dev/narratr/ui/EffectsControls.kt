@@ -33,6 +33,9 @@ private data class EffectControl(val label: String, val icon: Int, val initial: 
 private val controls = mapOf(
     EffectKind.NOISE to EffectControl("Noise reduction", R.drawable.ic_noise, -1.0, 0f, 1f, .01f),
     EffectKind.RUMBLE to EffectControl("Rumble filter", R.drawable.ic_rumble, 80.0, 20f, 180f, 1f),
+    EffectKind.EQUALIZER to EffectControl("Graphic EQ", R.drawable.ic_equalizer, 0.0, -12f, 12f, 1f),
+    EffectKind.COMPRESSOR to EffectControl("Compressor", R.drawable.ic_compressor, .4, 0f, 1f, .01f),
+    EffectKind.DEESSER to EffectControl("De-esser", R.drawable.ic_deesser, .4, 0f, 1f, .01f),
     EffectKind.TEMPO to EffectControl("Tempo", R.drawable.ic_tempo, 1.1, .5f, 2f, .01f),
     EffectKind.NORMALIZE to EffectControl("Normalization", R.drawable.ic_normalize, -19.0, -24f, -14f, .5f),
     EffectKind.GAIN to EffectControl("Loudness", R.drawable.ic_gain, 3.0, -12f, 12f, .5f),
@@ -44,6 +47,8 @@ private fun AudioEffect.readout(): String = when (kind) {
     EffectKind.TEMPO -> "%.2f×".format(Locale.ROOT, value)
     EffectKind.NOISE -> if (value < 0) "Auto" else "${(value * 100).roundToInt()}%"
     EffectKind.RUMBLE -> "${value.roundToInt()} Hz"
+    EffectKind.EQUALIZER -> if (eqBandsDb.all { it == 0.0 }) "Flat" else "Custom"
+    EffectKind.COMPRESSOR, EffectKind.DEESSER -> "${(value * 100).roundToInt()}%"
 }
 
 @Composable
@@ -53,20 +58,20 @@ internal fun Glyph(icon: Int, label: String? = null, tint: Color = androidx.comp
 }
 
 @Composable
-internal fun ScopeBar(active: Int, enabled: Boolean, hasAudio: Boolean, hasSections: Boolean,
+internal fun ScopeBar(active: ScopeTab, enabled: Boolean, hasAudio: Boolean, hasSections: Boolean,
                       onBook: () -> Unit, onSection: () -> Unit, onSelection: () -> Unit) {
     Row(Modifier.fillMaxWidth().background(PanelRaised, RoundedCornerShape(12.dp)).padding(4.dp)) {
-        listOf(Triple("Book", R.drawable.ic_library, onBook), Triple("Section", R.drawable.ic_section, onSection),
-            Triple("Selection", R.drawable.ic_range, onSelection)).forEachIndexed { index, (label, icon, click) ->
-            val allowed = enabled && (index == 0 || if (index == 1) hasSections else hasAudio)
+        listOf(Triple(ScopeTab.Book, R.drawable.ic_library, onBook), Triple(ScopeTab.Section, R.drawable.ic_section, onSection),
+            Triple(ScopeTab.Selection, R.drawable.ic_range, onSelection)).forEach { (tab, icon, click) ->
+            val allowed = enabled && (tab == ScopeTab.Book || if (tab == ScopeTab.Section) hasSections else hasAudio)
             Row(Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
-                .background(if (active == index) Paper else Color.Transparent)
+                .background(if (active == tab) Paper else Color.Transparent)
                 .clickable(enabled = allowed, role = Role.Tab, onClick = click)
-                .semantics { selected = active == index }.heightIn(min = 48.dp),
+                .semantics { selected = active == tab }.heightIn(min = 48.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
-                val color = if (active == index) Panel else if (allowed) Paper else Muted.copy(alpha = .6f)
+                val color = if (active == tab) Panel else if (allowed) Paper else Muted.copy(alpha = .6f)
                 Glyph(icon, tint = color, modifier = Modifier.size(16.dp))
-                Text(label, color = color, style = MaterialTheme.typography.labelLarge)
+                Text(tab.name, color = color, style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -89,6 +94,8 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
     val available = controls.keys - visible.keys
     val editable = enabled && scope != null
     Column(Modifier.fillMaxWidth().padding(top = 14.dp).clip(RoundedCornerShape(16.dp)).background(Panel)) {
+        Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp)) { scopeControls() }
+        HorizontalDivider(color = FineLine)
         Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 2.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("Effects", Modifier.weight(1f), color = Paper, style = MaterialTheme.typography.titleLarge)
@@ -106,10 +113,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp)) { scopeControls() }
-        if (scope?.sectionId != null) Text(scopeLabel, Modifier.padding(start = 14.dp, top = 2.dp, bottom = 4.dp),
-            color = Accent, style = MaterialTheme.typography.labelLarge)
-        if (rows.isEmpty()) {
+        if (scope != null && rows.isEmpty()) {
             Text("No effects", Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 16.dp),
                 color = Muted, style = MaterialTheme.typography.bodyMedium)
         }
@@ -117,7 +121,9 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
             val fx = setting.effect
             val control = controls.getValue(fx.kind)
             val from = when {
-                setting.mixed || fx.scope == scope -> null
+                setting.mixed -> null
+                setting.multipleOrigins -> "From multiple scopes"
+                fx.scope == scope -> null
                 fx.scope.passage.isNotEmpty() -> "From selection"
                 fx.scope.sectionId != null -> "From section"
                 else -> "From book"
@@ -154,24 +160,38 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
     val existing = local.find { it.kind == kind }
     val inherited = visible[kind]?.effect
     var value by rememberSaveable(kind, scope) { mutableDoubleStateOf(inherited?.value ?: control.initial) }
-    val effect = AudioEffect(kind, scope, value, existing?.enabled ?: true, inherited?.gainBeforeMastering ?: false)
+    var gains by rememberSaveable(kind, scope) { mutableStateOf((inherited?.eqBandsDb ?: FLAT_EQ_BANDS_DB).toDoubleArray()) }
+    val effect = AudioEffect(kind, scope, value, existing?.enabled ?: inherited?.enabled ?: true,
+        inherited?.gainBeforeMastering ?: false,
+        eqBandsDb = gains.toList())
     fun close() { model.stopPlayback(); detail = null }
     AlertDialog(onDismissRequest = ::close, icon = { Glyph(control.icon) }, title = { Text(control.label) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(scopeLabel, color = Muted, style = MaterialTheme.typography.labelMedium)
-                Text(effect.readout(), style = MaterialTheme.typography.headlineLarge, color = Paper)
+                if (kind == EffectKind.EQUALIZER) {
+                    GraphicEqualizer(effect.eqBandsDb, onBand = { index, gain ->
+                        gains = gains.copyOf().also { it[index] = gain }
+                    }, onReset = { gains = FLAT_EQ_BANDS_DB.toDoubleArray() })
+                } else {
+                    Text(effect.readout(), style = MaterialTheme.typography.headlineLarge, color = Paper)
+                    when (kind) {
+                        EffectKind.COMPRESSOR -> Text("Evens out louder phrases.", color = Muted)
+                        EffectKind.DEESSER -> Text("Softens sharp S and SH sounds.", color = Muted)
+                        else -> Unit
+                    }
+                }
                 if (kind == EffectKind.NOISE) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Automatic", Modifier.weight(1f))
                         Switch(value < 0, onCheckedChange = { value = if (it) -1.0 else .5 })
                     }
                 }
-                if (value >= 0 || kind != EffectKind.NOISE) Slider(
+                if (kind != EffectKind.EQUALIZER && (value >= 0 || kind != EffectKind.NOISE)) Slider(
                     value = value.toFloat().coerceIn(control.min, control.max),
                     onValueChange = { value = ((it.toDouble() / control.step).roundToInt() * control.step.toDouble() * 100).roundToInt() / 100.0 },
                     valueRange = control.min..control.max, modifier = Modifier.semantics { contentDescription = control.label })
-                if (range.length > 0) EffectPreviewButtons(model, value, "Preview") { adjusted ->
+                if (range.length > 0) EffectPreviewButtons(model, effect, "Preview") { adjusted ->
                     val edit = book.timeline.changeEffect(effect.copy(enabled = adjusted))
                     val before = TimelineLayout(book.timeline.spans)
                     val after = TimelineLayout(edit.spans)
@@ -185,6 +205,9 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     Text("Remove effect", color = RecordingRed)
                 }
             }
-        }, confirmButton = { TextButton(onClick = { close(); onChange(effect, false) }) { Text(if (existing == null) "Add" else "Save") } },
+        }, confirmButton = { TextButton(onClick = {
+            close()
+            if (visible[kind]?.mixed == true || effect != inherited?.copy(scope = scope)) onChange(effect, false)
+        }) { Text(if (inherited == null) "Add" else "Save") } },
         dismissButton = { TextButton(onClick = ::close) { Text("Cancel") } })
 }

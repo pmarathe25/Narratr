@@ -16,9 +16,17 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.audio.AudioRenderer
+import dev.narratr.data.AudioEffect
+import dev.narratr.data.EffectKind
+import dev.narratr.data.TimelineLayout
+import dev.narratr.data.TimelineSpan
+import dev.narratr.data.TimelineState
+import dev.narratr.data.changeEffect
+import dev.narratr.data.passage
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.recording.CaptureMode
@@ -40,7 +48,7 @@ class WaveformGestureTest {
         val capture = CaptureState(book.id, "take", CaptureMode.Append, CapturePhase.Recording,
             capturedFrames = SAMPLE_RATE * 60L)
         restore.setContent {
-            Editor(book, capture, model, onBack = {}, onDrive = {}, onExport = { _, _ -> })
+            Editor(book, capture, model, onBack = {}, onSettings = {}, onExport = { _, _ -> })
         }
         val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
         wave.performSemanticsAction(SemanticsActions.SetProgress) { it(.25f) }
@@ -55,11 +63,12 @@ class WaveformGestureTest {
         val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
         val window = WaveWindow(SAMPLE_RATE * 2L, SAMPLE_RATE * 8L)
         var selected by mutableStateOf<Selection?>(null)
+        val finished = mutableListOf<Selection>()
         compose.setContent {
             Column {
                 Waveform(ProjectSnapshot("p", "Passage"), remember { WaveformCache(AudioRenderer(files)) },
                     window, window.end, 0, null, emptyList(), false, selected,
-                    { error("Unexpected seek") }, {}, { selected = it })
+                    { error("Unexpected seek") }, {}, { selected = it }, { finished += it })
             }
         }
         val ruler = compose.onNodeWithContentDescription("Timeline ruler")
@@ -83,7 +92,36 @@ class WaveformGestureTest {
             moveTo(Offset(width * .125f, centerY))
             up()
         }
-        compose.runOnIdle { assertEquals(Selection(window.frame(.125f), window.frame(.875f)), selected) }
+        compose.runOnIdle {
+            assertEquals(Selection(window.frame(.125f), window.frame(.875f)), selected)
+            assertEquals(4, finished.size)
+            assertEquals(selected, finished.last())
+        }
+    }
+
+    @Test fun overlappingSelectionBandsKeepTheirNumbersAndAllLanesAreReachable() {
+        val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
+        val duration = 10L * SAMPLE_RATE
+        val timeline = TimelineState(spans = listOf(TimelineSpan("voice", 0, duration)))
+        val layout = TimelineLayout(timeline.spans)
+        val ranges = (1..4).map { layout.passage(it.toLong() * SAMPLE_RATE, duration) }
+        val marked = timeline.copy(savedSelections = ranges)
+            .changeEffect(AudioEffect(EffectKind.GAIN, ranges.first(), 2.0))
+            .changeEffect(AudioEffect(EffectKind.NOISE, ranges[1], 0.5, enabled = false))
+        val book = ProjectSnapshot("book", "Overlaps", timeline = marked)
+        compose.setContent {
+            Column {
+                Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, duration),
+                    duration, 0, null, emptyList(), false, null, {}, {}, null)
+            }
+        }
+        val ruler = compose.onNodeWithContentDescription("Timeline ruler")
+        fun expect(text: String) = ruler.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text))
+        expect("Selection 1, effects enabled. Selection 2, effects bypassed. Selection 3, saved range")
+        compose.onNodeWithContentDescription("Show 1 more selection").performClick()
+        expect("Selection 4, saved range")
+        compose.onNodeWithContentDescription("Show 3 more selections").performClick()
+        expect("Selection 1, effects enabled. Selection 2, effects bypassed. Selection 3, saved range")
     }
 
     @Test fun pinchStaysAnchoredAndOneFingerDragOnlyPans() {

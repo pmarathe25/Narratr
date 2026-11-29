@@ -16,6 +16,10 @@ import dev.narratr.data.TimelineJoin
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import dev.narratr.data.changeEffect
+import dev.narratr.data.keepVersion
+import dev.narratr.data.prepareTake
+import dev.narratr.data.previewTake
+import dev.narratr.data.ORIGINAL_TAKE_VERSION
 import java.io.File
 import java.io.OutputStream
 import kotlin.math.PI
@@ -111,6 +115,122 @@ class AudioRendererTest {
         val cleaned = trimmed.changeEffect(AudioEffect(EffectKind.RUMBLE, passage, 60.0))
         assertTrue(analysisReads(cleaned) > 0)
         assertTrue(analysisReads(cleaned.changeEffect(AudioEffect(EffectKind.TEMPO, passage, 1.25))) > 0)
+        for (kind in listOf(EffectKind.COMPRESSOR, EffectKind.DEESSER)) {
+            assertTrue(analysisReads(cleaned.changeEffect(AudioEffect(kind, passage, 0.5))) > 0)
+        }
+        val eq = AudioEffect(EffectKind.EQUALIZER, passage, 0.0, eqBandsDb = listOf(0.0, 4.0, 0.0, 0.0, 0.0))
+        assertTrue(analysisReads(cleaned.changeEffect(eq)) > 0)
+    }
+
+    @Test
+    fun scopedVoiceEffectsSurviveSerializationAndMatchSoughtPreviewAtTempo() {
+        val take = source(temporary.root, "voice", SAMPLE_RATE * 5) {
+            (tone(it, 300, 8400) + tone(it, 7200, 4400)).toShort()
+        }
+        val state = TimelineState(spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), normalizationLufs = null)
+            .changeEffect(AudioEffect(EffectKind.TEMPO, EffectScope(), 1.1))
+        val book = ProjectSnapshot("id", "Voice FX", listOf(take), state)
+        val scope = EffectScope(passage = listOf(SourceRange(take.id, SAMPLE_RATE / 2L, 4L * SAMPLE_RATE)))
+        val eq = AudioEffect(EffectKind.EQUALIZER, scope, 0.0, eqBandsDb = listOf(0.0, 6.0, 0.0, -3.0, 0.0))
+        val compressor = AudioEffect(EffectKind.COMPRESSOR, scope, .8)
+        val deEsser = AudioEffect(EffectKind.DEESSER, scope, .7)
+        val renderer = AudioRenderer(temporary.root)
+        val edited = state.changeEffect(eq).changeEffect(compressor).changeEffect(deEsser)
+        val persisted = kotlinx.serialization.json.Json.decodeFromString<TimelineState>(
+            kotlinx.serialization.json.Json.encodeToString(TimelineState.serializer(), edited))
+        assertEquals(edited, persisted)
+        val original = rendered(renderer, book)
+        val full = rendered(renderer, book.copy(timeline = persisted))
+        val from = persisted.spans.first().frameCount.toInt()
+        val to = full.size - persisted.spans.last().frameCount.toInt()
+        assertArrayEquals(original.copyOf(from), full.copyOf(from))
+        assertArrayEquals(original.copyOfRange(to, original.size), full.copyOfRange(to, full.size))
+        assertTrue(!original.copyOfRange(from, to).contentEquals(full.copyOfRange(from, to)))
+        // Audition after the warmup window through the same entry point as an export.
+        val seek = 3L * SAMPLE_RATE + 87
+        val preview = mutableListOf<Short>()
+        renderer.renderMastered(book.copy(timeline = persisted), {}, {}, seek, seek + 3100) { samples, count ->
+            for (i in 0 until count) preview.add(samples[i])
+        }
+        assertArrayEquals(full.copyOfRange(seek.toInt(), seek.toInt() + 3100), preview.toShortArray())
+        val bypass = persisted.changeEffect(eq.copy(enabled = false)).changeEffect(compressor.copy(enabled = false))
+            .changeEffect(deEsser, remove = true)
+        assertArrayEquals(original, rendered(renderer, book.copy(timeline = bypass)))
+    }
+
+    @Test
+    fun normalizationMeasuresTheProcessedVoiceAndOutputGainFollowsCompression() {
+        val take = source(temporary.root, "speech", 2 * SAMPLE_RATE) { tone(it, 1000, 14000) }
+        val scope = EffectScope()
+        val state = TimelineState(spans = listOf(TimelineSpan(take.id, 0, take.frameCount)))
+            .changeEffect(AudioEffect(EffectKind.COMPRESSOR, scope, 1.0))
+            .changeEffect(AudioEffect(EffectKind.EQUALIZER, scope, 0.0, eqBandsDb = listOf(0.0, 0.0, 3.0, 0.0, 0.0)))
+        val renderer = AudioRenderer(temporary.root)
+        fun loudness(timeline: TimelineState): Double {
+            val book = ProjectSnapshot("p", "Levels", listOf(take), timeline)
+            val meter = LoudnessMeter()
+            renderer.renderMastered(book, {}, {}) { samples, count ->
+                for (i in 0 until count) meter.add(normalized(samples[i]).toDouble())
+            }
+            return meter.integrated()
+        }
+        assertEquals(-19.0, loudness(state), .20)
+        assertEquals(-25.0, loudness(state.changeEffect(AudioEffect(EffectKind.GAIN, scope, -6.0))), .20)
+    }
+
+    @Test
+    fun revertingRetakeAcrossTakesRestoresTheOriginalMasteredExportSampleForSample() {
+        val one = source(temporary.root, "first", SAMPLE_RATE) { tone(it, 310, 8000) }
+        val two = source(temporary.root, "second", SAMPLE_RATE) { tone(it, 430, 1500) }
+        val replacement = source(temporary.root, "dub", SAMPLE_RATE / 2, TakeKind.RETAKE) { tone(it, 520, 2800) }
+        val timeline = TimelineState(spans = listOf(TimelineSpan(one.id, 0, one.frameCount), TimelineSpan(two.id, 0, two.frameCount)),
+            joins = listOf(TimelineJoin(one.frameCount, 480)), sections = listOf(Section("intro", "Intro", 0)))
+        val book = ProjectSnapshot("p", "Takes", listOf(one, two, replacement), timeline)
+        val renderer = AudioRenderer(temporary.root)
+        fun export(project: ProjectSnapshot): ShortArray {
+            val result = ShortArray(project.durationFrames.toInt())
+            var offset = 0
+            renderer.renderMastered(project, {}, {}) { samples, count ->
+                samples.copyInto(result, offset, 0, count)
+                offset += count
+            }
+            assertEquals(result.size, offset)
+            return result
+        }
+        val source = export(book)
+        val kept = book.prepareTake(replacement.id, SAMPLE_RATE * 3L / 4, SAMPLE_RATE * 3L / 2)
+            .keepVersion(replacement.id, replacement.id, 2.0, 240, true)
+        val active = kept.previewTake(replacement.id, replacement.id).book
+        assertTrue(!source.contentEquals(export(active)))
+        val originalPreview = active.previewTake(replacement.id, ORIGINAL_TAKE_VERSION)
+        assertArrayEquals(source, export(originalPreview.book))
+        assertArrayEquals(source, export(kept))
+        val local = EffectScope(passage = listOf(SourceRange(one.id, SAMPLE_RATE * 3L / 4, one.frameCount)))
+        val applied = kept.copy(timeline = kept.timeline.changeEffect(AudioEffect(EffectKind.GAIN, local, -6.0)))
+        val alternative = applied.previewTake(replacement.id, replacement.id)
+        // One third of the original region now takes up one third of the shorter recording.
+        val from = alternative.start + 1000
+        val to = from + 2500
+        val dry = rendered(renderer, active, from, to)
+        val adjusted = rendered(renderer, alternative.book, from, to)
+        assertEquals(-6.0, 10 * log10(energy(adjusted) / energy(dry)), .02)
+        assertArrayEquals(export(applied), export(alternative.book.previewTake(replacement.id, ORIGINAL_TAKE_VERSION).book))
+    }
+
+    @Test
+    fun sectionAndSelectionBypassesSilenceOnlyTheInheritedEffectInsideTheirOwnRanges() {
+        val take = source(temporary.root, "voice", 1000) { 1000.toShort() }
+        val original = TimelineState(spans = listOf(TimelineSpan("voice", 0, 1000)), normalizationLufs = null,
+            sections = listOf(Section("a", "A", 0), Section("b", "B", 500)))
+        val section = EffectScope("b")
+        val bookGain = AudioEffect(EffectKind.GAIN, EffectScope(), 6.0)
+        val bypass = bookGain.copy(scope = section, enabled = false)
+        val restored = bookGain.copy(scope = EffectScope(passage = listOf(SourceRange("voice", 600, 700))))
+        val localOff = bypass.copy(scope = EffectScope(passage = listOf(SourceRange("voice", 200, 300))))
+        val state = original.changeEffect(bookGain).changeEffect(bypass).changeEffect(restored).changeEffect(localOff)
+        val book = ProjectSnapshot("p", "Bypass", listOf(take), state)
+        assertArrayEquals(ShortArray(1000) { if (it < 200 || it in 300 until 500 || it in 600 until 700) 1995 else 1000 },
+            rendered(AudioRenderer(temporary.root), book))
     }
 
     @Test
@@ -286,6 +406,11 @@ class AudioRendererTest {
         val book = ProjectSnapshot("p", "Level match", listOf(voice), timeline)
         val estimate = AudioRenderer(temporary.root).estimateRetakeGain(book, SAMPLE_RATE.toLong(), SAMPLE_RATE * 2L, retake)
         assertEquals(0.0, estimate, 0.05)
+        val region = EffectScope(passage = listOf(SourceRange(voice.id, SAMPLE_RATE.toLong(), SAMPLE_RATE * 2L)))
+        val local = TimelineState(spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)), effects = emptyList())
+            .changeEffect(AudioEffect(EffectKind.GAIN, region, 6.0))
+        val matched = AudioRenderer(temporary.root).estimateRetakeGain(book.copy(timeline = local), SAMPLE_RATE.toLong(), SAMPLE_RATE * 2L, retake)
+        assertEquals(-6.0, matched, 0.05)
     }
 
     @Test

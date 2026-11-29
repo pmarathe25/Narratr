@@ -27,6 +27,13 @@ internal val RecordingRed = Color(0xFFAB4831)
 internal val MeterFace = Color(0xFF242C27)
 internal val MeterInk = Color(0xFFDCF28B)
 internal val MeterMuted = Color(0xFFAABAA9)
+private val selectionInks = listOf(Color(0xFF87D5C9), Color(0xFFC1AEED), Color(0xFFEBC97E),
+    Color(0xFF96C0E9), Color(0xFFE1ACC2), Color(0xFFB6CDA6))
+private val sectionInks = listOf(Color(0xFFAFC5DF), Color(0xFFD6AEC6), Color(0xFFC1CBA8),
+    Color(0xFFD1BFE2), Color(0xFFE0C997), Color(0xFFACCEC6))
+
+internal fun selectionInk(number: Int) = selectionInks[(number.coerceAtLeast(1) - 1) % selectionInks.size]
+internal fun sectionInk(number: Int) = sectionInks[(number.coerceAtLeast(1) - 1) % sectionInks.size]
 internal val MeterLive = Color(0xFFFF9C77)
 
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)

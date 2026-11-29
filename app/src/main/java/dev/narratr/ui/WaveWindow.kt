@@ -16,7 +16,7 @@ internal data class WaveWindow(val start: Long, val length: Long) {
     }
 
     fun transform(scale: Float, from: Float, to: Float, extent: Long): WaveWindow {
-        val maximum = minOf(300L * SAMPLE_RATE, extent.coerceAtLeast(1L))
+        val maximum = extent.coerceAtLeast(1L)
         val width = (length / scale.toDouble()).roundToLong().coerceIn(minOf(SAMPLE_RATE.toLong(), maximum), maximum)
         val left = frame(from) - (width * to.toDouble()).roundToLong()
         return WaveWindow(left.coerceIn(0L, extent - width), width)
