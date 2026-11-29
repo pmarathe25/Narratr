@@ -94,21 +94,25 @@ object TimelineEditor {
     ): TimelineState {
         require(replacement.rate == 1.0) { "A retake starts at its recorded pace" }
         require(fadeFrames >= 0L) { "Invalid crossfade length" }
+        requireRange(timeline, start, end)
         return replaceAudio(timeline, start, end, listOf(replacement),
             listOf(TimelineJoin(0, fadeFrames), TimelineJoin(replacement.frameCount, fadeFrames)))
     }
 
-    fun remove(timeline: TimelineState, start: Long, end: Long): TimelineState =
-        replaceAudio(timeline, start, end, emptyList(), emptyList())
+    fun remove(timeline: TimelineState, start: Long, end: Long): TimelineState {
+        requireRange(timeline, start, end)
+        return replaceAudio(timeline, start, end, emptyList(), emptyList())
+    }
 
     internal fun replaceAudio(
         timeline: TimelineState, start: Long, end: Long, replacement: List<TimelineSpan>, relativeJoins: List<TimelineJoin>,
     ): TimelineState {
-        requireRange(timeline, start, end)
+        require(start >= 0L && start <= end && end <= timeline.durationFrames) { "Invalid timeline range" }
+        if (start == end && replacement.isEmpty()) return timeline
         val before = TimelineLayout(timeline.spans)
         val cutStart = before.snapToSourceFrame(start)
         val cutEnd = before.snapToSourceFrame(end)
-        require(cutStart < cutEnd) { "Select a range containing source audio" }
+        require(cutStart < cutEnd || start == end) { "Select a range containing source audio" }
 
         val pieces = before.splitAt(cutStart, cutEnd)
         val spans = (pieces.filter { it.end <= cutStart }.map { it.span } +
@@ -124,7 +128,9 @@ object TimelineEditor {
         joins += relativeJoins.map { it.copy(frame = cutStart + it.frame) }
 
         // Regions wholly inside the replaced audio return if that audio is restored by undo or take switching.
-        val retained = timeline.takePlacements.filterValues { it.start < cutStart || it.end > cutEnd }
+        val retained = timeline.takePlacements.filterValues {
+            it.start < cutStart || it.end > cutEnd || (it.start == it.end && (it.start == cutStart || it.start == cutEnd))
+        }
         return remap(timeline.copy(takePlacements = retained), before, after, joins) { frame, anchor ->
             when {
                 frame < cutStart -> LocatedFrame(frame, anchor)
@@ -170,7 +176,7 @@ object TimelineEditor {
             for ((id, placement) in state.takePlacements) {
                 val from = map(placement.start, before.anchorAt(placement.start)).frame
                 val to = map(placement.end, before.anchorAt(placement.end)).frame
-                if (from < to) put(id, placement.copy(start = from, end = to))
+                if (from < to || placement.start == placement.end) put(id, placement.copy(start = from, end = to))
             }
         }
         return state.copy(

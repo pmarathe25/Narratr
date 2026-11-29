@@ -8,7 +8,7 @@
 
 ## Retakes
 
-Select a passage to record another take. Expand its waveform marker to compare the original and recorded alternatives. Tap a take to preview it, then choose which take appears in the main waveform and MP3 export. Switching takes keeps every recording.
+Select a passage to record another take. Expand its waveform marker to compare the original and recorded alternatives. Tap a take to preview it, then choose which take appears in the main waveform and MP3 export. Switching takes keeps every recording. A cut leaves a diamond at the edit point, even in an empty book. Open it to restore the original or another take. A finished empty retake also remains available and leaves the previous take active.
 
 ## Audio
 

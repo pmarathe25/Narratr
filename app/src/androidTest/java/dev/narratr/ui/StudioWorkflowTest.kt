@@ -31,6 +31,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -216,17 +217,17 @@ class StudioWorkflowTest {
         compose.onNodeWithContentDescription("Redo").assertIsNotEnabled()
         val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
         list.performScrollToNode(hasText("Normalization"))
-        compose.onNodeWithText("Section").performClick()
+        compose.onNodeWithText("Section").performScrollTo().performClick()
         compose.onNodeWithText("0:35.0").assertExists()
         val inSections = hasAnyAncestor(hasContentDescription("Section list"))
         compose.onNode(inSections and hasText("Chapter two")).assertIsSelected()
-        compose.onNode(inSections and hasText("Opening")).performClick()
-        compose.onNodeWithText("Add effect").performClick()
+        compose.onNode(inSections and hasText("Opening")).performScrollTo().performClick()
+        compose.onNodeWithText("Add effect").performScrollTo().performClick()
         compose.onNodeWithText("Loudness").performClick()
         compose.onNode(hasText("Opening") and hasAnyAncestor(isDialog())).assertExists()
         compose.onNodeWithText("+3.0 dB").assertExists()
         compose.onNodeWithText("Cancel").performClick()
-        compose.onNodeWithText("Add effect").performClick()
+        compose.onNodeWithText("Add effect").performScrollTo().performClick()
         compose.onNodeWithText("Noise reduction").performClick()
         compose.onNodeWithText("Automatic").assertExists()
         compose.onNodeWithText("Preview").assertExists()
@@ -252,7 +253,7 @@ class StudioWorkflowTest {
         }
         fun newRange() {
             show("Selection")
-            compose.onNodeWithText("New selection").performClick()
+            compose.onNodeWithText("New selection").performScrollTo().performClick()
             compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
         }
         try {
@@ -273,31 +274,31 @@ class StudioWorkflowTest {
             compose.waitUntil(10_000) { runCatching { mark.assertIsNotEnabled() }.isSuccess }
 
             show("Selection")
-            compose.onNodeWithText("Selection").performClick()
+            compose.onNodeWithText("Selection").performScrollTo().performClick()
             newRange()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 1 } }
             show("Section")
-            compose.onNodeWithText("Section").performClick()
+            compose.onNodeWithText("Section").performScrollTo().performClick()
             val inSections = hasAnyAncestor(hasContentDescription("Section list"))
             compose.onNode(inSections and hasText("Section 2")).assertIsSelected()
             compose.onNode(inSections and hasText("Introduction")).performClick()
-            compose.onNodeWithText("Selection").performClick()
+            compose.onNodeWithText("Selection").performScrollTo().performClick()
             newRange()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 2 } }
             val firstRange = "${clock(5 * second, true)}–${clock(6 * second, true)}"
             val first = compose.onNode(hasAnyAncestor(hasContentDescription("Selection list")) and hasText(firstRange))
-            first.performClick()
+            first.performScrollTo().performClick()
             first.assertIsSelected()
             openGlobalDrive()
             compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Play selection").fetchSemanticsNode() }.isSuccess }
             show("Selection")
             first.assertIsSelected()
-            compose.onNodeWithContentDescription("Delete selection $firstRange").performClick()
+            compose.onNodeWithContentDescription("Delete selection $firstRange").performScrollTo().performClick()
             compose.onNodeWithText("Delete").performClick()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.savedSelections?.size == 1 } }
             first.assertDoesNotExist()
-            compose.onNodeWithText("Section").performClick()
-            compose.onNodeWithContentDescription("Delete Section 2").performClick()
+            compose.onNodeWithText("Section").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Delete Section 2").performScrollTo().performClick()
             compose.onNodeWithText("Delete").performClick()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.sections?.size == 1 } }
             compose.onNodeWithText("Export").performClick()
@@ -369,13 +370,14 @@ class StudioWorkflowTest {
             compose.setContent { NarratrApp(model) }
             val addEffect = compose.onNodeWithText("Add effect")
             compose.waitUntil(15_000) { runCatching { addEffect.fetchSemanticsNode() }.isSuccess }
-            addEffect.performClick()
+            val list = compose.onNode(hasScrollToIndexAction())
+            list.performScrollToNode(hasText("Add effect"))
+            addEffect.performScrollTo().assertIsDisplayed().performClick()
             compose.onNodeWithText("Graphic EQ").performClick()
             compose.onNodeWithContentDescription("3 kHz").performSemanticsAction(SemanticsActions.SetProgress) { it(4f) }
             compose.onNodeWithText("Add").performClick()
             fun eq() = runBlocking { model.repository.getProject(book.id)?.timeline?.effects?.find { it.kind == EffectKind.EQUALIZER } }
             compose.waitUntil(10_000) { eq()?.eqBandsDb == listOf(0.0, 0.0, 0.0, 4.0, 0.0) }
-            val list = compose.onNode(hasScrollToIndexAction())
             list.performScrollToNode(hasContentDescription("Enable Graphic EQ"))
             compose.onNodeWithContentDescription("Enable Graphic EQ").performClick()
             compose.waitUntil(10_000) { eq()?.enabled == false }

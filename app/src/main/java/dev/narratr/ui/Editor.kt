@@ -76,6 +76,7 @@ import dev.narratr.data.markersForSelections
 import dev.narratr.R
 import dev.narratr.data.AudioEffect
 import dev.narratr.data.EffectScope
+import dev.narratr.data.CUT_TAKE_VERSION
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.Section
 import dev.narratr.data.SourcePosition
@@ -131,6 +132,7 @@ internal fun Editor(
     val active by model.listening.collectAsStateWithLifecycle()
     val exporting by model.exporting.collectAsStateWithLifecycle()
     val playing = active?.takeIf { it.projectId == id && !it.preview }
+    var takePointPicker by rememberSaveable(id) { mutableStateOf<Long?>(null) }
     var expandedRegion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
@@ -205,6 +207,7 @@ internal fun Editor(
     var preparing by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
     var retakeStart by rememberSaveable(id) { mutableLongStateOf(0L) }
     var retakeEnd by rememberSaveable(id) { mutableLongStateOf(0L) }
+    var retakeRegionId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var registeringTake by remember { mutableStateOf(false) }
     var sampleId by rememberSaveable { mutableStateOf<String?>(null) }
     var useOverlay by rememberSaveable { mutableStateOf(false) }
@@ -221,10 +224,11 @@ internal fun Editor(
         if (mode == CaptureMode.Retake) {
             val start = retakeStart
             val end = retakeEnd
+            val regionId = retakeRegionId
             registeringTake = true
             model.action {
                 try {
-                    model.repository.prepareRetake(id, takeId, start, end)
+                    model.repository.prepareRetake(id, takeId, start, end, regionId)
                     recordedVersion = takeId
                     startRecording(mode, sample, takeId)
                 } finally {
@@ -240,7 +244,8 @@ internal fun Editor(
             preparing = mode
         } else launchTake(mode, null)
     }
-    fun recordVersion(range: Selection) {
+    fun recordVersion(range: Selection, regionId: String? = null) {
+        retakeRegionId = regionId
         model.stopPlayback()
         retakeStart = range.start
         retakeEnd = range.end
@@ -389,6 +394,7 @@ internal fun Editor(
                             live != null -> "Recording"
                             playing?.preparing == true -> "Preparing playback"
                             playing != null -> "Playing"
+                            total == 0L && regions.isNotEmpty() -> "No active audio"
                             total == 0L -> "Ready to record"
                             else -> null
                         }
@@ -457,7 +463,7 @@ internal fun Editor(
                                 draftRange = range
                             }, onSelectionFinished = { chooseRange(it, save = true) },
                             takeRegions = if (live == null) regions else emptyList(),
-                            expandedRegion = expandedRegion, onTakeRegion = ::toggleRegion)
+                            expandedRegion = expandedRegion, onTakeRegion = ::toggleRegion, onChooseTakePoint = { takePointPicker = it })
                         if (live == null && selectedRange != null) FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -468,16 +474,26 @@ internal fun Editor(
                             }
                             TextButton(enabled = canEdit, onClick = {
                                 clearSelection()
-                                model.stopPlayback()
-                                model.action { model.repository.removeRange(id, selectedRange.start, selectedRange.end) }
+                                val previousCuts = regions.filter { it.activeId == CUT_TAKE_VERSION }.mapTo(mutableSetOf()) { it.id }
+                                updateEffect {
+                                    val edited = model.repository.removeRange(id, selectedRange.start, selectedRange.end)
+                                    val cut = edited.takeRegions().firstOrNull { it.activeId == CUT_TAKE_VERSION && it.id !in previousCuts }
+                                    if (cut == null) edited else {
+                                        expandedRegion = cut.id
+                                        newestVersion = CUT_TAKE_VERSION
+                                        editingScroll.requestScrollToItem(0)
+                                        model.repository.setListeningPosition(id, cut.start)
+                                    }
+                                }
                             }) { Text("Cut", color = MeterMuted) }
                         }
                         if (live == null) {
-                            TakeLanes(book, regions, window, position, expandedRegion, newestVersion, cache, model, canEdit && !registeringTake,
+                            TakeLanes(book, regions, window, position, expandedRegion, newestVersion,
+                                takePointPicker, { takePointPicker = null }, cache, model, canEdit && !registeringTake,
                                 onToggle = ::toggleRegion, onNavigate = { region ->
                                     expandedRegion = region.id
                                     seek(region.start, true)
-                                }, onRecord = ::recordVersion,
+                                }, onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
                                 onUse = { frame -> clearSelection(); seek(frame, true) })
                             SavedTakeShelf(book, selectedRange, model, canEdit,
                                 onSelectPassage = { tool = Tool.NewRange },

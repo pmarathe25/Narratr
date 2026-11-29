@@ -4,9 +4,11 @@ import android.app.Application
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -21,6 +23,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.audio.AudioRenderer
 import dev.narratr.data.AudioEffect
+import dev.narratr.data.CUT_TAKE_VERSION
+import dev.narratr.data.TakeRegion
 import dev.narratr.data.EffectKind
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.TimelineSpan
@@ -39,6 +43,54 @@ import org.junit.Test
 
 class WaveformGestureTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun pointTakesAtTimelineEdgesOpenWithoutStealingOtherSeeks() {
+        val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
+        val book = ProjectSnapshot("points", "Point takes")
+        var duration by mutableLongStateOf(0L)
+        var coincident by mutableStateOf(false)
+        val opened = mutableListOf<String>()
+        val picked = mutableListOf<Long>()
+        val sought = mutableListOf<Long>()
+        compose.setContent {
+            val point = TakeRegion(if (duration == 0L) "empty" else "end", duration, duration, CUT_TAKE_VERSION, emptyList())
+            val points = if (coincident) listOf(point, point.copy(id = "another")) else listOf(point)
+            Column {
+                Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, maxOf(duration, DEFAULT_WINDOW)),
+                    duration, 0L, null, emptyList(), false, null, { sought += it }, {}, null,
+                    takeRegions = points, onTakeRegion = { opened += it }, onChooseTakePoint = { picked += it })
+            }
+        }
+        compose.onNodeWithContentDescription("Waveform").performTouchInput {
+            down(Offset(40.dp.toPx(), height - 40.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("empty"), opened)
+            assertTrue(sought.isEmpty())
+            duration = DEFAULT_WINDOW
+        }
+        val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
+        wave.performTouchInput {
+            down(Offset(width - 40.dp.toPx(), height - 40.dp.toPx()))
+            up()
+            down(Offset(width * .25f, height - 10.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("empty", "end"), opened)
+            assertEquals(listOf(DEFAULT_WINDOW / 4), sought)
+            coincident = true
+        }
+        wave.performTouchInput {
+            down(Offset(width - 2.dp.toPx(), height - 9.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf(DEFAULT_WINDOW), picked)
+            assertEquals(listOf("empty", "end"), opened)
+        }
+    }
 
     @Test fun inspectingLiveAudioRestoresPositionAndMarkMode() {
         val restore = StateRestorationTester(compose)

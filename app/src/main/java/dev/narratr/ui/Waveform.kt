@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -163,6 +164,7 @@ internal fun Waveform(
     takeRegions: List<TakeRegion> = emptyList(),
     expandedRegion: String? = null,
     onTakeRegion: (String) -> Unit = {},
+    onChooseTakePoint: (Long) -> Unit = {},
 ) {
     val (start, length) = window
     val end = window.end
@@ -204,7 +206,10 @@ internal fun Waveform(
     val currentSelection = rememberUpdatedState(selection)
     val currentWindow by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
-    val hitRegions by rememberUpdatedState(takeRegions)
+    val visibleRegions = remember(takeRegions, window) { takeRegions.filter { it.isVisibleIn(window) } }
+    val pointFrames = remember(visibleRegions) { visibleRegions.filter { it.start == it.end }.groupBy { it.start } }
+    val hitRegions by rememberUpdatedState(visibleRegions)
+    val choosePoint by rememberUpdatedState(onChooseTakePoint)
     val openRegion by rememberUpdatedState(onTakeRegion)
     val seek by rememberUpdatedState(onSeek)
     val transform by rememberUpdatedState(onWindow)
@@ -217,12 +222,14 @@ internal fun Waveform(
         book.timeline.selectionEffectBands(layout)
     }
     val visibleBands = remember(bands, window) { bands.filter { it.start < window.end && it.end > window.start } }
-    TimeRuler(window, total, selection, onSelect, onSelectionFinished, visibleBands)
+    val emptyEdit = total == 0L && capture == null && visibleRegions.isNotEmpty()
+    TimeRuler(window, total, selection, onSelect, onSelectionFinished, visibleBands, emptyEdit)
     Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
                 .semantics {
                     contentDescription = if (total > 0) "Waveform, ${clock(start)} to ${clock(end)}" else "Waveform"
+                    val actions = mutableListOf<CustomAccessibilityAction>()
                     if (total > 0) {
                         stateDescription = clock(playhead, true)
                         progressBarRangeInfo = ProgressBarRangeInfo((playhead.toDouble() / total).toFloat().coerceIn(0f, 1f), 0f..1f)
@@ -236,16 +243,21 @@ internal fun Waveform(
                             transform(next)
                             return next != window
                         }
-                        customActions = listOf(
-                            CustomAccessibilityAction("Zoom in") { zoom(2f) },
-                            CustomAccessibilityAction("Zoom out") { zoom(.5f) },
-                        )
+                        actions += CustomAccessibilityAction("Zoom in") { zoom(2f) }
+                        actions += CustomAccessibilityAction("Zoom out") { zoom(.5f) }
                     }
+                    pointFrames.minByOrNull { abs(it.key - playhead) }?.let { (frame, points) ->
+                        actions += CustomAccessibilityAction("Open takes at ${clock(frame, true)}") {
+                            if (points.size == 1) openRegion(points.first().id) else choosePoint(frame)
+                            true
+                        }
+                    }
+                    customActions = actions
                 }
                 .pointerInput(book.id, capture?.takeId) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        if (duration == 0L) return@awaitEachGesture
+                        if (duration == 0L && hitRegions.isEmpty()) return@awaitEachGesture
                         val initial = currentWindow
                         var view = initial
                         var dragging = false
@@ -259,7 +271,7 @@ internal fun Waveform(
                                 multiTouch = true
                                 val before = event.calculateCentroid(useCurrent = false)
                                 val after = event.calculateCentroid()
-                                if (before.x.isFinite() && after.x.isFinite()) {
+                                if (duration != 0L && before.x.isFinite() && after.x.isFinite()) {
                                     val next = view.transform(event.calculateZoom(), before.x / width, after.x / width,
                                         maxOf(duration, view.end))
                                     if (next != view) {
@@ -277,6 +289,7 @@ internal fun Waveform(
                                 }
                                 if (dragging || !finger.pressed) {
                                     if (dragging) {
+                                        if (duration == 0L) break
                                         val next = initial.pan(delta.x / width, maxOf(duration, initial.end))
                                         if (next != view) {
                                             view = next
@@ -284,10 +297,25 @@ internal fun Waveform(
                                         }
                                     } else {
                                         val frame = initial.frame(finger.position.x / width).coerceAtMost(duration)
-                                        val region = if (down.position.y >= size.height - 24.dp.toPx())
+                                        val bottom = size.height - down.position.y
+                                        val points = if (bottom <= 48.dp.toPx()) {
+                                            val target = minOf(48.dp.toPx(), width)
+                                            hitRegions.filter { it.start == it.end }.mapNotNull { region ->
+                                                val at = ((region.start - initial.start).toDouble() / initial.length * width).toFloat()
+                                                val edge = (at - target / 2f).coerceIn(0f, width - target)
+                                                if (finger.position.x in edge..(edge + target)) region to abs(finger.position.x - at) else null
+                                            }
+                                        } else emptyList()
+                                        val point = points.minByOrNull { it.second }?.first
+                                        val bracket = if (point == null && bottom <= 24.dp.toPx())
                                             hitRegions.filter { frame in it.start until it.end }.minByOrNull { it.end - it.start }
                                         else null
-                                        if (region == null) seek(frame) else openRegion(region.id)
+                                        when {
+                                            point != null && points.count { it.first.start == point.start } > 1 -> choosePoint(point.start)
+                                            point != null -> openRegion(point.id)
+                                            bracket != null -> openRegion(bracket.id)
+                                            duration != 0L -> seek(frame)
+                                        }
                                     }
                                     finger.consume()
                                 }
@@ -301,6 +329,14 @@ internal fun Waveform(
                     val stride = 3.dp.toPx()
                     val savedPath = Path()
                     val livePath = Path()
+                    val radius = 4.5.dp.toPx()
+                    val pointHead = Path().apply {
+                        moveTo(0f, -radius)
+                        lineTo(radius, 0f)
+                        lineTo(0f, radius)
+                        lineTo(-radius, 0f)
+                        close()
+                    }
                     val stroke = Stroke(stride * .62f, cap = StrokeCap.Round)
                     val saved = measured
                     val live = capture?.peaks
@@ -373,21 +409,29 @@ internal fun Waveform(
                                 drawLine(MeterMuted, Offset(from, 4.dp.toPx()), Offset(to, 4.dp.toPx()), 2.dp.toPx())
                             }
                         }
-                        for (region in takeRegions) {
-                            if (region.end <= start || region.start >= end) continue
-                            val left = x(region.start).coerceAtLeast(0f)
-                            val right = x(region.end).coerceAtMost(size.width)
-                            val ink = if (region.id == expandedRegion) TakeInk else TakeInk.copy(alpha = .8f)
-                            val base = size.height - 2.dp.toPx()
-                            drawLine(ink, Offset(left, base), Offset(maxOf(right, left + 2.dp.toPx()), base), 2.dp.toPx())
-                            if (region.start >= start) drawLine(ink, Offset(left, base - 6.dp.toPx()), Offset(left, base), 2.dp.toPx())
-                            if (region.end <= end) drawLine(ink, Offset(right, base - 6.dp.toPx()), Offset(right, base), 2.dp.toPx())
-                        }
                         val playhead = currentPlayhead.value
                         if (total > 0 && playhead in start..end) {
                             val at = x(playhead).coerceIn(1f, (size.width - 1f).coerceAtLeast(1f))
                             drawLine(MeterInk, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
                             drawCircle(MeterInk, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
+                        }
+                        for (region in visibleRegions) {
+                            val left = x(region.start).coerceAtLeast(0f)
+                            val right = x(region.end).coerceAtMost(size.width)
+                            val ink = if (region.id == expandedRegion) TakeInk else TakeInk.copy(alpha = .8f)
+                            val base = size.height - 2.dp.toPx()
+                            if (region.start == region.end) {
+                                val at = left.coerceIn(0f, size.width)
+                                val center = at.coerceIn(minOf(radius, size.width / 2), maxOf(size.width - radius, size.width / 2))
+                                val head = base - 12.dp.toPx()
+                                drawLine(ink, Offset(at, base), Offset(at, head), 2.dp.toPx())
+                                drawLine(ink, Offset(at, head), Offset(center, head), 2.dp.toPx())
+                                translate(center, head) { drawPath(pointHead, ink) }
+                                continue
+                            }
+                            drawLine(ink, Offset(left, base), Offset(maxOf(right, left + 2.dp.toPx()), base), 2.dp.toPx())
+                            if (region.start >= start) drawLine(ink, Offset(left, base - 6.dp.toPx()), Offset(left, base), 2.dp.toPx())
+                            if (region.end <= end) drawLine(ink, Offset(right, base - 6.dp.toPx()), Offset(right, base), 2.dp.toPx())
                         }
                     }
                 },
@@ -403,7 +447,7 @@ internal fun Waveform(
 
 @Composable
 private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, onSelect: ((Selection) -> Unit)?,
-                      onSelectionFinished: (Selection) -> Unit, bands: List<SelectionEffectBand>) {
+                      onSelectionFinished: (Selection) -> Unit, bands: List<SelectionEffectBand>, emptyEdit: Boolean) {
     val measurer = rememberTextMeasurer()
     val finish by rememberUpdatedState(onSelectionFinished)
     val select by rememberUpdatedState(onSelect)
@@ -483,7 +527,7 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                     val left = x(selection.start)
                     drawRect(MeterInk.copy(alpha = .18f), Offset(left, 0f), Size(x(selection.end) - left, size.height))
                 }
-                repeat(17) { tick ->
+                repeat(if (emptyEdit) 1 else 17) { tick ->
                     val at = size.width * tick / 16
                     val height = if (tick % 4 == 0) 10.dp.toPx() else 5.dp.toPx()
                     drawLine(MeterMuted, Offset(at, size.height - height), Offset(at, size.height))
@@ -524,7 +568,8 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
         }) {
         Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).height(if (lanes.isEmpty()) 48.dp else 32.dp).padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            for (frame in listOf(window.start, window.frame(.5f), window.end)) {
+            val ticks = if (emptyEdit) listOf(0L) else listOf(window.start, window.frame(.5f), window.end)
+            for (frame in ticks) {
                 if (frame == window.frame(.5f) && hiddenCount > 0) {
                     Text("+$hiddenCount ›", Modifier.clip(RoundedCornerShape(6.dp)).background(MeterFace)
                         .clickable(role = Role.Button, onClickLabel = "Show more selection lanes") {

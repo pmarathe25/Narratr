@@ -250,11 +250,11 @@ class ProjectRepository internal constructor(
     suspend fun removeRange(id: String, start: Long, end: Long): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             project.requireIdleRecording()
-            project.withEdit(TimelineEditor.remove(project.timeline, start, end).resolveRack())
+            project.cutTake(start, end, newId())
         }
 
-    suspend fun prepareRetake(id: String, takeId: String, start: Long, end: Long): ProjectSnapshot =
-        mutate(id) { it.prepareTake(takeId, start, end) }
+    suspend fun prepareRetake(id: String, takeId: String, start: Long, end: Long, regionId: String? = null): ProjectSnapshot =
+        mutate(id) { it.prepareTake(takeId, start, end, regionId) }
 
     suspend fun keepRetake(id: String, start: Long, end: Long, takeId: String, gainDb: Double = 0.0,
                            fadeFrames: Long = DEFAULT_FADE_FRAMES): ProjectSnapshot = mutate(id, backup = true) { project ->
@@ -270,7 +270,7 @@ class ProjectRepository internal constructor(
         mutate(id, backup = true) { project ->
             require(versionId != ORIGINAL_TAKE_VERSION && fadeFrames >= 0)
             val group = project.takeGroups.first { it.id == regionId }
-            require(group.versions.any { it.id == versionId })
+            require(group.versions.any { it.id == versionId && it.spans.isNotEmpty() })
             val region = project.takeRegions().firstOrNull { it.id == regionId && it.activeId == versionId }
             val updated = project.copy(takeGroups = project.takeGroups.map { item ->
                 if (item.id != regionId) item else item.copy(versions = item.versions.map { version ->
@@ -396,7 +396,7 @@ class ProjectRepository internal constructor(
 
     suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id) { project ->
         if (project.takes.none { it.id == takeId }) return@mutate project
-        require(project.takeGroups.none { group -> group.versions.any { version -> version.spans.any { it.takeId == takeId } } } &&
+        require(project.takeGroups.none { group -> group.versions.any { version -> version.id == takeId || version.spans.any { it.takeId == takeId } } } &&
             project.revisions.none { state -> state.spans.any { it.takeId == takeId } } &&
             project.takes.none { it.roomToneTakeId == takeId }
         ) { "The take is still used by this project" }
@@ -577,7 +577,7 @@ private fun TimelineState.withSection(section: Section, anchor: SourcePosition?)
     sectionPositions = if (anchor == null) sectionPositions else sectionPositions + (section.id to anchor),
 )
 
-private fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
+internal fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
     if (timeline == edited) this else copy(timeline = edited, undo = undo + timeline, redo = emptyList())
 
 private fun ProjectSnapshot.storeRetake(start: Long, end: Long, takeId: String, gainDb: Double, fadeFrames: Long): ProjectSnapshot {
@@ -667,7 +667,7 @@ private fun ProjectSnapshot.finish(takeId: String, interrupted: Boolean): Projec
     if (take.finished) return publishSections(takeId)
     val completed = replaceTake(take.copy(finished = true, interrupted = interrupted)).publishSections(takeId)
     val groupId = completed.pendingRetakes[takeId]
-    if (groupId != null && take.kind == TakeKind.RETAKE && take.frameCount > 0L)
+    if (groupId != null && take.kind == TakeKind.RETAKE)
         return completed.keepVersion(takeId, groupId, 0.0, DEFAULT_FADE_FRAMES, levelMatched = false)
     if (interrupted || take.kind != TakeKind.RECORDING || take.frameCount == 0L) return completed
     val anchor = SourcePosition(takeId, 0L)
@@ -695,7 +695,8 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         require(group.versions.firstOrNull()?.id == ORIGINAL_TAKE_VERSION &&
             group.versions.map { it.id }.distinct().size == group.versions.size) { "Invalid take versions" }
         for (version in group.versions) {
-            require(version.spans.isNotEmpty() && version.spans.all { span ->
+            require((version.spans.isNotEmpty() || version.id == CUT_TAKE_VERSION ||
+                takeById[version.id]?.let { it.kind == TakeKind.RETAKE && it.finished && it.frameCount == 0L } == true) && version.spans.all { span ->
                 val source = takeById[span.takeId]
                 source != null && source.kind != TakeKind.ROOM_TONE && span.sourceEnd <= source.frameCount
             }) { "A take version has no source audio" }
@@ -716,7 +717,7 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         }
         val duration = state.durationFrames
         require(state.takePlacements.all { (key, placement) ->
-            placement.start >= 0 && placement.start < placement.end && placement.end <= duration &&
+            placement.start >= 0 && placement.start <= placement.end && placement.end <= duration &&
                 groups[key]?.versions?.any { it.id == placement.versionId } == true
         }) { "Invalid take placement" }
         require(state.sections.firstOrNull()?.frame == 0L) { "Timeline has no opening section" }

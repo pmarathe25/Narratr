@@ -20,6 +20,30 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class ProjectRepositoryTest {
     @Test
+    fun wholeBookCutCanBeUndoneRedoneReopenedAndRestoredWithoutARecording() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        try {
+            val repo = ProjectRepository(context, database)
+            val source = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 100)), finished = true)
+            val book = repo.createProject("Cut at zero", source)
+            val empty = repo.removeRange(book.id, 0, book.durationFrames)
+            val point = empty.takeRegions().single()
+            assertEquals(0L, empty.durationFrames)
+            assertEquals(CUT_TAKE_VERSION, point.activeId)
+            assertEquals(book.timeline.spans, repo.undo(book.id).timeline.spans)
+            assertEquals(empty.timeline, repo.redo(book.id).timeline)
+            val reopened = ProjectRepository(context, database)
+            val restored = reopened.selectTake(book.id, point.id, ORIGINAL_TAKE_VERSION)
+            assertEquals(book.timeline.spans, restored.timeline.spans)
+            val copy = reopened.restoreProject(empty)
+            assertEquals(100L, reopened.selectTake(copy.id, point.id, ORIGINAL_TAKE_VERSION).durationFrames)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
     fun retakeCompletionKeepsAlternativesAcrossReopenUndoAndBackupRestore() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()

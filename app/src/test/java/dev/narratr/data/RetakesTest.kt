@@ -14,6 +14,110 @@ class RetakesTest {
         joins = listOf(TimelineJoin(200, 28)), sections = listOf(Section("intro", "Intro", 0), Section("next", "Next", 212)))
     private val book = ProjectSnapshot("p", "Versions", sources, original)
 
+    private fun ProjectSnapshot.cut(from: Long, to: Long, id: String) = cutTake(from, to, id)
+
+    @Test fun wholeBookCutCanBeRestoredAtZeroAfterAppendingWithoutLosingEdits() {
+        val marked = TimelineLayout(original.spans).passage(150, 250)
+        val timeline = original.copy(savedSelections = listOf(marked))
+            .changeEffect(AudioEffect(EffectKind.GAIN, marked, -3.0))
+        val edited = book.copy(timeline = timeline)
+        val empty = edited.cut(0, edited.durationFrames, "whole")
+        assertEquals(0L, empty.durationFrames)
+        val point = empty.takeRegions().single()
+        assertEquals(0L, point.start)
+        assertEquals(0L, point.end)
+        assertEquals(CUT_TAKE_VERSION, point.activeId)
+        val reopened = Json.decodeFromString<ProjectSnapshot>(Json.encodeToString(empty))
+        validateSnapshot(reopened)
+        val withAppend = reopened.copy(timeline = reopened.timeline.copy(spans = listOf(TimelineSpan("r3", 0, 20))).resolveRack())
+        val restored = withAppend.previewTake("whole", ORIGINAL_TAKE_VERSION)
+        assertEquals(0L, restored.start)
+        assertEquals(edited.durationFrames, restored.end)
+        assertEquals(420L, restored.book.durationFrames)
+        assertEquals(timeline.spans, restored.book.timeline.spans.dropLast(1))
+        assertEquals(timeline.joins, restored.book.timeline.joins)
+        assertEquals(timeline.sections, restored.book.timeline.sections)
+        assertEquals(timeline.effects, restored.book.timeline.effects)
+        assertEquals(timeline.selectionMarkers, restored.book.timeline.selectionMarkers)
+        validateSnapshot(restored.book)
+    }
+
+    @Test fun adjacentSkippedRegionsRemainInSourceOrderWhicheverOneIsRestoredFirst() {
+        val skipped = book.cut(0, 200, "left").cut(0, 200, "right")
+        assertEquals(0L, skipped.durationFrames)
+        assertEquals(listOf("left", "right"), skipped.takeRegions().map { it.id })
+        for ((first, second) in listOf("left" to "right", "right" to "left")) {
+            val one = skipped.previewTake(first, ORIGINAL_TAKE_VERSION).book
+            val two = one.previewTake(second, ORIGINAL_TAKE_VERSION).book
+            assertEquals(original.spans, two.timeline.spans)
+            assertEquals(original.sections, two.timeline.sections)
+            assertEquals(original.joins, two.timeline.joins)
+            assertEquals(listOf(0L, 200L), two.takeRegions().map { it.start })
+        }
+    }
+
+    @Test fun nestedCutPointReturnsWithItsOuterVersionAndKeepsItsOwnAlternatives() {
+        val inner = book.prepareTake("r2", 140, 170).keepVersion("r2", "r2", 0.0, 8, true).cut(140, 170, "request")
+        val outer = inner.cut(100, 180, "outer")
+        assertEquals(listOf("outer"), outer.takeRegions().map { it.id })
+        val recovered = outer.previewTake("outer", ORIGINAL_TAKE_VERSION).book
+        val point = recovered.takeRegions().single { it.id == "r2" }
+        assertEquals(140L, point.start)
+        assertEquals(point.start, point.end)
+        assertEquals(listOf(ORIGINAL_TAKE_VERSION, "r2", CUT_TAKE_VERSION), point.versions.map { it.id })
+        val restored = recovered.previewTake("r2", ORIGINAL_TAKE_VERSION).book
+        assertEquals(original.spans, restored.timeline.spans)
+        assertEquals(original.sections, restored.timeline.sections)
+        assertEquals(original.joins, restored.timeline.joins)
+    }
+
+    @Test fun restoringSkippedOuterRecordingPreservesTheLevelsOfANestedReplacement() {
+        val outer = book.prepareTake("r2", 0, 120).keepVersion("r2", "r2", 3.0, 0, true).previewTake("r2", "r2")
+        val inner = outer.book.prepareTake("r3", 10, 40).keepVersion("r3", "r3", 9.0, 0, true).previewTake("r3", "r3")
+        val parent = inner.book.takeRegions().single { it.id == "r2" }
+        val skipped = inner.book.cut(parent.start, parent.end, "cut-request")
+        val restored = skipped.previewTake("r2", "r2").book
+        assertEquals(inner.book.timeline.spans, restored.timeline.spans)
+        assertEquals("r3", restored.takeRegions().single { it.id == "r3" }.activeId)
+    }
+
+    @Test fun emptyRecordingIsAnInactiveAlternativeAndCanBeFollowedByAnotherRecordingAtThePoint() {
+        val blank = SourceTake("blank", TakeKind.RETAKE, finished = true)
+        val stored = book.copy(takes = book.takes + blank).prepareTake(blank.id, 100, 160)
+            .keepVersion(blank.id, blank.id, 0.0, 0, false)
+        assertEquals(original.spans, stored.timeline.spans)
+        assertEquals(ORIGINAL_TAKE_VERSION, stored.takeRegions().single().activeId)
+        val point = stored.previewTake(blank.id, blank.id)
+        assertEquals(100L, point.start)
+        assertEquals(point.start, point.end)
+        val another = point.book.prepareTake("r3", point.start, point.end, regionId = blank.id)
+            .keepVersion("r3", blank.id, 0.0, 0, false)
+        assertEquals(340L, another.durationFrames)
+        val active = another.previewTake(blank.id, "r3")
+        assertEquals(431L, active.book.durationFrames)
+        val restored = active.book.previewTake(blank.id, ORIGINAL_TAKE_VERSION).book
+        assertEquals(original.spans, restored.timeline.spans)
+        validateSnapshot(restored)
+    }
+
+    @Test fun passageEffectsMapAcrossASkipOntoAnotherRecordingAndReturnToTheirOriginalSource() {
+        val stored = book.prepareTake("r2", 140, 260).keepVersion("r2", "r2", 0.0, 7, true)
+        val scope = TimelineLayout(original.spans).passage(160, 254)
+        val gain = AudioEffect(EffectKind.GAIN, scope, -3.0)
+        val edited = stored.copy(timeline = stored.timeline.copy(savedSelections = listOf(scope)).changeEffect(gain))
+        val cut = edited.cut(140, 260, "new")
+        assertEquals(listOf(scope), cut.timeline.savedSelections)
+        val moved = cut.copy(timeline = TimelineEditor.remove(cut.timeline, 20, 40)).previewTake("r2", "r2")
+        assertEquals(120L, moved.start)
+        val projected = moved.book.timeline.savedSelections.single()
+        assertEquals(listOf(SourceRange("r2", 9, 50)), projected.passage)
+        assertEquals(-3.0, moved.book.timeline.spans.first { it.takeId == "r2" && it.sourceStart == 9L }.gainDb, .0)
+        val original = moved.book.previewTake("r2", CUT_TAKE_VERSION).book.previewTake("r2", ORIGINAL_TAKE_VERSION)
+        assertEquals(120L, original.start)
+        assertEquals(listOf(scope), original.book.timeline.savedSelections)
+        assertEquals(edited.timeline.selectionMarkers, original.book.timeline.selectionMarkers)
+    }
+
     @Test fun resettingLegacyTempoAfterRetakeSurvivesReopeningAndAppendingAudio() {
         val slowed = TimelineEditor.tempo(original, 0, 80, .8)
         val stored = book.copy(timeline = slowed).prepareTake("r2", 150, 240).keepVersion("r2", "r2", 0.0, 7, true)

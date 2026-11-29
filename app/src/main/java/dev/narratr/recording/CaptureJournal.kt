@@ -136,11 +136,14 @@ internal class CaptureJournal private constructor(
         val files = directory.listFiles().orEmpty().filter { it.name.matches(pcmPattern) }.sortedBy(File::getName)
         val frames = files.sumOf { it.length() / 2 }
         val message = metadata.message ?: if (!metadata.completed) "Recording stopped unexpectedly." else null
-        if (repository.getProject(projectId) == null) {
+        val project = repository.getProject(projectId)
+        if (project == null) {
             removeDirectory()
             return initialState.copy(takeId = null, phase = CapturePhase.Failed, message = "Project was removed.")
         }
-        if (frames == 0L) {
+        val targetedRetake = metadata.mode == CaptureMode.Retake && (takeId in project.pendingRetakes ||
+            project.takeGroups.any { group -> group.versions.any { it.id == takeId } })
+        if (frames == 0L && !targetedRetake) {
             repository.discardTake(projectId, takeId)
             removeDirectory()
             return initialState.copy(
@@ -159,8 +162,10 @@ internal class CaptureJournal private constructor(
             roomToneFor = (metadata.mode as? CaptureMode.RoomTone)?.recordingTakeId,
             repairLegacyRoomToneLink = !metadata.atomicRoomToneCommit,
         )
-        manifest.delete()
-        syncDirectory(directory)
+        if (frames == 0L) removeDirectory() else {
+            manifest.delete()
+            syncDirectory(directory)
+        }
         return initialState.copy(
             phase = if (message == null) CapturePhase.Finished else CapturePhase.Interrupted,
             capturedFrames = frames,
@@ -206,7 +211,7 @@ internal class CaptureJournal private constructor(
             if (!it.delete()) throw IOException("Could not remove a recording chunk.")
         }
         manifest.delete()
-        if (!directory.delete()) throw IOException("Could not remove the recording directory.")
+        if (!directory.delete() && directory.exists()) throw IOException("Could not remove the recording directory.")
         syncDirectory(directory.parentFile!!)
     }
 

@@ -2,6 +2,8 @@ package dev.narratr.recording
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.narratr.data.ORIGINAL_TAKE_VERSION
+import dev.narratr.data.takeRegions
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.TakeKind
@@ -17,6 +19,40 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RecordingRecoveryTest {
+    @Test
+    fun finishingAnEmptyRetakeKeepsTheOriginalAndAZeroDurationAlternative() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = ProjectRepository.open(context)
+        val project = repository.createProject("Empty retake")
+        try {
+            repository.beginTake(project.id, "narration", TakeKind.RECORDING)
+            repository.commitTake(project.id, "narration", listOf(PcmChunk("audio/narration.pcm", 120)), emptyList())
+            val take = UUID.randomUUID().toString()
+            repository.prepareRetake(project.id, take, 30, 70)
+            repository.beginTake(project.id, take, TakeKind.RETAKE)
+            val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, take, CaptureMode.Retake), 2)
+            journal.finish(message = null, cancel = false)
+            val replay = CaptureJournal.read(journal.directory)
+            journal.publish(repository)
+            replay.publish(repository)
+            RecordingService.recover(context)
+            val ready = requireNotNull(repository.getProject(project.id))
+            val region = ready.takeRegions().single()
+            assertEquals(ORIGINAL_TAKE_VERSION, region.activeId)
+            assertEquals(setOf(ORIGINAL_TAKE_VERSION, take), region.versions.map { it.id }.toSet())
+            assertEquals(120L, ready.durationFrames)
+            val shortened = repository.selectTake(project.id, region.id, take)
+            assertEquals(80L, shortened.durationFrames)
+            assertEquals(30L, shortened.takeRegions().single().start)
+            assertEquals(30L, shortened.takeRegions().single().end)
+            val restored = repository.selectTake(project.id, region.id, ORIGINAL_TAKE_VERSION)
+            assertEquals(ready.timeline.spans, restored.timeline.spans)
+            assertEquals(0L, restored.takes.single { it.id == take }.frameCount)
+        } finally {
+            repository.deleteProject(project.id)
+        }
+    }
+
     @Test
     fun replayedRoomToneJournalKeepsTheNewerAssignment() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
