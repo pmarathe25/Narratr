@@ -3,6 +3,7 @@ package dev.narratr.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -31,17 +32,17 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -93,7 +94,7 @@ import dev.narratr.recording.RecordingService
 import kotlinx.serialization.json.Json
 import java.util.UUID
 
-private enum class Tool { GoTo, Range, NewRange, Section, BrowseSections, Overlay }
+private enum class Tool { GoTo, Range, NewRange, Section, Overlay }
 
 private enum class EditorPage { Studio, Export }
 
@@ -316,6 +317,11 @@ internal fun Editor(
         seek(frame, true)
         editingScroll.requestScrollToItem(0)
     }
+    fun selectSectionTab() {
+        if (playing != null) seek(position)
+        clearSelection()
+        tab = ScopeTab.Section
+    }
     LaunchedEffect(playing != null) {
         if (playing != null) cursor = null
     }
@@ -347,6 +353,43 @@ internal fun Editor(
     }
 
     val currentSection = sections.lastOrNull { it.frame <= position }
+    val sectionControls: @Composable () -> Unit = {
+        val header: (@Composable () -> Unit)? = if (canEdit && total > 0 || sections.isEmpty()) {
+            {
+                FlowRow(Modifier.fillMaxWidth().background(Panel), itemVerticalAlignment = Alignment.CenterVertically) {
+                    if (sections.isEmpty()) Text("No sections yet", Modifier.padding(8.dp), color = Muted)
+                    if (canEdit && total > 0) TextButton(onClick = { tool = Tool.Section }) {
+                        Icon(Icons.Default.Add, null, Modifier.size(17.dp))
+                        Text("Add section")
+                    }
+                }
+            }
+        } else null
+        ScopeList("Section list", sections.size, sections.indexOfFirst { it.id == currentSection?.id }, header) { index ->
+            val section = sections[index]
+            ScopeRow(section.title, clock(section.frame), section.id == currentSection?.id,
+                markerNumber = section.markerNumber, onChoose = { goToMarker(section.frame) }) {
+                if (canEdit) {
+                    Box {
+                        var options by remember(section.id) { mutableStateOf(false) }
+                        IconButton(onClick = { options = true }) {
+                            Icon(Icons.Default.MoreVert, "Options for ${section.title}", tint = Muted)
+                        }
+                        DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                            DropdownMenuItem(text = { Text("Rename") }, onClick = {
+                                options = false
+                                sectionToEdit = section
+                            })
+                            if (index > 0) DropdownMenuItem(text = { Text("Delete") }, onClick = {
+                                options = false
+                                scopeToDelete = EffectScope(section.id)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
     val effectScope = remember(tab, target, draftRange, selectedPassage, selectedRange, layout) {
         when (tab) {
             ScopeTab.Book -> EffectScope()
@@ -405,8 +448,11 @@ internal fun Editor(
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             if (!separateTake && (sections.isNotEmpty() || total > 0)) {
                                 Row(Modifier.weight(1f).clickable(
-                                    role = Role.Button, onClickLabel = "Browse sections",
-                                    onClick = { tool = Tool.BrowseSections },
+                                    role = Role.Button, onClickLabel = "Show section list",
+                                    onClick = {
+                                        selectSectionTab()
+                                        editingScroll.requestScrollToItem(1)
+                                    },
                                 ).semantics { contentDescription = "Sections" }.heightIn(min = 48.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Glyph(R.drawable.ic_section, tint = sectionInk(currentSection?.markerNumber ?: 1), modifier = Modifier.size(16.dp))
@@ -511,17 +557,13 @@ internal fun Editor(
                     onChange = { effect, remove -> updateEffect { model.repository.changeEffect(id, effect, remove) } },
                 ) {
                     Column {
-                        ScopeBar(tab, canEdit, bookDuration > 0, availableSections.isNotEmpty(),
+                        ScopeBar(tab, canEdit, bookDuration > 0, sections.isNotEmpty() || bookDuration > 0,
                             onBook = {
                                 if (playing != null && tab != ScopeTab.Book) seek(position)
                                 clearSelection()
                                 tab = ScopeTab.Book
                             },
-                            onSection = {
-                                if (playing != null) seek(position)
-                                clearSelection()
-                                tab = ScopeTab.Section
-                            },
+                            onSection = ::selectSectionTab,
                             onSelection = {
                                 if (playing != null && tab != ScopeTab.Selection) seek(position)
                                 tab = ScopeTab.Selection
@@ -531,15 +573,7 @@ internal fun Editor(
                                 }
                             })
                         if (tab == ScopeTab.Section) {
-                            ScopeList("Section list", sections.size, sections.indexOfFirst { it.id == target?.id }) { index ->
-                                val section = sections[index]
-                                ScopeRow(section.title, clock(section.frame), section.id == target?.id,
-                                    markerNumber = section.markerNumber, onChoose = { seek(section.frame, true) }) {
-                                    if (canEdit && index > 0) IconButton(onClick = { scopeToDelete = EffectScope(section.id) }) {
-                                        Glyph(R.drawable.ic_delete_project, "Delete ${section.title}", tint = Muted, modifier = Modifier.size(17.dp))
-                                    }
-                                }
-                            }
+                            sectionControls()
                         } else if (tab == ScopeTab.Selection) {
                             ScopeList("Selection list", savedPassages.size, savedPassages.indexOfFirst { it.first == selectedPassage }) { index ->
                                 val (scope, range) = savedPassages[index]
@@ -570,7 +604,7 @@ internal fun Editor(
                         }
                     }
                 }
-            }
+            } else if (!separateTake && tab == ScopeTab.Section) item { sectionControls() }
         }
         projectExport?.let { status ->
             Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -616,18 +650,6 @@ internal fun Editor(
             chooseRange(it)
             closeTool()
         }
-        Tool.BrowseSections -> {
-            SectionsSheet(
-                markers = sections, selectedId = currentSection?.id,
-                canEdit = canEdit, canAdd = canEdit && total > 0, onDismiss = ::closeTool,
-                onSelect = { section ->
-                    goToMarker(section.frame)
-                    closeTool()
-                },
-                onAdd = { tool = Tool.Section },
-                onRename = { section -> tool = null; sectionToEdit = section },
-            )
-        }
         Tool.Overlay -> OverlayDialog(live?.mode == CaptureMode.Append, { record(true) }, ::closeTool, model::report)
         Tool.Section -> SectionEntryDialog(position, total, ::closeTool) { title, frame ->
             model.action { model.repository.addSection(id, title, frame) }
@@ -660,14 +682,6 @@ internal fun Editor(
             confirmLabel = "Save",
             initial = section.title,
             onDismiss = { sectionToEdit = null },
-            extra = if (section.id == timeline.sections.firstOrNull()?.id) null else {
-                {
-                    TextButton(onClick = {
-                        sectionToEdit = null
-                        model.action { model.repository.removeSection(id, section.id) }
-                    }) { Text("Remove section") }
-                }
-            },
         ) { title ->
             sectionToEdit = null
             model.action { model.repository.renameSection(id, section.id, title) }
@@ -716,55 +730,26 @@ private fun TimelineLayout.selectionFor(scope: EffectScope): Selection? {
 
 private fun Selection.timeLabel() = "${clock(start, true)}–${clock(end, true)}"
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ScopeList(label: String, count: Int, currentIndex: Int, row: @Composable (Int) -> Unit) {
-    if (count == 0) return
+private fun ScopeList(label: String, count: Int, currentIndex: Int, header: (@Composable () -> Unit)? = null,
+                      row: @Composable (Int) -> Unit) {
+    if (count == 0 && header == null) return
+    val currentItem = currentIndex.takeIf { it >= 0 }?.let { it + if (header == null) 0 else 1 }
     val state = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
-    LaunchedEffect(currentIndex) {
-        if (currentIndex >= 0 && state.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }) {
-            state.scrollToItem(currentIndex)
+    LaunchedEffect(currentItem) {
+        if (currentItem != null) {
+            val visible = state.layoutInfo.visibleItemsInfo
+            val headerHeight = if (header == null) 0 else visible.firstOrNull { it.index == 0 }?.size ?: 0
+            if (visible.none { it.index == currentItem && it.offset >= headerHeight }) {
+                state.scrollToItem(currentItem, -headerHeight)
+            }
         }
     }
-    LazyColumn(Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = 156.dp)
+    LazyColumn(Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = if (header == null) 156.dp else 204.dp)
         .semantics { contentDescription = label }, state = state) {
+        if (header != null) stickyHeader { header() }
         items(count) { row(it) }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SectionsSheet(
-    markers: List<Section>,
-    selectedId: String?,
-    canEdit: Boolean,
-    canAdd: Boolean,
-    onDismiss: () -> Unit,
-    onSelect: (Section) -> Unit,
-    onAdd: () -> Unit,
-    onRename: (Section) -> Unit,
-) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Sections", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, color = Paper)
-                if (canAdd) TextButton(onClick = onAdd) {
-                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
-                    Text("Add section")
-                }
-            }
-            if (markers.isEmpty()) Text("No sections yet", Modifier.padding(vertical = 16.dp), color = Muted)
-            else LazyColumn(state = rememberLazyListState(
-                initialFirstVisibleItemIndex = markers.indexOfFirst { it.id == selectedId }.coerceAtLeast(0))) {
-                items(markers, key = { it.id }) { section ->
-                    ScopeRow(section.title, clock(section.frame), section.id == selectedId, { onSelect(section) }, markerNumber = section.markerNumber) {
-                        if (canEdit) IconButton(onClick = { onRename(section) }) {
-                            Icon(Icons.Default.Edit, "Edit ${section.title}", tint = Muted, modifier = Modifier.size(17.dp))
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

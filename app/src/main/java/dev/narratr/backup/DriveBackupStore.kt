@@ -7,7 +7,6 @@ import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.validateSnapshot
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
@@ -33,7 +32,6 @@ import java.net.URL
 import java.security.DigestInputStream
 import java.security.DigestOutputStream
 import java.time.Instant
-import java.util.UUID
 
 @Serializable
 internal data class DriveFolder(val id: String, val name: String, val account: String, val email: String?)
@@ -184,53 +182,30 @@ internal class DriveBackupStore(
             if (missingAudio.isNotEmpty()) throw DriveBackupDataException("A backup audio file is missing.")
         }
 
-        val relativeDir = "takes/restored-${UUID.randomUUID()}"
-        val directory = File(context.filesDir, relativeDir)
-        if (!directory.mkdirs()) throw IOException("Could not create storage for the restored project.")
-        var committed = false
-        try {
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            val paths = mutableMapOf<String, String>()
-            for ((index, path) in chunkSizes.keys.withIndex()) {
-                currentCoroutineContext().ensureActive()
-                val audio = manifest.audio.getValue(path)
-                val name = "chunk-$index.pcm"
-                val target = File(directory, name)
-                val hash = sha256()
-                var total = 0L
-                drive.download(audio.id) { input ->
-                    target.outputStream().use { fileOutput ->
-                        val output = fileOutput.buffered()
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            total += count
-                            if (total > audio.bytes) throw DriveBackupDataException("A backup audio file changed size.")
-                            output.write(buffer, 0, count)
-                            hash.update(buffer, 0, count)
-                        }
-                        output.flush()
-                        fileOutput.fd.sync()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        restoreBackupCopy(context, manifest.project, beforeCommit = { verifyFolder(folder) }) { path, target ->
+            val audio = manifest.audio.getValue(path)
+            val hash = sha256()
+            var total = 0L
+            drive.download(audio.id) { input ->
+                target.outputStream().use { fileOutput ->
+                    val output = fileOutput.buffered()
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        if (total > audio.bytes) throw DriveBackupDataException("A backup audio file changed size.")
+                        output.write(buffer, 0, count)
+                        hash.update(buffer, 0, count)
                     }
+                    output.flush()
+                    fileOutput.fd.sync()
                 }
-                if (total != audio.bytes || hash.digest().hexDigest() != audio.sha256) {
-                    throw DriveBackupDataException("A backup audio file could not be verified.")
-                }
-                paths[path] = "$relativeDir/$name"
             }
-            val source = manifest.project
-            val copy = source.copy(takes = source.takes.map { take ->
-                take.copy(chunks = take.chunks.map { chunk -> chunk.copy(relativePath = paths.getValue(chunk.relativePath)) })
-            })
-            verifyFolder(folder)
-            withContext(NonCancellable) {
-                val result = ProjectRepository.open(context).restoreProject(copy, title = "${copy.title} (restored)")
-                committed = true
-                result.id
+            if (total != audio.bytes || hash.digest().hexDigest() != audio.sha256) {
+                throw DriveBackupDataException("A backup audio file could not be verified.")
             }
-        } finally {
-            if (!committed) directory.deleteRecursively()
         }
     }
 
@@ -275,7 +250,7 @@ internal class DriveBackupStore(
                     if (existing != null) {
                         audio[path] = existing
                     } else {
-                        val file = localMedia(path)
+                        val file = localMedia(context, path)
                         if (!file.isFile || file.length() != bytes) {
                             val latest = repository.getProject(projectId) ?: return
                             if (chunkSizes(latest)[path] != bytes) {
@@ -394,13 +369,6 @@ internal class DriveBackupStore(
         throw IOException("The resumable upload will restart when Drive is reachable.")
     }
 
-    private fun localMedia(relativePath: String): File {
-        val root = context.filesDir.canonicalFile
-        val file = File(root, relativePath).canonicalFile
-        if (!file.toPath().startsWith(root.toPath()) || file == root) throw DriveBackupDataException("Invalid project audio path.")
-        return file
-    }
-
     private suspend fun hashFile(file: File, buffer: ByteArray): String {
         val hash = sha256()
         file.inputStream().use { source ->
@@ -412,19 +380,6 @@ internal class DriveBackupStore(
             }
         }
         return hash.digest().hexDigest()
-    }
-
-    private fun chunkSizes(project: ProjectSnapshot): Map<String, Long> {
-        val chunks = linkedMapOf<String, Long>()
-        for (take in project.takes) {
-            for (chunk in take.chunks) {
-                if (chunk.frameCount !in 1..Long.MAX_VALUE / 2) throw DriveBackupDataException("Invalid project audio duration.")
-                val bytes = chunk.frameCount * 2
-                val previous = chunks.put(chunk.relativePath, bytes)
-                if (previous != null && previous != bytes) throw DriveBackupDataException("Inconsistent project audio duration.")
-            }
-        }
-        return chunks
     }
 
     private class UploadJournal(private val directory: File) {
@@ -487,7 +442,6 @@ internal class DriveBackupStore(
         val folderLock = Mutex()
         const val FORMAT_VERSION = 1
         const val SNAPSHOT_SUFFIX = ".narratr.json"
-        const val MAX_MANIFEST_BYTES = 64L * 1024 * 1024
         const val KIND = "narratrKind"
         const val PROJECT = "project"
         const val KEY = "key"

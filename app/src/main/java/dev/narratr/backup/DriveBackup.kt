@@ -142,7 +142,7 @@ internal fun driveErrorMessage(error: Exception): String = when (error) {
     is ApiException -> when (error.statusCode) {
         CommonStatusCodes.DEVELOPER_ERROR -> "Google OAuth is not configured for this app’s package and signing certificate (code 10)."
         CommonStatusCodes.API_NOT_CONNECTED -> "Google Play services is unavailable. Check that it is installed and up to date."
-        CommonStatusCodes.INTERNAL_ERROR -> "Google Play services couldn’t connect to Drive (code 8). Try again or use Switch account."
+        CommonStatusCodes.INTERNAL_ERROR -> "Couldn’t authorize Drive (code 8)."
         CommonStatusCodes.NETWORK_ERROR, CommonStatusCodes.TIMEOUT -> "Could not reach Google. Check your connection and try again."
         else -> "Google Play services could not authorize Drive (code ${error.statusCode})."
     }
