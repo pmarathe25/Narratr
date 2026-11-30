@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,6 +74,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -476,7 +478,7 @@ internal fun Editor(
                     Text("Export")
                 }
             }
-            IconButton(onClick = { model.stopPlayback(); onSettings() }) { Glyph(R.drawable.ic_settings, "Settings") }
+            IconButton(onClick = { model.stopPlayback(); onSettings() }) { Icon(Icons.Default.Settings, "Settings") }
         }
         HorizontalDivider(color = FineLine)
         if (capture.isActive && live == null) capture.projectId?.let { activeBook ->
@@ -863,14 +865,23 @@ internal enum class RecordTarget(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RecordTransportButton(target: RecordTarget, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun RecordTransportButton(
+    target: RecordTarget,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    status: String? = null,
+) {
     TooltipBox(
         positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-        tooltip = { PlainTooltip { Text(target.label) } },
+        tooltip = { PlainTooltip { Text(if (status == null) target.label else "${target.label}\n$status") } },
         state = rememberTooltipState(),
     ) {
         Box(modifier.size(TransportButtonSize).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = target.label }, contentAlignment = Alignment.Center) {
+            .semantics {
+                contentDescription = target.label
+                if (status != null) stateDescription = status
+            }, contentAlignment = Alignment.Center) {
             val dot = if (enabled) RecordingRed else Paper.copy(alpha = .38f)
             val ink = if (enabled) Paper else Muted
             if (target == RecordTarget.Passage) {

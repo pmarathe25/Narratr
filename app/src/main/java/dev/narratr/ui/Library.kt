@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -84,7 +85,7 @@ internal fun Library(
             Icon(painterResource(R.drawable.ic_narratr), null, Modifier.size(30.dp), tint = Color.Unspecified)
             Spacer(Modifier.width(9.dp))
             Text("Narratr", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = Paper)
-            IconButton(onClick = onSettings) { Glyph(R.drawable.ic_settings, "Settings") }
+            IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
         }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
             item {

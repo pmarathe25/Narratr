@@ -13,7 +13,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -120,7 +119,7 @@ internal fun TakesPanel(
     }
     if (!expanded) return
     if (regions.isEmpty() && hasRegions) {
-        Text("Tap a take marker", Modifier.padding(bottom = 8.dp), color = MeterMuted,
+        Text("No take at playhead", Modifier.padding(bottom = 8.dp), color = MeterMuted,
             style = MaterialTheme.typography.labelMedium)
     }
     regions.forEach { region ->
@@ -169,14 +168,16 @@ private fun PassageActions(
                 }
             }
             RecordTransportButton(RecordTarget.Passage, enabled, onRecord,
-                Modifier.clip(CircleShape).background(PanelRaised))
-            Text(if (overlayEnabled) "Floating controls on" else "Floating controls off",
-                Modifier.padding(start = 5.dp), color = if (overlayEnabled) MeterInk else MeterMuted,
-                style = MaterialTheme.typography.labelMedium)
+                Modifier.clip(CircleShape).background(PanelRaised),
+                status = if (overlayEnabled) "Floating controls on" else "Floating controls off")
+            if (overlayEnabled) {
+                Glyph(R.drawable.ic_floating_controls, tint = MeterInk, modifier = Modifier.padding(start = 5.dp).size(18.dp))
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RegionVersions(
     book: ProjectSnapshot,
@@ -203,7 +204,7 @@ private fun RegionVersions(
             if (model.listening.value?.takePreview?.regionId == region.id) model.stopPlayback()
         }
     }
-    val lane: @Composable (Int, TakeVersion) -> Unit = { index, version ->
+    val lane: @Composable (Int, TakeVersion, Boolean) -> Unit = { index, version, stackActions ->
         val original = version.id == ORIGINAL_TAKE_VERSION
         val label = names.getValue(version.id)
         val active = region.activeId == version.id
@@ -226,13 +227,16 @@ private fun RegionVersions(
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(end = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.fillMaxWidth().padding(end = 7.dp), horizontalArrangement = Arrangement.End,
+            itemVerticalAlignment = Alignment.CenterVertically) {
             val auditionAction = if (audible) Modifier.clickable(enabled = ready, role = Role.Button) {
                 if (playing) model.stopPlayback()
                 else model.play(proposal.book, proposal.start, proposal.end, cleaned = true, preview = true, takePreview = takePreview)
             }.semantics { contentDescription = if (playing) "Stop $label" else "Play $label" }
             else Modifier.semantics(mergeDescendants = true) {}
-            Row(Modifier.weight(1f).then(auditionAction).semantics { if (active) stateDescription = "Active" }
+            val auditionWidth = if (stackActions && deletable && version.spans.isNotEmpty()) Modifier.fillMaxWidth()
+                else Modifier.weight(1f)
+            Row(auditionWidth.then(auditionAction).semantics { if (active) stateDescription = "Active" }
                 .heightIn(min = 55.dp).padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 if (audible) Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume, tint = TakeInk,
@@ -248,40 +252,49 @@ private fun RegionVersions(
                 if (audible) LaneWaveform(proposal.book, proposal.start, proposal.end, cache,
                     if (active || playing) TakeInk else MeterMuted, Modifier.weight(1f).height(28.dp))
             }
-            if (active) {
-                Row(Modifier.widthIn(min = 58.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)) {
-                    Glyph(R.drawable.overlay_check, tint = TakeInk, modifier = Modifier.size(12.dp))
-                    Text("Active", color = TakeInk, style = MaterialTheme.typography.labelSmall)
-                }
-            } else TextButton(enabled = ready, modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
-                onClick = { onUse(region.id, version.id) }) { Text("Use", color = if (ready) TakeInk else MeterMuted) }
-            if (deletable) {
-                TakeOptions(label, enabled, onDelete = { deletingVersion = version.id }, crossfadeEnabled = ready,
-                    onCrossfade = if (version.spans.isEmpty()) null else ({
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (active) {
+                    Row(Modifier.widthIn(min = 58.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)) {
+                        Glyph(R.drawable.overlay_check, tint = TakeInk, modifier = Modifier.size(12.dp))
+                        Text("Active", color = TakeInk, style = MaterialTheme.typography.labelSmall)
+                    }
+                } else TextButton(enabled = ready, modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
+                    onClick = { onUse(region.id, version.id) }) { Text("Use", color = if (ready) TakeInk else MeterMuted) }
+                if (deletable && version.spans.isNotEmpty()) {
+                    TakeActionIcon(R.drawable.ic_crossfade, "Crossfade for $label", ready) {
                         model.stopPlayback()
                         editingVersion = version.id
-                    }))
+                    }
+                }
+                if (deletable) {
+                    TakeActionIcon(R.drawable.ic_delete_project, "Delete $label", enabled) { deletingVersion = version.id }
+                }
             }
         }
         if (index < region.versions.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 9.dp),
             color = Color.White.copy(alpha = .09f))
     }
     val panel = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = .035f))
-    if (region.versions.size <= 4) {
-        Column(panel) {
-            region.versions.forEachIndexed { index, version -> key(version.id) { lane(index, version) } }
-        }
-    } else {
-        val initial = region.versions.indexOfFirst { it.id == newestVersion }.takeIf { it >= 0 }
-            ?: region.versions.indexOfFirst { it.id == region.activeId }.coerceAtLeast(0)
-        val list = rememberLazyListState(initialFirstVisibleItemIndex = initial)
-        LaunchedEffect(newestVersion) {
-            val index = region.versions.indexOfFirst { it.id == newestVersion }
-            if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
-        }
-        LazyColumn(panel.heightIn(max = 250.dp), state = list) {
-            itemsIndexed(region.versions, key = { _, version -> version.id }) { index, version -> lane(index, version) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val stackActions = maxWidth < 300.dp
+        if (region.versions.size <= 4) {
+            Column(panel) {
+                region.versions.forEachIndexed { index, version -> key(version.id) { lane(index, version, stackActions) } }
+            }
+        } else {
+            val initial = region.versions.indexOfFirst { it.id == newestVersion }.takeIf { it >= 0 }
+                ?: region.versions.indexOfFirst { it.id == region.activeId }.coerceAtLeast(0)
+            val list = rememberLazyListState(initialFirstVisibleItemIndex = initial)
+            LaunchedEffect(newestVersion) {
+                val index = region.versions.indexOfFirst { it.id == newestVersion }
+                if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
+            }
+            LazyColumn(panel.heightIn(max = 250.dp), state = list) {
+                itemsIndexed(region.versions, key = { _, version -> version.id }) { index, version ->
+                    lane(index, version, stackActions)
+                }
+            }
         }
     }
     region.versions.find { it.id == editingVersion }?.let { version ->
@@ -295,33 +308,17 @@ private fun RegionVersions(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TakeOptions(
-    label: String,
-    enabled: Boolean,
-    onDelete: () -> Unit,
-    crossfadeEnabled: Boolean = false,
-    onCrossfade: (() -> Unit)? = null,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        IconButton(enabled = enabled, onClick = { expanded = true }) {
-            Icon(Icons.Default.MoreVert, "Options for $label", tint = MeterMuted, modifier = Modifier.size(20.dp))
-        }
-        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            if (onCrossfade != null) {
-                DropdownMenuItem(
-                    text = { Text("Crossfade") },
-                    leadingIcon = { Glyph(R.drawable.ic_settings, modifier = Modifier.size(18.dp)) },
-                    enabled = crossfadeEnabled,
-                    onClick = { expanded = false; onCrossfade() },
-                )
-            }
-            DropdownMenuItem(
-                text = { Text("Delete take", color = RecordingRed) },
-                leadingIcon = { Glyph(R.drawable.ic_delete_project, tint = RecordingRed, modifier = Modifier.size(18.dp)) },
-                onClick = { expanded = false; onDelete() },
-            )
+private fun TakeActionIcon(icon: Int, label: String, enabled: Boolean, onClick: () -> Unit) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+    ) {
+        IconButton(enabled = enabled, onClick = onClick, modifier = Modifier.size(48.dp),
+            colors = IconButtonDefaults.iconButtonColors(contentColor = MeterMuted, disabledContentColor = MeterMuted.copy(alpha = .42f))) {
+            Glyph(icon, label, modifier = Modifier.size(17.dp))
         }
     }
 }
@@ -442,6 +439,7 @@ private suspend fun matchedGain(model: StudioModel, book: ProjectSnapshot, range
     catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { 0.0 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SavedTakeShelf(
     book: ProjectSnapshot,
@@ -455,23 +453,26 @@ private fun SavedTakeShelf(
     if (takes.isEmpty()) return
     var deletingTake by rememberSaveable { mutableStateOf<String?>(null) }
     Text("Saved takes", Modifier.padding(vertical = 6.dp), color = TakeInk, style = MaterialTheme.typography.labelLarge)
-    if (selection == null) {
-        Text("Select audio to attach a take", color = MeterMuted, style = MaterialTheme.typography.labelMedium)
-    }
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 160.dp)) {
         itemsIndexed(takes, key = { _, take -> take.id }) { index, take ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("Take ${index + 1} · ${clock(take.frameCount, true)}", Modifier.weight(1f),
                     color = MeterMuted, style = MaterialTheme.typography.labelMedium)
-                TextButton(enabled = enabled && selection != null, onClick = {
-                    val range = selection ?: return@TextButton
-                    model.action {
-                        val gain = matchedGain(model, book, range, take)
-                        val updated = model.repository.keepRetake(book.id, range.start, range.end, take.id, gain)
-                        if (take.id !in updated.timeline.deletedRetakes) onAttach(take.id)
-                    }
-                }) { Text("Attach", color = if (enabled && selection != null) TakeInk else MeterMuted) }
-                TakeOptions("saved take ${index + 1}", enabled, onDelete = { deletingTake = take.id })
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                    tooltip = { PlainTooltip { Text(if (selection == null) "Select audio to attach" else "Attach to selection") } },
+                    state = rememberTooltipState(),
+                ) {
+                    TextButton(enabled = enabled && selection != null, onClick = {
+                        val range = selection ?: return@TextButton
+                        model.action {
+                            val gain = matchedGain(model, book, range, take)
+                            val updated = model.repository.keepRetake(book.id, range.start, range.end, take.id, gain)
+                            if (take.id !in updated.timeline.deletedRetakes) onAttach(take.id)
+                        }
+                    }) { Text("Attach", color = if (enabled && selection != null) TakeInk else MeterMuted) }
+                }
+                TakeActionIcon(R.drawable.ic_delete_project, "Delete saved take ${index + 1}", enabled) { deletingTake = take.id }
             }
         }
     }
@@ -489,7 +490,8 @@ private fun DeleteTakeDialog(label: String, active: Boolean, onDismiss: () -> Un
     AlertDialog(onDismissRequest = onDismiss,
         icon = { Glyph(R.drawable.ic_delete_project, tint = RecordingRed) },
         title = { Text("Delete $label?") },
-        text = if (active) ({ Text("Original audio will be restored.") }) else null,
-        confirmButton = { TextButton(onClick = onDelete) { Text("Delete", color = RecordingRed) } },
+        confirmButton = {
+            TextButton(onClick = onDelete) { Text(if (active) "Delete and restore original" else "Delete", color = RecordingRed) }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
