@@ -203,7 +203,7 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Selection").performClick()
         list.performScrollToIndex(0)
         compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
-        compose.onNodeWithContentDescription("Record take").assertIsEnabled()
+        compose.onNodeWithContentDescription("Record take for selection").assertIsEnabled()
         compose.onNodeWithContentDescription("Delete selected audio").assertIsEnabled()
         assertEquals(overlayBounds.top, overlay.assertIsEnabled().fetchSemanticsNode().boundsInRoot.top)
         val heading = hasText("Chapter 0") and !hasClickAction()

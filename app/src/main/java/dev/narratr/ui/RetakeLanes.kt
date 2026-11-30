@@ -8,10 +8,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -83,7 +85,6 @@ internal fun TakesPanel(
     overlayEnabled: Boolean,
     onUse: (String, String) -> Unit,
     onLeadIn: (TakeRegion) -> Unit,
-    onOverlay: () -> Unit,
     onRecord: (TakeRegion) -> Unit,
     onAttach: (String) -> Unit,
     onDelete: (String) -> Unit,
@@ -125,7 +126,7 @@ internal fun TakesPanel(
     regions.forEach { region ->
         key(region.id) {
             PassageActions(book.id, region, model, enabled, overlayEnabled,
-                onLeadIn = { onLeadIn(region) }, onRecord = { onRecord(region) }, onOverlay = onOverlay)
+                onLeadIn = { onLeadIn(region) }, onRecord = { onRecord(region) })
             RegionVersions(book, region, newestVersion, cache, model, enabled, onUse, onDelete)
         }
     }
@@ -142,7 +143,6 @@ private fun PassageActions(
     overlayEnabled: Boolean,
     onLeadIn: () -> Unit,
     onRecord: () -> Unit,
-    onOverlay: () -> Unit,
 ) {
     val listening = model.listening.collectAsStateWithLifecycle()
     val playingLeadIn by remember(projectId, region.id, listening) {
@@ -168,11 +168,11 @@ private fun PassageActions(
                     )
                 }
             }
-            RecordingControls(
-                label = "New take", recordDescription = "Record another take", passage = true,
-                overlayEnabled = overlayEnabled, enabled = enabled, onRecord = onRecord, onOverlay = onOverlay,
-                overlayDescription = "Shared floating recording controls",
-            )
+            RecordTransportButton(RecordTarget.Passage, enabled, onRecord,
+                Modifier.clip(CircleShape).background(PanelRaised))
+            Text(if (overlayEnabled) "Floating controls on" else "Floating controls off",
+                Modifier.padding(start = 5.dp), color = if (overlayEnabled) MeterInk else MeterMuted,
+                style = MaterialTheme.typography.labelMedium)
         }
     }
 }
@@ -256,15 +256,12 @@ private fun RegionVersions(
                 }
             } else TextButton(enabled = ready, modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
                 onClick = { onUse(region.id, version.id) }) { Text("Use", color = if (ready) TakeInk else MeterMuted) }
-            if (deletable && version.spans.isNotEmpty()) {
-                IconButton(enabled = ready, onClick = { model.stopPlayback(); editingVersion = version.id }) {
-                    Glyph(R.drawable.ic_settings, "Settings for $label", tint = MeterMuted, modifier = Modifier.size(17.dp))
-                }
-            }
             if (deletable) {
-                IconButton(enabled = enabled, onClick = { deletingVersion = version.id }) {
-                    Glyph(R.drawable.ic_delete_project, "Delete $label", tint = MeterMuted, modifier = Modifier.size(17.dp))
-                }
+                TakeOptions(label, enabled, onDelete = { deletingVersion = version.id }, crossfadeEnabled = ready,
+                    onCrossfade = if (version.spans.isEmpty()) null else ({
+                        model.stopPlayback()
+                        editingVersion = version.id
+                    }))
             }
         }
         if (index < region.versions.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 9.dp),
@@ -295,6 +292,37 @@ private fun RegionVersions(
         DeleteTakeDialog(names.getValue(version.id), active = version.id == region.activeId,
             onDismiss = { deletingVersion = null },
             onDelete = { deletingVersion = null; onDelete(version.id) })
+    }
+}
+
+@Composable
+private fun TakeOptions(
+    label: String,
+    enabled: Boolean,
+    onDelete: () -> Unit,
+    crossfadeEnabled: Boolean = false,
+    onCrossfade: (() -> Unit)? = null,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(enabled = enabled, onClick = { expanded = true }) {
+            Icon(Icons.Default.MoreVert, "Options for $label", tint = MeterMuted, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
+            if (onCrossfade != null) {
+                DropdownMenuItem(
+                    text = { Text("Crossfade") },
+                    leadingIcon = { Glyph(R.drawable.ic_settings, modifier = Modifier.size(18.dp)) },
+                    enabled = crossfadeEnabled,
+                    onClick = { expanded = false; onCrossfade() },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("Delete take", color = RecordingRed) },
+                leadingIcon = { Glyph(R.drawable.ic_delete_project, tint = RecordingRed, modifier = Modifier.size(18.dp)) },
+                onClick = { expanded = false; onDelete() },
+            )
+        }
     }
 }
 
@@ -443,10 +471,7 @@ private fun SavedTakeShelf(
                         if (take.id !in updated.timeline.deletedRetakes) onAttach(take.id)
                     }
                 }) { Text("Attach", color = if (enabled && selection != null) TakeInk else MeterMuted) }
-                IconButton(enabled = enabled, onClick = { deletingTake = take.id }) {
-                    Glyph(R.drawable.ic_delete_project, "Delete saved take ${index + 1}", tint = MeterMuted,
-                        modifier = Modifier.size(17.dp))
-                }
+                TakeOptions("saved take ${index + 1}", enabled, onDelete = { deletingTake = take.id })
             }
         }
     }

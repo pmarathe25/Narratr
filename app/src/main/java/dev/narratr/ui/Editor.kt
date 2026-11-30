@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -526,6 +527,11 @@ internal fun Editor(
                                         val frame = position
                                         model.action { model.repository.addSection(id, frame = frame) }
                                     }) { Glyph(R.drawable.overlay_section, "Mark new section", modifier = Modifier.size(20.dp)) }
+                                selectedRange?.let { range ->
+                                    IconButton(enabled = canEdit, colors = colors, onClick = { deleteSelectedAudio(range) }) {
+                                        Glyph(R.drawable.ic_delete_project, "Delete selected audio", modifier = Modifier.size(19.dp))
+                                    }
+                                }
                                 IconButton(enabled = canEdit && book.undo.isNotEmpty(), colors = colors, onClick = {
                                     updateEffect { model.repository.undo(id) }
                                 }) { Icon(painterResource(R.drawable.ic_undo), "Undo", Modifier.size(19.dp)) }
@@ -547,7 +553,6 @@ internal fun Editor(
                             onPlay = ::playPause,
                             onRecord = { if (selectedRange == null) record() else recordVersion(selectedRange) },
                             onOverlay = ::toggleOverlay,
-                            onDeleteSelection = { selectedRange?.let(::deleteSelectedAudio) },
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(clock(position, true).dropLast(2), Modifier.clickable(enabled = total > 0, onClickLabel = "Go to time") { tool = Tool.GoTo }
@@ -590,7 +595,7 @@ internal fun Editor(
                         if (live == null) {
                             TakesPanel(book, regions.isNotEmpty(), takesAtPlayhead, newestVersion, selectedRange,
                                 cache, model, canEdit && !registeringTake, overlayEnabled,
-                                onUse = ::useTake, onLeadIn = ::toggleLeadIn, onOverlay = ::toggleOverlay,
+                                onUse = ::useTake, onLeadIn = ::toggleLeadIn,
                                 onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
                                 onAttach = { recordedVersion = it },
                                 onDelete = { versionId -> updateEffect { model.repository.deleteRetake(id, versionId) } })
@@ -797,14 +802,11 @@ private fun RecorderTransport(
     onPlay: () -> Unit,
     onRecord: () -> Unit,
     onOverlay: () -> Unit,
-    onDeleteSelection: () -> Unit,
 ) {
     val bar = Modifier.fillMaxWidth()
     if (live == null) {
         val hasSelection = selection != null
-        val horizontalSpacing = Arrangement.spacedBy(3.dp)
-        val verticalSpacing = Arrangement.spacedBy(4.dp)
-        FlowRow(bar, horizontalArrangement = horizontalSpacing, verticalArrangement = verticalSpacing,
+        FlowRow(bar, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
             itemVerticalAlignment = Alignment.CenterVertically) {
             if (hasAudio) {
                 FilledIconButton(onClick = onPlay, enabled = canPlay,
@@ -816,44 +818,27 @@ private fun RecorderTransport(
                     }
                 }
             }
-            // Keep Delete beside the recording controls when they wrap.
-            FlowRow(horizontalArrangement = horizontalSpacing, verticalArrangement = verticalSpacing) {
-                RecordingControls(
-                    label = if (hasSelection) "Record take" else "Record",
-                    recordDescription = if (hasSelection) "Record take" else "Record at end",
-                    passage = hasSelection, overlayEnabled = overlayEnabled, enabled = canEdit,
-                    onRecord = onRecord, onOverlay = onOverlay,
-                )
-                if (hasSelection) TransportIcon(R.drawable.ic_delete_project, "Delete selected audio", canEdit, onDeleteSelection)
-            }
+            RecordingControls(
+                target = if (hasSelection) RecordTarget.Selection else RecordTarget.End,
+                overlayEnabled = overlayEnabled, enabled = canEdit,
+                onRecord = onRecord, onOverlay = onOverlay,
+            )
         }
     } else LiveTransport(live, inspecting, bar, onOverlay)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RecordingControls(
-    label: String,
-    recordDescription: String,
-    passage: Boolean,
+private fun RecordingControls(
+    target: RecordTarget,
     overlayEnabled: Boolean,
     enabled: Boolean,
     onRecord: () -> Unit,
     onOverlay: () -> Unit,
-    overlayDescription: String = "Floating recording controls",
 ) {
     Row(Modifier.clip(CircleShape).background(PanelRaised), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f, fill = false).heightIn(min = TransportButtonSize)
-            .background(if (passage && enabled) Accent.copy(alpha = .15f) else Color.Transparent)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onRecord)
-            .semantics { contentDescription = recordDescription }
-            .padding(start = 8.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            SelectionTransportGlyph(passage, tint = if (enabled) Paper else Muted) {
-                Box(Modifier.size(TransportRecordDotSize)
-                    .background(if (enabled) RecordingRed else Paper.copy(alpha = .38f), CircleShape))
-            }
-            Text(label, color = if (enabled) Paper else Muted, style = MaterialTheme.typography.labelLarge)
-        }
+        RecordTransportButton(target, enabled, onRecord,
+            Modifier.background(if (target == RecordTarget.Selection && enabled) Accent.copy(alpha = .15f) else Color.Transparent))
         Box(Modifier.width(1.dp).height(18.dp).background(Paper.copy(alpha = .2f)))
         TooltipBox(
             positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
@@ -864,7 +849,38 @@ internal fun RecordingControls(
                 modifier = Modifier.size(TransportButtonSize), colors = IconButtonDefaults.iconToggleButtonColors(
                     contentColor = Paper, checkedContainerColor = Accent, checkedContentColor = Panel,
                     disabledContentColor = Muted)) {
-                Glyph(R.drawable.ic_floating_controls, overlayDescription, modifier = Modifier.size(TransportIconSize))
+                Glyph(R.drawable.ic_floating_controls, "Floating recording controls", modifier = Modifier.size(TransportIconSize))
+            }
+        }
+    }
+}
+
+internal enum class RecordTarget(val label: String) {
+    End("Record at end"),
+    Selection("Record take for selection"),
+    Passage("Record another take"),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RecordTransportButton(target: RecordTarget, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(target.label) } },
+        state = rememberTooltipState(),
+    ) {
+        Box(modifier.size(TransportButtonSize).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = target.label }, contentAlignment = Alignment.Center) {
+            val dot = if (enabled) RecordingRed else Paper.copy(alpha = .38f)
+            val ink = if (enabled) Paper else Muted
+            if (target == RecordTarget.Passage) {
+                Box(Modifier.size(28.dp)) {
+                    Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(TransportRecordDotSize)
+                        .background(dot, CircleShape))
+                    Icon(Icons.Default.Add, null, Modifier.align(Alignment.TopEnd).padding(end = 2.dp, top = 3.dp).size(12.dp), tint = ink)
+                }
+            } else SelectionTransportGlyph(target == RecordTarget.Selection, tint = ink) {
+                Box(Modifier.size(TransportRecordDotSize).background(dot, CircleShape))
             }
         }
     }
