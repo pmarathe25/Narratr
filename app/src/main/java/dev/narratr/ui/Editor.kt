@@ -29,32 +29,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonColors
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TooltipBox
-import androidx.compose.material3.TooltipDefaults
-import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -149,7 +140,9 @@ internal fun Editor(
     }.value
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
-    val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements) { book.takeRegions() }
+    val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements, book.timeline.deletedRetakes) {
+        book.takeRegions()
+    }
     var tool by rememberSaveable { mutableStateOf<Tool?>(null) }
     var sectionToEdit by remember { mutableStateOf<Section?>(null) }
     var scopeToDelete by remember { mutableStateOf<EffectScope?>(null) }
@@ -307,6 +300,12 @@ internal fun Editor(
         if (reveal && frame !in start..window.end) left = (frame - width / 2).coerceAtLeast(0)
         if (live == null) model.remember(id, frame.coerceIn(0L, total))
     }
+    fun openSavedSelection(scope: EffectScope, range: Selection) {
+        seek(range.start, reveal = true)
+        tab = ScopeTab.Selection
+        draftRange = null
+        selectedPassage = scope
+    }
     LaunchedEffect(regions, recordedVersion, live?.takeId) {
         val recorded = recordedVersion ?: return@LaunchedEffect
         if (live == null) regions.firstOrNull { region -> region.versions.any { it.id == recorded } }?.let {
@@ -401,14 +400,9 @@ internal fun Editor(
         }
     }
 
-    val leadIn = remember(id, listening) {
-        derivedStateOf(structuralEqualityPolicy()) {
-            listening.value?.takeIf { it.projectId == id }?.takePreview as? TakePreview.LeadIn
-        }
-    }.value
     fun toggleLeadIn(region: TakeRegion) {
         val preview = TakePreview.LeadIn(region.id)
-        if (leadIn == preview) model.stopPlayback()
+        if (model.listening.value?.takeIf { it.projectId == id }?.takePreview == preview) model.stopPlayback()
         else {
             cursor = position
             val from = (region.start - 3L * SAMPLE_RATE).coerceAtLeast(0)
@@ -529,7 +523,7 @@ internal fun Editor(
                         }
                         RecorderTransport(live, inspecting,
                             hasAudio = total > 0, selection = selectedRange, playing = playing != null,
-                            takes = takesAtPlayhead, leadIn = leadIn, overlayEnabled = overlayEnabled,
+                            overlayEnabled = overlayEnabled,
                             canEdit = canEdit && !registeringTake,
                             canPlay = !capture.isActive && !editingEffect && effectsRange.length > 0,
                             playLabel = when {
@@ -539,8 +533,6 @@ internal fun Editor(
                             },
                             onPlay = ::playPause,
                             onRecord = { if (selectedRange == null) record() else recordVersion(selectedRange) },
-                            onRecordAnother = { region -> recordVersion(Selection(region.start, region.end), region.id) },
-                            onLeadIn = ::toggleLeadIn,
                             onOverlay = {
                                 when {
                                     live != null -> tool = Tool.Overlay
@@ -582,12 +574,19 @@ internal fun Editor(
                                 selectedPassage = null
                                 draftRange = range
                             }, onSelectionFinished = ::chooseRange,
+                            onSavedSelection = { number ->
+                                savedPassages.firstOrNull { markerNumbers[it.first] == number }?.let { (scope, range) ->
+                                    openSavedSelection(scope, range)
+                                }
+                            },
                             takeRegions = if (live == null) regions else emptyList(),
                             currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.id })
                         if (live == null) {
-                            TakeLanes(book, takesAtPlayhead, newestVersion, cache, model, canEdit && !registeringTake,
-                                onUse = ::useTake)
-                            SavedTakeShelf(book, selectedRange, model, canEdit, onAttach = { recordedVersion = it })
+                            TakesPanel(book, regions.isNotEmpty(), takesAtPlayhead, newestVersion, selectedRange,
+                                cache, model, canEdit && !registeringTake, onUse = ::useTake, onLeadIn = ::toggleLeadIn,
+                                onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
+                                onAttach = { recordedVersion = it },
+                                onDelete = { versionId -> updateEffect { model.repository.deleteRetake(id, versionId) } })
                         }
                         if (inspecting) TextButton(onClick = { following = true; cursor = null }) { Text("Back to live", color = MeterInk) }
                     }
@@ -621,9 +620,7 @@ internal fun Editor(
                             ScopeList("Selection list", savedPassages.size, savedPassages.indexOfFirst { it.first == selectedPassage }) { index ->
                                 val (scope, range) = savedPassages[index]
                                 ScopeRow(range.timeLabel(), null, scope == selectedPassage, markerNumber = markerNumbers.getValue(scope), effects = passageEffects[scope].orEmpty(), onChoose = {
-                                    seek(range.start)
-                                    draftRange = null
-                                    selectedPassage = scope
+                                    openSavedSelection(scope, range)
                                 }) {
                                     if (canEdit) IconButton(onClick = { scopeToDelete = scope }) {
                                         Glyph(R.drawable.ic_delete_project, "Delete selection ${range.timeLabel()}", tint = Muted, modifier = Modifier.size(17.dp))
@@ -778,7 +775,7 @@ private val TransportButtonSize = 48.dp
 private val TransportIconSize = 22.dp
 private val TransportRecordDotSize = 12.dp
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecorderTransport(
     live: CaptureState?,
@@ -786,25 +783,18 @@ private fun RecorderTransport(
     hasAudio: Boolean,
     selection: Selection?,
     playing: Boolean,
-    takes: List<TakeRegion>,
-    leadIn: TakePreview.LeadIn?,
     overlayEnabled: Boolean,
     canEdit: Boolean,
     canPlay: Boolean,
     playLabel: String,
     onPlay: () -> Unit,
     onRecord: () -> Unit,
-    onRecordAnother: (TakeRegion) -> Unit,
-    onLeadIn: (TakeRegion) -> Unit,
     onOverlay: () -> Unit,
     onDeleteSelection: () -> Unit,
 ) {
     val bar = Modifier.fillMaxWidth()
     if (live == null) {
         val hasSelection = selection != null
-        val leadInRegion = takes.firstOrNull { it.id == leadIn?.regionId }
-        val leadIns = leadInRegion?.let(::listOf) ?: takes.filter { it.start > 0 }.distinctBy { it.start }
-        val retakes = takes.filterNot { selection == Selection(it.start, it.end) }
         val horizontalSpacing = Arrangement.spacedBy(3.dp)
         val verticalSpacing = Arrangement.spacedBy(4.dp)
         FlowRow(bar, horizontalArrangement = horizontalSpacing, verticalArrangement = verticalSpacing,
@@ -819,42 +809,19 @@ private fun RecorderTransport(
                     }
                 }
             }
-            if (leadIns.isNotEmpty()) {
-                val playingLeadIn = leadInRegion != null
-                TooltipBox(
-                    positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-                    tooltip = { PlainTooltip { Text(if (playingLeadIn) "Stop lead-in playback" else "Play audio before the take") } },
-                    state = rememberTooltipState(),
-                ) {
-                    TakeTransportButton(leadIns, if (playingLeadIn) "Stop lead-in" else "Play lead-in",
-                        enabled = canEdit || playingLeadIn, onAction = onLeadIn) {
-                        Glyph(if (playingLeadIn) R.drawable.overlay_finish else R.drawable.ic_play_lead_in,
-                            modifier = Modifier.size(TransportIconSize))
-                    }
-                }
-            }
             // Keep Delete beside the recording controls when they wrap.
             FlowRow(horizontalArrangement = horizontalSpacing, verticalArrangement = verticalSpacing) {
                 Row(Modifier.clip(CircleShape).background(PanelRaised), verticalAlignment = Alignment.CenterVertically) {
                     val recordLabel = if (hasSelection) "Record take" else "Record at end"
-                    Box(Modifier.size(TransportButtonSize)
+                    Row(Modifier.heightIn(min = TransportButtonSize)
                         .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent)
                         .clickable(enabled = canEdit, role = Role.Button, onClick = onRecord)
-                        .semantics { contentDescription = recordLabel }, contentAlignment = Alignment.Center) {
+                        .semantics { contentDescription = recordLabel }
+                        .padding(start = 8.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         RecordTransportGlyph(hasSelection,
                             dot = if (canEdit) RecordingRed else Paper.copy(alpha = .38f), brackets = if (canEdit) Paper else Muted)
-                    }
-                    TakeTransportButton(retakes, "Record another take", canEdit, onRecordAnother,
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = Color.Transparent, contentColor = Paper,
-                            disabledContainerColor = Color.Transparent, disabledContentColor = Muted,
-                        )) {
-                        Box(Modifier.size(28.dp)) {
-                            val ink = LocalContentColor.current
-                            Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(TransportRecordDotSize)
-                                .background(if (canEdit) RecordingRed else ink, CircleShape))
-                            Icon(Icons.Default.Add, null, Modifier.align(Alignment.TopEnd).padding(end = 2.dp, top = 3.dp).size(12.dp))
-                        }
+                        Text(if (hasSelection) "Record take" else "Record", color = if (canEdit) Paper else Muted,
+                            style = MaterialTheme.typography.labelLarge)
                     }
                     Box(Modifier.width(1.dp).height(18.dp).background(Paper.copy(alpha = .2f)))
                     IconToggleButton(checked = overlayEnabled, onCheckedChange = { onOverlay() }, enabled = canEdit,
@@ -868,33 +835,6 @@ private fun RecorderTransport(
             }
         }
     } else LiveTransport(live, inspecting, bar, onOverlay)
-}
-
-@Composable
-private fun TakeTransportButton(takes: List<TakeRegion>, label: String, enabled: Boolean,
-                                onAction: (TakeRegion) -> Unit,
-                                colors: IconButtonColors = IconButtonDefaults.filledTonalIconButtonColors(),
-                                content: @Composable () -> Unit) {
-    if (takes.isEmpty()) return
-    var choosing by remember(takes.map { it.id }) { mutableStateOf(false) }
-    Box {
-        FilledTonalIconButton(enabled = enabled, onClick = {
-            val take = takes.singleOrNull()
-            if (take == null) choosing = true else onAction(take)
-        }, modifier = Modifier.size(TransportButtonSize).semantics { contentDescription = label }, colors = colors, content = content)
-        DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
-            val byTime = takes.groupBy { it.timeLabel() }
-            for (take in takes) {
-                val time = take.timeLabel()
-                val sameTime = byTime.getValue(time)
-                val title = if (sameTime.size == 1) time else "$time · Passage ${sameTime.indexOf(take) + 1}"
-                DropdownMenuItem(text = { Text(title) }, onClick = {
-                    choosing = false
-                    onAction(take)
-                })
-            }
-        }
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

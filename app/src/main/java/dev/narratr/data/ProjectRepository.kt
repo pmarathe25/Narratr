@@ -270,7 +270,7 @@ class ProjectRepository internal constructor(
 
     suspend fun keepRetake(id: String, start: Long, end: Long, takeId: String, gainDb: Double = 0.0,
                            fadeFrames: Long = DEFAULT_FADE_FRAMES): ProjectSnapshot = mutate(id, backup = true) { project ->
-        project.storeRetake(start, end, takeId, gainDb, fadeFrames)
+        if (takeId in project.timeline.deletedRetakes) project else project.storeRetake(start, end, takeId, gainDb, fadeFrames)
     }
 
     suspend fun selectTake(id: String, regionId: String, versionId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
@@ -278,23 +278,15 @@ class ProjectRepository internal constructor(
         project.withEdit(project.previewTake(regionId, versionId).book.timeline)
     }
 
+    suspend fun deleteRetake(id: String, takeId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
+        project.requireIdleRecording()
+        project.removeRetake(takeId)
+    }
+
     suspend fun setTakeFade(id: String, regionId: String, versionId: String, fadeFrames: Long): ProjectSnapshot =
         mutate(id, backup = true) { project ->
-            require(versionId != ORIGINAL_TAKE_VERSION && fadeFrames >= 0)
-            val group = project.takeGroups.first { it.id == regionId }
-            require(group.versions.any { it.id == versionId && it.spans.isNotEmpty() })
-            val region = project.takeRegions().firstOrNull { it.id == regionId && it.activeId == versionId }
-            val updated = project.copy(takeGroups = project.takeGroups.map { item ->
-                if (item.id != regionId) item else item.copy(versions = item.versions.map { version ->
-                    if (version.id == versionId) version.withEdgeFades(fadeFrames) else version
-                })
-            })
-            if (region == null) updated else {
-                val edges = setOf(region.start, region.end)
-                val joins = project.timeline.joins.filterNot { it.frame in edges } +
-                    edges.filter { it in 1 until project.durationFrames }.map { TimelineJoin(it, fadeFrames) }
-                updated.withEdit(project.timeline.copy(joins = joins.sortedBy { it.frame }))
-            }
+            val updated = project.changeTakeFade(regionId, versionId, fadeFrames)
+            project.withEdit(updated.timeline).copy(takeGroups = updated.takeGroups)
         }
 
     suspend fun applyRetake(
@@ -409,7 +401,7 @@ class ProjectRepository internal constructor(
     suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
         if (project.takes.none { it.id == takeId }) return@mutate project
         require(project.takeGroups.none { group -> group.versions.any { version -> version.id == takeId || version.spans.any { it.takeId == takeId } } } &&
-            project.revisions.none { state -> state.spans.any { it.takeId == takeId } } &&
+            project.revisions.none { state -> takeId in state.deletedRetakes || state.spans.any { it.takeId == takeId } } &&
             project.takes.none { it.roomToneTakeId == takeId }
         ) { "The take is still used by this project" }
         val pending = project.pendingRetakes - takeId
@@ -722,6 +714,9 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
             it.section.id.isNotBlank() && pendingIds.add(it.section.id)
     }) { "Invalid pending recording section" }
     for (state in snapshot.revisions) {
+        require(state.deletedRetakes.all { takeById[it]?.let { take -> take.kind == TakeKind.RETAKE && take.finished } == true }) {
+            "Invalid deleted take"
+        }
         for (span in state.spans) {
             val take = takeById[span.takeId]
             require(take != null && span.sourceEnd <= take.frameCount && take.kind != TakeKind.ROOM_TONE) {

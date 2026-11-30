@@ -56,8 +56,22 @@ fun ProjectSnapshot.takeRegions(): List<TakeRegion> {
     if (takeGroups.isEmpty()) return emptyList()
     val layout = TimelineLayout(timeline.spans)
     return takeGroups.filter { it.versions.size > 1 }.mapNotNull { group ->
-        group.locate(timeline, layout)?.let { TakeRegion(group.id, it.start, it.end, it.versionId, group.versions) }
+        val versions = group.versions.filterNot { it.id in timeline.deletedRetakes }
+        if (versions.size < 2) return@mapNotNull null
+        group.locate(timeline, layout)?.takeUnless { it.versionId in timeline.deletedRetakes }
+            ?.let { TakeRegion(group.id, it.start, it.end, it.versionId, versions) }
     }.sortedWith(compareBy({ it.start }, { timeline.takePlacements[it.id]?.pointOrder ?: 0 }))
+}
+
+internal fun ProjectSnapshot.removeRetake(takeId: String): ProjectSnapshot {
+    if (takeId in timeline.deletedRetakes) return this
+    require(takes.any { it.id == takeId && it.kind == TakeKind.RETAKE && it.finished }) {
+        "Only finished takes can be deleted"
+    }
+    val activeGroup = takeGroups.firstOrNull { group -> group.versions.any { it.id == takeId } }
+        ?.takeIf { it.locate(timeline, TimelineLayout(timeline.spans))?.versionId == takeId }
+    val updated = activeGroup?.let { previewTake(it.id, ORIGINAL_TAKE_VERSION).book.timeline } ?: timeline
+    return withEdit(updated.copy(deletedRetakes = updated.deletedRetakes + takeId))
 }
 
 internal fun ProjectSnapshot.withTakeGroups(groups: List<TakeGroup>, pending: Map<String, String>, state: TimelineState = timeline): ProjectSnapshot {
@@ -135,12 +149,48 @@ internal fun TakeVersion.withEdgeFades(frames: Long): TakeVersion {
     return copy(joins = listOf(TimelineJoin(0, frames)) + joins.filter { it.frame in 1 until end } + TimelineJoin(end, frames))
 }
 
+internal fun ProjectSnapshot.changeTakeFade(regionId: String, versionId: String, frames: Long): ProjectSnapshot {
+    require(versionId != ORIGINAL_TAKE_VERSION && versionId !in timeline.deletedRetakes && frames >= 0)
+    val group = takeGroups.first { it.id == regionId }
+    require(group.versions.any { it.id == versionId && it.spans.isNotEmpty() })
+    val groups = takeGroups.map { item ->
+        if (item.id != regionId) item else item.copy(versions = item.versions.map { version ->
+            if (version.id == versionId) version.withEdgeFades(frames) else version
+        })
+    }
+    val placement = group.locate(timeline, TimelineLayout(timeline.spans))
+    if (placement?.versionId != versionId) return copy(takeGroups = groups)
+    val edges = setOf(placement.start, placement.end)
+    val joins = timeline.joins.filterNot { it.frame in edges } +
+        edges.filter { it in 1 until durationFrames }.map { TimelineJoin(it, frames) }
+    return copy(takeGroups = groups, timeline = timeline.copy(joins = joins.sortedBy { it.frame }))
+}
+
 /** The candidate is assembled by the exact edit used for activation; previews never change history or files. */
 fun ProjectSnapshot.previewTake(regionId: String, versionId: String): TakePreview {
     return assembleTake(regionId, versionId, refresh = false)
 }
 
 internal fun ProjectSnapshot.assembleTake(regionId: String, versionId: String, refresh: Boolean): TakePreview {
+    require(versionId !in timeline.deletedRetakes) { "This take was deleted" }
+    val preview = swapTake(regionId, versionId, refresh)
+    if (preview.book.timeline.deletedRetakes.isEmpty() || preview.book === this) return preview
+    var book = preview.book
+    // Switching an outer passage can restore a saved placement of a nested take.
+    while (true) {
+        val deleted = book.timeline.takePlacements.entries
+            .firstOrNull { it.value.versionId in book.timeline.deletedRetakes } ?: break
+        book = book.swapTake(deleted.key, ORIGINAL_TAKE_VERSION, refresh = false).book
+    }
+    if (book === preview.book) return preview
+    val range = book.timeline.takePlacements[regionId]
+    if (range != null) return TakePreview(book, range.start, range.end)
+    val before = TimelineLayout(preview.book.timeline.spans)
+    val after = TimelineLayout(book.timeline.spans)
+    return TakePreview(book, after.mapFrame(before, preview.start), after.mapFrame(before, preview.end))
+}
+
+private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refresh: Boolean): TakePreview {
     val group = takeGroups.first { it.id == regionId }
     val placement = requireNotNull(group.locate(timeline, TimelineLayout(timeline.spans))) { "This passage is no longer on the timeline" }
     val requested = group.versions.first { it.id == versionId }

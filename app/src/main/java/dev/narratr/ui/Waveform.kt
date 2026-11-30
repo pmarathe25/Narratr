@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -172,6 +173,7 @@ internal fun Waveform(
     onWindow: (WaveWindow) -> Unit,
     onSelect: ((Selection) -> Unit)?,
     onSelectionFinished: (Selection) -> Unit = {},
+    onSavedSelection: (Int) -> Unit = {},
     takeRegions: List<TakeRegion> = emptyList(),
     currentTakeIds: Set<String> = emptySet(),
 ) {
@@ -230,7 +232,7 @@ internal fun Waveform(
     }
     val visibleBands = remember(bands, window) { bands.filter { it.start < window.end && it.end > window.start } }
     val emptyEdit = total == 0L && capture == null && visibleRegions.isNotEmpty()
-    TimeRuler(window, total, selection, onSelect, onSelectionFinished, visibleBands, emptyEdit)
+    TimeRuler(window, total, selection, onSelect, onSelectionFinished, onSavedSelection, visibleBands, emptyEdit)
     Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
@@ -456,13 +458,15 @@ internal fun Waveform(
 
 @Composable
 private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, onSelect: ((Selection) -> Unit)?,
-                      onSelectionFinished: (Selection) -> Unit, bands: List<SelectionEffectBand>, emptyEdit: Boolean) {
+                      onSelectionFinished: (Selection) -> Unit, onSavedSelection: (Int) -> Unit,
+                      bands: List<SelectionEffectBand>, emptyEdit: Boolean) {
     val measurer = rememberTextMeasurer()
     val finish by rememberUpdatedState(onSelectionFinished)
     val select by rememberUpdatedState(onSelect)
     val view by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
     val currentSelection by rememberUpdatedState(selection)
+    val openSelection by rememberUpdatedState(onSavedSelection)
     val enabled = onSelect != null && total > 0
     val gesture = if (!enabled) Modifier else Modifier.pointerInput(Unit) {
         awaitEachGesture {
@@ -508,6 +512,23 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
     val hiddenCount = remember(bands, visibleLanes) { bands.filterNot { it.lane in visibleLanes }.distinctBy { it.number }.size }
     val laneHeight = with(LocalDensity.current) { maxOf(13.dp, 11.sp.toDp()) }
     val trackHeight = laneHeight * visibleLanes.size
+    val currentBands by rememberUpdatedState(pageBands)
+    val currentLanes by rememberUpdatedState(visibleLanes)
+    val tap = if (!enabled || pageBands.isEmpty()) Modifier else Modifier.pointerInput(laneHeight) {
+        awaitEachGesture {
+            awaitFirstDown()
+            val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+            val frame = view.frame(up.position.x / size.width.coerceAtLeast(1))
+            val lanesAtTap = currentLanes
+            val trackTop = size.height - laneHeight.toPx() * lanesAtTap.size
+            val lane = if (up.position.y >= trackTop) lanesAtTap.getOrNull(((up.position.y - trackTop) / laneHeight.toPx()).toInt())
+                else null
+            val hits = currentBands.filter { frame in it.start until it.end }
+            val band = hits.firstOrNull { it.lane == lane } ?: hits.firstOrNull() ?: return@awaitEachGesture
+            up.consume()
+            openSelection(band.number)
+        }
+    }
     Box(Modifier.fillMaxWidth().height(maxOf(48.dp, 32.dp + trackHeight)).clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
         .background(MeterInk.copy(alpha = .08f)).semantics {
             contentDescription = "Timeline ruler"
@@ -522,7 +543,10 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                 }
                 "Selection $number, $states"
             }
-        }.then(gesture)
+            if (enabled) customActions = pageBands.map { it.number }.distinct().take(12).map { number ->
+                CustomAccessibilityAction("Go to selection $number") { openSelection(number); true }
+            }
+        }.then(gesture).then(tap)
         .drawWithCache {
             fun x(frame: Long) = ((frame - window.start).toDouble() / window.length * size.width).toFloat().coerceIn(0f, size.width)
             val type = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold)

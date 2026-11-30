@@ -99,6 +99,37 @@ class RetakesTest {
         validateSnapshot(restored)
     }
 
+    @Test fun deletingActiveAndInactiveTakesKeepsTheOriginalAndCanBeUndone() {
+        val stored = book.prepareTake("r2", 140, 260).keepVersion("r2", "r2", 0.0, 7, true)
+            .prepareTake("r3", 140, 260).keepVersion("r3", "r2", 0.0, 8, true)
+        val active = stored.previewTake("r2", "r2").book
+        val inactiveDeleted = active.removeRetake("r3")
+        assertEquals(active.timeline.spans, inactiveDeleted.timeline.spans)
+        assertEquals(listOf(ORIGINAL_TAKE_VERSION, "r2"), inactiveDeleted.takeRegions().single().versions.map { it.id })
+
+        val deleted = inactiveDeleted.removeRetake("r2")
+        val reopened = Json.decodeFromString<ProjectSnapshot>(Json.encodeToString(deleted))
+        validateSnapshot(reopened)
+        assertEquals(original.spans, reopened.timeline.spans)
+        assertEquals(original.joins, reopened.timeline.joins)
+        assertTrue(reopened.takeRegions().isEmpty())
+        assertTrue(runCatching { reopened.previewTake("r2", "r2") }.isFailure)
+        val undone = reopened.copy(timeline = reopened.undo.last())
+        assertEquals("r2", undone.takeRegions().single().activeId)
+        assertEquals(active.timeline.spans, undone.timeline.spans)
+        assertEquals(reopened, reopened.removeRetake("r2"))
+    }
+
+    @Test fun deletingAnEmptyTakeRestoresAudioAndLeavesTheCutVersionAvailable() {
+        val blank = SourceTake("blank", TakeKind.RETAKE, finished = true)
+        val cut = book.copy(takes = book.takes + blank).cut(100, 160, "group")
+        val stored = cut.prepareTake(blank.id, 100, 100, "group").keepVersion(blank.id, "group", 0.0, 0, false)
+        val deleted = stored.previewTake("group", blank.id).book.removeRetake(blank.id)
+        assertEquals(original.spans, deleted.timeline.spans)
+        assertEquals(listOf(ORIGINAL_TAKE_VERSION, CUT_TAKE_VERSION), deleted.takeRegions().single().versions.map { it.id })
+        validateSnapshot(deleted)
+    }
+
     @Test fun passageEffectsMapAcrossASkipOntoAnotherRecordingAndReturnToTheirOriginalSource() {
         val stored = book.prepareTake("r2", 140, 260).keepVersion("r2", "r2", 0.0, 7, true)
         val scope = TimelineLayout(original.spans).passage(160, 254)

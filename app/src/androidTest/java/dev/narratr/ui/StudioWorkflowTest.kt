@@ -39,6 +39,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityOptionsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.data.AudioEffect
@@ -190,7 +191,7 @@ class StudioWorkflowTest {
             spans = listOf(TimelineSpan(take.id, 0, 60 * second)),
             sections = (0 until 30).map { Section("s$it", "Chapter $it", it * second) } +
                 Section("target", "Target chapter", 48 * second),
-            effectSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, 0, second)))),
+            effectSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, second / 2, second)))),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
         val overlay = compose.onNode(hasContentDescription("Floating recording controls") and hasAnyAncestor(hasScrollToIndexAction()))
@@ -204,7 +205,7 @@ class StudioWorkflowTest {
         compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
         compose.onNodeWithContentDescription("Record take").assertIsEnabled()
         compose.onNodeWithContentDescription("Delete selected audio").assertIsEnabled()
-        assertEquals(overlayBounds, overlay.assertIsEnabled().fetchSemanticsNode().boundsInRoot)
+        assertEquals(overlayBounds.top, overlay.assertIsEnabled().fetchSemanticsNode().boundsInRoot.top)
         val heading = hasText("Chapter 0") and !hasClickAction()
         list.performScrollToNode(heading)
         compose.onNode(heading).assertIsDisplayed().performTouchInput { click() }
@@ -227,6 +228,13 @@ class StudioWorkflowTest {
         compose.onNodeWithContentDescription("Play selection").assertDoesNotExist()
         compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
         compose.onNodeWithContentDescription("Delete selected audio").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Timeline ruler").performTouchInput {
+            click(Offset(width / 16f, height - 6.dp.toPx()))
+        }
+        compose.onNodeWithText("0:00.5").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
+        list.performScrollToNode(hasText("Selection"))
+        compose.onNodeWithText("Selection").assertIsSelected()
     }
 
     @Test fun sectionTabUsesThePlayheadAndItsListSwitchesTheEffectPlaybackRange() {

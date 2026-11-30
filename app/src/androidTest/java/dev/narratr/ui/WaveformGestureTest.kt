@@ -195,17 +195,28 @@ class WaveformGestureTest {
             .changeEffect(AudioEffect(EffectKind.GAIN, ranges.first(), 2.0))
             .changeEffect(AudioEffect(EffectKind.NOISE, ranges[1], 0.5, enabled = false))
         val book = ProjectSnapshot("book", "Overlaps", timeline = marked)
+        val opened = mutableListOf<Int>()
         compose.setContent {
             Column {
                 Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, duration),
-                    duration, 0, null, emptyList(), false, null, {}, {}, null)
+                    duration, 0, null, emptyList(), false, null, {}, {}, {},
+                    onSavedSelection = { opened += it })
             }
         }
         val ruler = compose.onNodeWithContentDescription("Timeline ruler")
         fun expect(text: String) = ruler.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text))
         expect("Selection 1, effects enabled. Selection 2, effects off. Selection 3, saved range")
+        ruler.performTouchInput {
+            down(Offset(centerX, height - 19.dp.toPx()))
+            up()
+        }
         compose.onNodeWithContentDescription("Show 1 more selection").performClick()
         expect("Selection 4, saved range")
+        ruler.performTouchInput {
+            down(Offset(centerX, height - 6.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle { assertEquals(listOf(2, 4), opened) }
         compose.onNodeWithContentDescription("Show 3 more selections").performClick()
         expect("Selection 1, effects enabled. Selection 2, effects off. Selection 3, saved range")
     }

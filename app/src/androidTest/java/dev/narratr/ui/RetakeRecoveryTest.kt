@@ -20,11 +20,15 @@ import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.printToString
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import dev.narratr.data.ORIGINAL_TAKE_VERSION
@@ -108,11 +112,15 @@ class RetakeRecoveryTest {
             list.performScrollToIndex(0)
             compose.onNodeWithContentDescription("Delete selected audio").assertIsDisplayed().assertIsEnabled().performClick()
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
+            val takes = compose.onNodeWithText("Takes")
             val restore = compose.onNodeWithContentDescription("Use Original")
-            compose.waitUntil(15_000) { runCatching { restore.fetchSemanticsNode() }.isSuccess }
+            takes.performScrollTo()
+            restore.assertDoesNotExist()
             compose.onNodeWithContentDescription("Audiobooks").performClick()
             compose.onNodeWithText(book.title).performClick()
-            compose.waitUntil(15_000) { runCatching { restore.fetchSemanticsNode() }.isSuccess }
+            compose.waitUntil(15_000) { runCatching { takes.fetchSemanticsNode() }.isSuccess }
+            restore.assertDoesNotExist()
+            takes.performScrollTo().performClick()
             compose.onNodeWithContentDescription("Play No audio").assertDoesNotExist()
             compose.onNodeWithContentDescription("Play Original").assertIsEnabled()
             useVersion("Original")
@@ -165,19 +173,27 @@ class RetakeRecoveryTest {
             fun transportBounds(vararg labels: String) = labels.map { label ->
                 compose.onNodeWithContentDescription(label).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.also { bounds ->
                     val target = with(compose.density) { 48.dp.roundToPx().toFloat() }
-                    assertEquals("$label width", target, bounds.width, 1f)
+                    if (label.startsWith("Record")) assertTrue("$label width", bounds.width >= target)
+                    else assertEquals("$label width", target, bounds.width, 1f)
                     assertEquals("$label height", target, bounds.height, 1f)
                 }
             }
             val preview = compose.onNodeWithContentDescription("Play Take 2")
             val another = compose.onNodeWithContentDescription("Record another take")
             val leadIn = compose.onNodeWithContentDescription("Play lead-in")
+            val takes = compose.onNodeWithText("Takes")
             val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
-            compose.waitUntil(20_000) { runCatching { wave.fetchSemanticsNode() }.isSuccess }
+            try {
+                compose.waitUntil(30_000) { runCatching { wave.fetchSemanticsNode() }.isSuccess }
+            } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                throw AssertionError(compose.onRoot().printToString(), timeout)
+            }
             preview.assertDoesNotExist()
             leadIn.assertDoesNotExist()
             another.assertDoesNotExist()
             transportBounds("Play", "Record at end", "Floating recording controls")
+            val waveBefore = wave.fetchSemanticsNode().boundsInRoot
+            val takesBefore = takes.fetchSemanticsNode().boundsInRoot
             wave.performTouchInput {
                 down(Offset(width * .375f, height - 4.dp.toPx()))
                 up()
@@ -185,21 +201,18 @@ class RetakeRecoveryTest {
             compose.onNodeWithText("0:01.5").assertExists()
             compose.onNodeWithContentDescription("Browse take passages").assertDoesNotExist()
             compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
+            assertEquals(waveBefore, wave.fetchSemanticsNode().boundsInRoot)
+            assertEquals(takesBefore, takes.fetchSemanticsNode().boundsInRoot)
+            preview.assertDoesNotExist()
+            another.assertDoesNotExist()
+            takes.performScrollTo().performClick()
             val overlay = compose.onNodeWithContentDescription("Floating recording controls")
-            val (_, leadInBounds, recordBounds, anotherBounds, overlayBounds) = transportBounds(
-                "Play", "Play lead-in", "Record at end", "Record another take", "Floating recording controls",
-            )
-            assertEquals(recordBounds.top, anotherBounds.top, 1f)
-            assertEquals(recordBounds.top, overlayBounds.top, 1f)
-            assertEquals(recordBounds.right, anotherBounds.left, 1f)
-            assertEquals(with(compose.density) { 1.dp.toPx() }, overlayBounds.left - anotherBounds.right, 1f)
-            assertTrue(leadInBounds.top <= recordBounds.top)
             val leadInPlayback = runBlocking {
                 withTimeout(15_000) {
                     val started = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                         requireNotNull(model.listening.first { it?.takePreview is TakePreview.LeadIn })
                     }
-                    leadIn.performClick()
+                    leadIn.performScrollTo().performClick()
                     started.await()
                 }
             }
@@ -217,6 +230,26 @@ class RetakeRecoveryTest {
             assertEquals(retake.id, edited.timeline.spans[1].takeId)
             assertEquals(range.end, edited.timeline.spans.last().sourceStart)
             assertEquals(listOf(original, retake), edited.takes)
+            val settings = compose.onNodeWithContentDescription("Settings for Take 2")
+            settings.performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Play first join").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Play last join").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Crossfade milliseconds")
+                .performSemanticsAction(SemanticsActions.SetProgress) { it(30f) }
+            compose.onNodeWithText("Save").performClick()
+            compose.waitUntil(15_000) {
+                snapshot().takeRegions().single().versions.last().joins.first().fadeFrames == 30L * SAMPLE_RATE / 1000
+            }
+            val deleteTake = compose.onNodeWithContentDescription("Delete Take 2")
+            deleteTake.performScrollTo().performClick()
+            compose.onNodeWithText("Original audio will be restored.").assertIsDisplayed()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitUntil(15_000) { snapshot().takeRegions().isEmpty() }
+            assertEquals(frames, snapshot().durationFrames)
+            val editorList = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
+            editorList.performScrollToIndex(0)
+            compose.onNodeWithContentDescription("Undo").performClick()
+            compose.waitUntil(15_000) { activeVersion() == retake.id }
             val switchBack = compose.onNodeWithContentDescription("Use Original")
             compose.waitUntil(15_000) { runCatching { switchBack.assertIsEnabled() }.isSuccess }
             useVersion("Original")
@@ -241,24 +274,23 @@ class RetakeRecoveryTest {
             }
             select(.375f, .60f)
             val selectedButtons = transportBounds(
-                "Play selection", "Play lead-in", "Record take", "Record another take",
-                "Floating recording controls", "Delete selected audio",
+                "Play selection", "Record take", "Floating recording controls", "Delete selected audio",
             )
-            val selectedRecord = selectedButtons[2]
-            selectedButtons.drop(2).forEach { assertEquals(selectedRecord.top, it.top, 1f) }
-            val singleRowWidth = with(compose.density) { 6 * 48.dp.roundToPx() + 3 * 3.dp.roundToPx() + 1.dp.roundToPx() }
+            val selectedRecord = selectedButtons[1]
+            assertEquals(selectedRecord.top, selectedButtons[2].top, 1f)
+            val singleRowWidth = selectedButtons.sumOf { it.width.toDouble() } +
+                with(compose.density) { 2 * 3.dp.roundToPx() + 1.dp.roundToPx() }
             val waveformWidth = wave.fetchSemanticsNode().boundsInRoot.width
             assertEquals(waveformWidth >= singleRowWidth, selectedButtons.first().top == selectedRecord.top)
 
             select(.25f, .50f)
-            compose.onNodeWithContentDescription("Record another take").assertDoesNotExist()
             compose.onNodeWithContentDescription("Record take").assertIsEnabled()
             transportBounds("Play selection", "Record take", "Floating recording controls", "Delete selected audio")
             wave.performTouchInput { down(Offset(width * .8f, centerY)); up() }
             wave.performTouchInput { down(Offset(width * .375f, centerY)); up() }
             overlay.performClick().assertIsOn()
             assertTrue(!RecordingService.state.value.isActive)
-            another.assertIsDisplayed().performClick()
+            another.performScrollTo().assertIsDisplayed().performClick()
             runBlocking {
                 val live = withTimeoutOrNull(25_000) {
                     RecordingService.state.first {
