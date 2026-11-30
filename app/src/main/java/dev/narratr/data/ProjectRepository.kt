@@ -406,7 +406,7 @@ class ProjectRepository internal constructor(
             project.replaceTake(recording.copy(roomToneTakeId = roomToneTakeId))
         }
 
-    suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id) { project ->
+    suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
         if (project.takes.none { it.id == takeId }) return@mutate project
         require(project.takeGroups.none { group -> group.versions.any { version -> version.id == takeId || version.spans.any { it.takeId == takeId } } } &&
             project.revisions.none { state -> state.spans.any { it.takeId == takeId } } &&

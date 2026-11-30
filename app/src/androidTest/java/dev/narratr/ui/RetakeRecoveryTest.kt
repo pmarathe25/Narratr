@@ -162,6 +162,13 @@ class RetakeRecoveryTest {
             }
             fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
             fun activeVersion() = snapshot().takeRegions().singleOrNull()?.activeId
+            fun transportBounds(vararg labels: String) = labels.map { label ->
+                compose.onNodeWithContentDescription(label).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.also { bounds ->
+                    val target = with(compose.density) { 48.dp.roundToPx().toFloat() }
+                    assertEquals("$label width", target, bounds.width, 1f)
+                    assertEquals("$label height", target, bounds.height, 1f)
+                }
+            }
             val preview = compose.onNodeWithContentDescription("Play Take 2")
             val another = compose.onNodeWithContentDescription("Record another take")
             val leadIn = compose.onNodeWithContentDescription("Play lead-in")
@@ -170,24 +177,23 @@ class RetakeRecoveryTest {
             preview.assertDoesNotExist()
             leadIn.assertDoesNotExist()
             another.assertDoesNotExist()
+            transportBounds("Play", "Record at end", "Floating recording controls")
             wave.performTouchInput {
                 down(Offset(width * .375f, height - 4.dp.toPx()))
                 up()
             }
             compose.onNodeWithText("0:01.5").assertExists()
             compose.onNodeWithContentDescription("Browse take passages").assertDoesNotExist()
-            val record = compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
+            compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
             val overlay = compose.onNodeWithContentDescription("Floating recording controls")
-            val recordBounds = record.fetchSemanticsNode().boundsInRoot
-            val anotherBounds = another.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            val overlayBounds = overlay.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val (_, leadInBounds, recordBounds, anotherBounds, overlayBounds) = transportBounds(
+                "Play", "Play lead-in", "Record at end", "Record another take", "Floating recording controls",
+            )
             assertEquals(recordBounds.top, anotherBounds.top, 1f)
             assertEquals(recordBounds.top, overlayBounds.top, 1f)
-            assertEquals(recordBounds.top, leadIn.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)
             assertEquals(recordBounds.right, anotherBounds.left, 1f)
             assertEquals(with(compose.density) { 1.dp.toPx() }, overlayBounds.left - anotherBounds.right, 1f)
-            val minimumTouchWidth = with(compose.density) { 48.dp.toPx() }
-            assertTrue(listOf(recordBounds, anotherBounds, overlayBounds).all { it.width >= minimumTouchWidth - 1f })
+            assertTrue(leadInBounds.top <= recordBounds.top)
             val leadInPlayback = runBlocking {
                 withTimeout(15_000) {
                     val started = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
@@ -224,15 +230,30 @@ class RetakeRecoveryTest {
             shell("appops set $overlayPermission allow")
             model.setPromptForRoomTone(false)
             val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
-            list.performScrollToNode(hasContentDescription("Timeline ruler"))
-            compose.onNodeWithContentDescription("Timeline ruler").performTouchInput {
-                down(Offset(width * .25f, centerY))
-                moveTo(Offset(width * .50f, centerY))
-                up()
+            fun select(from: Float, to: Float) {
+                list.performScrollToNode(hasContentDescription("Timeline ruler"))
+                compose.onNodeWithContentDescription("Timeline ruler").performTouchInput {
+                    down(Offset(width * from, centerY))
+                    moveTo(Offset(width * to, centerY))
+                    up()
+                }
+                list.performScrollToIndex(0)
             }
+            select(.375f, .60f)
+            val selectedButtons = transportBounds(
+                "Play selection", "Play lead-in", "Record take", "Record another take",
+                "Floating recording controls", "Delete selected audio",
+            )
+            val selectedRecord = selectedButtons[2]
+            selectedButtons.drop(2).forEach { assertEquals(selectedRecord.top, it.top, 1f) }
+            val singleRowWidth = with(compose.density) { 6 * 48.dp.roundToPx() + 3 * 3.dp.roundToPx() + 1.dp.roundToPx() }
+            val waveformWidth = wave.fetchSemanticsNode().boundsInRoot.width
+            assertEquals(waveformWidth >= singleRowWidth, selectedButtons.first().top == selectedRecord.top)
+
+            select(.25f, .50f)
             compose.onNodeWithContentDescription("Record another take").assertDoesNotExist()
-            list.performScrollToIndex(0)
-            compose.onNodeWithContentDescription("Record take").assertIsDisplayed().assertIsEnabled()
+            compose.onNodeWithContentDescription("Record take").assertIsEnabled()
+            transportBounds("Play selection", "Record take", "Floating recording controls", "Delete selected audio")
             wave.performTouchInput { down(Offset(width * .8f, centerY)); up() }
             wave.performTouchInput { down(Offset(width * .375f, centerY)); up() }
             overlay.performClick().assertIsOn()

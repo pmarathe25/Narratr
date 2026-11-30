@@ -309,16 +309,25 @@ private inline fun TimelineState.forEachEffectRegion(
         .mapValues { (_, parts) -> parts.flatMap { listOf(it.from, it.until) }.distinct().sorted() }
     for (piece in layout.splitAt(*sectionCuts)) {
         val span = piece.span
-        val section = sections.lastOrNull { it.frame <= piece.start }?.id
-        val cuts = cutsByTake[span.takeId].orEmpty().filter { it > span.sourceStart && it < span.sourceEnd }
-        val boundaries = listOf(span.sourceStart) + cuts + span.sourceEnd
-        for ((from, until) in boundaries.zipWithNext()) {
-            if (within != null && !within.contains(span.takeId, from)) continue
-            val applicable = ordered.filter { (_, effect) ->
-                val scope = effect.scope
-                (scope.sectionId == null || section == scope.sectionId) && scope.contains(span.takeId, from)
-            }.associateBy { it.value.kind }
-            visit(piece, from, until, applicable)
+        val section = if (sectionCuts.isEmpty()) null else sections.lastOrNull { it.frame <= piece.start }?.id
+        val cuts = cutsByTake[span.takeId].orEmpty()
+        val match = cuts.binarySearch(span.sourceStart)
+        var index = if (match >= 0) match + 1 else -match - 1
+        var from = span.sourceStart
+        while (from < span.sourceEnd) {
+            val until = minOf(span.sourceEnd, cuts.getOrElse(index++) { span.sourceEnd })
+            if (within == null || within.contains(span.takeId, from)) {
+                val applicable = buildMap {
+                    for (entry in ordered) {
+                        val scope = entry.value.scope
+                        if ((scope.sectionId == null || section == scope.sectionId) && scope.contains(span.takeId, from)) {
+                            put(entry.value.kind, entry)
+                        }
+                    }
+                }
+                visit(piece, from, until, applicable)
+            }
+            from = until
         }
     }
 }

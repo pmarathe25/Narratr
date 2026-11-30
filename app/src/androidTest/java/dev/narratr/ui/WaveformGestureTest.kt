@@ -88,6 +88,33 @@ class WaveformGestureTest {
         }
     }
 
+    @Test fun theVisiblePartOfAVeryShortTakeMarkerSeeksInsideTheTake() {
+        val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
+        val book = ProjectSnapshot("short-take", "Short take")
+        val window = WaveWindow(0, DEFAULT_WINDOW)
+        val start = window.frame(.5f)
+        val take = TakeRegion("take", start, start + 1, "active", emptyList())
+        val sought = mutableListOf<Long>()
+        compose.setContent {
+            Column {
+                Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, window, window.end,
+                    0, null, emptyList(), false, null, { sought += it }, {}, null, takeRegions = listOf(take))
+            }
+        }
+        val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
+        wave.performTouchInput {
+            val mark = centerX + 1.dp.toPx()
+            down(Offset(mark, height - 2.dp.toPx()))
+            up()
+            down(Offset(mark, centerY))
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(start, sought[0])
+            assertTrue(sought[1] > take.end)
+        }
+    }
+
     @Test fun inspectingLiveAudioRestoresPositionAndMarkMode() {
         val restore = StateRestorationTester(compose)
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application

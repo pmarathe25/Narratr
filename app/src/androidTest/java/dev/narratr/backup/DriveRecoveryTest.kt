@@ -9,6 +9,7 @@ import android.net.Uri
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkManager
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.common.api.ApiException
@@ -20,6 +21,8 @@ import dev.narratr.data.ProjectDatabase
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.TakeKind
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -39,6 +42,39 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class DriveRecoveryTest {
+    @Test fun discardingASavedDraftSchedulesAnUpdatedAutomaticBackup() = runBlocking<Unit> {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val preferencesKey = "drive-test-${UUID.randomUUID()}"
+        val context = object : ContextWrapper(target) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(if (name == "drive-backup") preferencesKey else name, mode)
+        }
+        val workManager = WorkManager.getInstance(target)
+        val database = Room.inMemoryDatabaseBuilder(target, ProjectDatabase::class.java).build()
+        var workName: String? = null
+        try {
+            val repository = ProjectRepository(context, database)
+            val project = repository.createProject("Draft backup")
+            repository.beginTake(project.id, "draft", TakeKind.RETAKE)
+            repository.finishTake(project.id, "draft")
+            val store = DriveBackupStore(context, FakeDrive()::connection) { "token" }
+            val folder = store.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
+            val name = DriveBackup.backupWorkName(project.id, folder)
+            workName = name
+            val work = workManager.getWorkInfosForUniqueWorkFlow(name)
+            assertTrue(work.first().isEmpty())
+
+            repository.discardTake(project.id, "draft")
+
+            withTimeout(10_000) { work.first { it.isNotEmpty() } }
+        } finally {
+            workName?.let { workManager.cancelUniqueWork(it) }
+            target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
+            database.close()
+        }
+    }
+
     @Test
     fun accountRoutingOnlyOpensTheChooserForAnAmbiguityOrExplicitSwitch() {
         val primary = FakeDrive.ACCOUNT

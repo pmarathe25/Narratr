@@ -16,12 +16,7 @@ class AudioImportTest {
         val repo = ProjectRepository.open(context)
         val file = File.createTempFile("narration", ".wav", context.cacheDir)
         val samples = ShortArray(44100) { ((it % 200 - 100) * 25).toShort() }
-        val wav = ByteBuffer.allocate(44 + samples.size * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray())
-            putInt(16); putShort(1); putShort(2); putInt(44100); putInt(44100 * 4)
-            putShort(4); putShort(16); put("data".toByteArray()); putInt(samples.size * 4)
-            samples.forEach { putShort(it); putShort(it) }
-        }.array()
+        val wav = wave(samples, 44100, channels = 2)
         file.writeBytes(wav)
         var id: String? = null
         try {
@@ -46,5 +41,52 @@ class AudioImportTest {
             file.delete()
         }
         Unit
+    }
+
+    @Test fun nativeRateMonoImportPreservesEachSampleAcrossChunkBoundaries() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repo = ProjectRepository.open(context)
+        val file = File.createTempFile("mono-narration", ".wav", context.cacheDir)
+        val samples = ShortArray(2 * 1024 * 1024 + 13) { (it * 733).toShort() }
+        val wav = wave(samples, SAMPLE_RATE, channels = 1)
+        var id: String? = null
+        try {
+            file.writeBytes(wav)
+            val book = importAudio(context, Uri.fromFile(file), repo)
+            id = book.id
+            assertEquals(samples.size.toLong(), book.durationFrames)
+            val chunks = book.takes.single().chunks
+            assertEquals(listOf(2L * 1024 * 1024, 13L), chunks.map { it.frameCount })
+            var start = 44
+            for (chunk in chunks) {
+                val end = start + 2 * chunk.frameCount.toInt()
+                assertArrayEquals(wav.copyOfRange(start, end), File(context.filesDir, chunk.relativePath).readBytes())
+                start = end
+            }
+        } finally {
+            id?.let { repo.deleteProject(it) }
+            file.delete()
+        }
+        Unit
+    }
+
+    private fun wave(samples: ShortArray, sampleRate: Int, channels: Int): ByteArray {
+        val frameBytes = channels * 2
+        val dataBytes = samples.size * frameBytes
+        return ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(capacity() - 8)
+            put("WAVEfmt ".toByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(channels.toShort())
+            putInt(sampleRate)
+            putInt(sampleRate * frameBytes)
+            putShort(frameBytes.toShort())
+            putShort(16)
+            put("data".toByteArray())
+            putInt(dataBytes)
+            samples.forEach { sample -> repeat(channels) { putShort(sample) } }
+        }.array()
     }
 }

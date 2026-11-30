@@ -20,12 +20,46 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class TimelinePlaybackTest {
+    @Test fun audioShorterThanTheOutputBufferCompletesAtTheExpectedFrame() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val activity = instrumentation.startActivitySync(
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        val file = File.createTempFile("short-playback-", ".pcm", context.cacheDir)
+        val playback = TimelinePlayback(context, AudioRenderer(context.cacheDir))
+        try {
+            val start = 600L
+            val end = 720L
+            file.writeBytes(ByteArray(2 * end.toInt()))
+            val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk(file.name, end)), finished = true)
+            val book = ProjectSnapshot("test", "Short playback", listOf(take), TimelineState(
+                spans = listOf(TimelineSpan(take.id, 0, end)),
+            ))
+            val stopped = CountDownLatch(1)
+            val positions = mutableListOf<Long>()
+            val failure = AtomicReference<Throwable?>()
+            playback.start(book, start, end, cleaned = false, onPosition = { positions += it }, onDone = {
+                failure.set(it)
+                stopped.countDown()
+            })
+            assertTrue("Short playback did not finish", stopped.await(15, TimeUnit.SECONDS))
+            assertNull(failure.get())
+            assertEquals(listOf(start, end), positions)
+        } finally {
+            playback.stop()
+            file.delete()
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+
     @Test
     fun losingAudioFocusStopsPlaybackBeforeTheEnd() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()

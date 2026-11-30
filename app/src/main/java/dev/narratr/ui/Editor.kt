@@ -57,6 +57,7 @@ import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -140,9 +142,11 @@ internal fun Editor(
     val sections = remember(timeline.sections, live?.sections) {
         (timeline.sections + live?.sections.orEmpty()).distinctBy { it.id }.numberedSections()
     }
-    val active by model.listening.collectAsStateWithLifecycle()
+    val listening = model.listening.collectAsStateWithLifecycle()
     val exporting by model.exporting.collectAsStateWithLifecycle()
-    val playing = active?.takeIf { it.projectId == id && !it.preview }
+    val playing = remember(id, listening) {
+        derivedStateOf(structuralEqualityPolicy()) { listening.value?.takeIf { it.projectId == id && !it.preview } }
+    }.value
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements) { book.takeRegions() }
@@ -397,7 +401,11 @@ internal fun Editor(
         }
     }
 
-    val leadIn = active?.takeIf { it.projectId == id }?.takePreview as? TakePreview.LeadIn
+    val leadIn = remember(id, listening) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            listening.value?.takeIf { it.projectId == id }?.takePreview as? TakePreview.LeadIn
+        }
+    }.value
     fun toggleLeadIn(region: TakeRegion) {
         val preview = TakePreview.LeadIn(region.id)
         if (leadIn == preview) model.stopPlayback()
@@ -766,6 +774,10 @@ private fun ScopeRow(title: String, time: String?, current: Boolean, onChoose: (
     }
 }
 
+private val TransportButtonSize = 48.dp
+private val TransportIconSize = 22.dp
+private val TransportRecordDotSize = 12.dp
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun RecorderTransport(
@@ -793,15 +805,17 @@ private fun RecorderTransport(
         val leadInRegion = takes.firstOrNull { it.id == leadIn?.regionId }
         val leadIns = leadInRegion?.let(::listOf) ?: takes.filter { it.start > 0 }.distinctBy { it.start }
         val retakes = takes.filterNot { selection == Selection(it.start, it.end) }
-        FlowRow(bar, horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+        val horizontalSpacing = Arrangement.spacedBy(3.dp)
+        val verticalSpacing = Arrangement.spacedBy(4.dp)
+        FlowRow(bar, horizontalArrangement = horizontalSpacing, verticalArrangement = verticalSpacing,
             itemVerticalAlignment = Alignment.CenterVertically) {
             if (hasAudio) {
                 FilledIconButton(onClick = onPlay, enabled = canPlay,
-                    modifier = Modifier.weight(1f).widthIn(min = 48.dp).height(48.dp),
+                    modifier = Modifier.size(TransportButtonSize),
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Panel)) {
                     SelectionTransportGlyph(hasSelection) {
                         Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
-                            if (playing) "Pause" else playLabel, modifier = Modifier.size(17.dp))
+                            if (playing) "Pause" else playLabel, modifier = Modifier.size(TransportIconSize))
                     }
                 }
             }
@@ -815,44 +829,43 @@ private fun RecorderTransport(
                     TakeTransportButton(leadIns, if (playingLeadIn) "Stop lead-in" else "Play lead-in",
                         enabled = canEdit || playingLeadIn, onAction = onLeadIn) {
                         Glyph(if (playingLeadIn) R.drawable.overlay_finish else R.drawable.ic_play_lead_in,
-                            modifier = Modifier.size(22.dp))
+                            modifier = Modifier.size(TransportIconSize))
                     }
                 }
             }
-            val recordLabel = if (hasSelection) "Record take" else "Record at end"
-            val recordingButtons = if (retakes.isEmpty()) 2 else 3
-            val recordingWidth = (48 * recordingButtons + 1).dp
-            Row(Modifier.weight(recordingButtons.toFloat()).widthIn(min = recordingWidth).clip(CircleShape).background(PanelRaised),
-                verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f).widthIn(min = 48.dp).heightIn(min = 48.dp)
-                    .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent)
-                    .clickable(enabled = canEdit, role = Role.Button, onClick = onRecord)
-                    .semantics { contentDescription = recordLabel }, contentAlignment = Alignment.Center) {
-                    RecordTransportGlyph(hasSelection,
-                        dot = if (canEdit) RecordingRed else Paper.copy(alpha = .38f), brackets = if (canEdit) Paper else Muted)
-                }
-                TakeTransportButton(retakes, "Record another take", canEdit, onRecordAnother,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = Color.Transparent, contentColor = Paper,
-                        disabledContainerColor = Color.Transparent, disabledContentColor = Muted,
-                    )) {
-                    Box(Modifier.size(28.dp)) {
-                        val ink = LocalContentColor.current
-                        Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(12.dp)
-                            .background(if (canEdit) RecordingRed else ink, CircleShape))
-                        Icon(Icons.Default.Add, null, Modifier.align(Alignment.TopEnd).padding(end = 2.dp, top = 3.dp).size(12.dp))
+            // Keep Delete beside the recording controls when they wrap.
+            FlowRow(horizontalArrangement = horizontalSpacing, verticalArrangement = verticalSpacing) {
+                Row(Modifier.clip(CircleShape).background(PanelRaised), verticalAlignment = Alignment.CenterVertically) {
+                    val recordLabel = if (hasSelection) "Record take" else "Record at end"
+                    Box(Modifier.size(TransportButtonSize)
+                        .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent)
+                        .clickable(enabled = canEdit, role = Role.Button, onClick = onRecord)
+                        .semantics { contentDescription = recordLabel }, contentAlignment = Alignment.Center) {
+                        RecordTransportGlyph(hasSelection,
+                            dot = if (canEdit) RecordingRed else Paper.copy(alpha = .38f), brackets = if (canEdit) Paper else Muted)
+                    }
+                    TakeTransportButton(retakes, "Record another take", canEdit, onRecordAnother,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color.Transparent, contentColor = Paper,
+                            disabledContainerColor = Color.Transparent, disabledContentColor = Muted,
+                        )) {
+                        Box(Modifier.size(28.dp)) {
+                            val ink = LocalContentColor.current
+                            Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(TransportRecordDotSize)
+                                .background(if (canEdit) RecordingRed else ink, CircleShape))
+                            Icon(Icons.Default.Add, null, Modifier.align(Alignment.TopEnd).padding(end = 2.dp, top = 3.dp).size(12.dp))
+                        }
+                    }
+                    Box(Modifier.width(1.dp).height(18.dp).background(Paper.copy(alpha = .2f)))
+                    IconToggleButton(checked = overlayEnabled, onCheckedChange = { onOverlay() }, enabled = canEdit,
+                        modifier = Modifier.size(TransportButtonSize), colors = IconButtonDefaults.iconToggleButtonColors(
+                            contentColor = Paper, checkedContainerColor = Accent, checkedContentColor = Panel,
+                            disabledContentColor = Muted)) {
+                        Glyph(R.drawable.ic_floating_controls, "Floating recording controls", modifier = Modifier.size(TransportIconSize))
                     }
                 }
-                Box(Modifier.width(1.dp).height(18.dp).background(Paper.copy(alpha = .2f)))
-                IconToggleButton(checked = overlayEnabled, onCheckedChange = { onOverlay() }, enabled = canEdit,
-                    modifier = Modifier.size(48.dp), colors = IconButtonDefaults.iconToggleButtonColors(
-                        contentColor = Paper, checkedContainerColor = Accent, checkedContentColor = Panel,
-                        disabledContentColor = Muted)) {
-                    Glyph(R.drawable.ic_floating_controls, "Floating recording controls", modifier = Modifier.size(18.dp))
-                }
+                if (hasSelection) TransportIcon(R.drawable.ic_delete_project, "Delete selected audio", canEdit, onDeleteSelection)
             }
-            if (hasSelection) TransportIcon(R.drawable.ic_delete_project, "Delete selected audio", canEdit, onDeleteSelection)
-            else if (hasAudio && retakes.isEmpty()) Spacer(Modifier.width(48.dp))
         }
     } else LiveTransport(live, inspecting, bar, onOverlay)
 }
@@ -868,7 +881,7 @@ private fun TakeTransportButton(takes: List<TakeRegion>, label: String, enabled:
         FilledTonalIconButton(enabled = enabled, onClick = {
             val take = takes.singleOrNull()
             if (take == null) choosing = true else onAction(take)
-        }, modifier = Modifier.size(48.dp).semantics { contentDescription = label }, colors = colors, content = content)
+        }, modifier = Modifier.size(TransportButtonSize).semantics { contentDescription = label }, colors = colors, content = content)
         DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
             val byTime = takes.groupBy { it.timeLabel() }
             for (take in takes) {
@@ -893,15 +906,15 @@ private fun LiveTransport(live: CaptureState, inspecting: Boolean, bar: Modifier
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (live.mode == CaptureMode.Append || live.mode == CaptureMode.Retake) {
-            IconButton(onClick = onOverlay) {
+            IconButton(onClick = onOverlay, modifier = Modifier.size(TransportButtonSize)) {
                 Icon(painterResource(R.drawable.ic_floating_controls),
-                    "Show overlay", Modifier.size(22.dp))
+                    "Show overlay", Modifier.size(TransportIconSize))
             }
         }
         if (live.mode == CaptureMode.Append) {
             Button(
                 onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
-                enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
+                enabled = recordable, modifier = Modifier.heightIn(min = TransportButtonSize),
                 contentPadding = PaddingValues(horizontal = 14.dp),
             ) {
                 Icon(painterResource(R.drawable.overlay_section), null, Modifier.size(19.dp))
@@ -909,6 +922,7 @@ private fun LiveTransport(live: CaptureState, inspecting: Boolean, bar: Modifier
                 Text(if (inspecting) "Mark live" else "Section")
             }
         } else TextButton(onClick = { RecordingService.command(context, CaptureCommand.Cancel) }, enabled = recordable,
+            modifier = Modifier.heightIn(min = TransportButtonSize),
             colors = ButtonDefaults.textButtonColors(contentColor = MeterMuted)) {
             Text("Discard")
         }
@@ -916,7 +930,7 @@ private fun LiveTransport(live: CaptureState, inspecting: Boolean, bar: Modifier
         TransportIcon(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause,
             if (paused) "Resume recording" else "Pause recording", recordable) { RecordingService.command(context, CaptureCommand.PauseResume) }
         TextButton(onClick = { RecordingService.command(context, CaptureCommand.Finish) },
-            enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
+            enabled = recordable, modifier = Modifier.heightIn(min = TransportButtonSize),
             colors = ButtonDefaults.textButtonColors(contentColor = MeterLive)) {
             Icon(painterResource(R.drawable.overlay_finish), null, Modifier.size(16.dp))
             Spacer(Modifier.width(5.dp))
@@ -928,7 +942,7 @@ private fun LiveTransport(live: CaptureState, inspecting: Boolean, bar: Modifier
 @Composable
 private fun RecordTransportGlyph(selected: Boolean, dot: Color, brackets: Color) {
     SelectionTransportGlyph(selected, brackets) {
-        Box(Modifier.size(12.dp).background(dot, CircleShape))
+        Box(Modifier.size(TransportRecordDotSize).background(dot, CircleShape))
     }
 }
 
@@ -942,7 +956,7 @@ private fun SelectionTransportGlyph(selected: Boolean, tint: Color = LocalConten
 
 @Composable
 private fun TransportIcon(icon: Int, label: String, enabled: Boolean, onClick: () -> Unit) {
-    FilledTonalIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
-        Icon(painterResource(icon), label, Modifier.size(22.dp))
+    FilledTonalIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(TransportButtonSize)) {
+        Icon(painterResource(icon), label, Modifier.size(TransportIconSize))
     }
 }

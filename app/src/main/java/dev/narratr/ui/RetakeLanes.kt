@@ -101,7 +101,12 @@ private fun RegionVersions(
 ) {
     val names = remember(region.versions) { region.versionNames() }
     val joinVersions = remember(region.versions) { region.versions.filter { it.id != ORIGINAL_TAKE_VERSION && it.spans.isNotEmpty() } }
-    val listening by model.listening.collectAsStateWithLifecycle()
+    val listening = model.listening.collectAsStateWithLifecycle()
+    val playingVersion by remember(region.id, listening) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            (listening.value?.takePreview as? TakePreview.Version)?.takeIf { it.regionId == region.id }?.versionId
+        }
+    }
     DisposableEffect(region.id) {
         onDispose {
             if (model.listening.value?.takePreview?.regionId == region.id) model.stopPlayback()
@@ -113,7 +118,7 @@ private fun RegionVersions(
         val active = region.activeId == version.id
         val partial = !original && book.takes.firstOrNull { it.id == version.id }?.interrupted == true
         val takePreview = TakePreview.Version(region.id, version.id)
-        val playing = listening?.takePreview == takePreview
+        val playing = playingVersion == version.id
         val proposal = remember(book, region.id, version.id) { book.previewTake(region.id, version.id) }
         val audible = proposal.end > proposal.start
         val ready = enabled && (original || !audible || version.levelMatched)

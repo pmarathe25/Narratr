@@ -3,6 +3,8 @@ package dev.narratr.audio
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
+import dev.narratr.data.CleanupSettings
+import dev.narratr.data.Section
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TakeKind
 import dev.narratr.data.TimelineLayout
@@ -11,6 +13,7 @@ import dev.narratr.data.TimelineState
 import dev.narratr.ui.WaveformCache
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -67,6 +70,20 @@ class WaveformOverviewTest {
         assertEquals(1f, peaks.last(), 0f)
         assertTrue(peaks.dropLast(1).all { it == 0f })
         assertSame(peaks, cache.load(book, key))
+    }
+
+    @Test fun chapterLabelsReuseTheWaveformButProcessingChangesInvalidateIt() {
+        val cleanup = CleanupSettings(rumbleHz = 80.0)
+        val chapter = Section("chapter", "First chapter", 0, cleanup = cleanup)
+        val state = TimelineState(sections = listOf(chapter))
+        val book = ProjectSnapshot("book", "Book", timeline = state)
+        val cache = WaveformCache(AudioRenderer(files.root))
+        val key = cache.key(book, 0, SAMPLE_RATE.toLong())
+        fun editedKey(timeline: TimelineState) = cache.key(book.copy(timeline = timeline), key.start, key.end)
+
+        assertEquals(key, editedKey(state.copy(sections = listOf(chapter.copy(title = "Renamed chapter")))))
+        assertNotEquals(key, editedKey(state.copy(sections = listOf(chapter.copy(cleanup = null)))))
+        assertNotEquals(key, editedKey(state.copy(effects = emptyList())))
     }
 
     @Test fun overviewShowsShortEditsBetweenSamplingPoints() {

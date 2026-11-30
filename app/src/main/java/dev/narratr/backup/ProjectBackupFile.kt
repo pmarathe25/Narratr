@@ -1,6 +1,9 @@
 package dev.narratr.backup
 
 import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.validateSnapshot
@@ -89,6 +92,45 @@ internal class ProjectBackupFile(private val context: Context) {
     // Magic, version, manifest length, JSON snapshot, PCM chunks in snapshot order, SHA-256 of all preceding bytes.
     private val magic = "NARRATR\n".encodeToByteArray()
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun saveToDocument(projectId: String, uri: Uri) = withContext(Dispatchers.IO) {
+        val size = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+            }
+        }.getOrNull()
+        if (size == 0L) {
+            writeDocument(uri) { save(projectId, it) }
+        } else {
+            // The provider may return an existing document. Prepare the replacement before opening it for write.
+            val staged = File.createTempFile("narratr-backup-", ".narratr", context.cacheDir)
+            try {
+                staged.outputStream().buffered().use { save(projectId, it) }
+                staged.inputStream().use { input ->
+                    val bytes = input.channel.size()
+                    writeDocument(uri) { output -> copyExactly(input, output, bytes, ByteArray(64 * 1024)) }
+                }
+            } finally {
+                staged.delete()
+            }
+        }
+    }
+
+    private suspend fun writeDocument(uri: Uri, write: suspend (OutputStream) -> Unit) {
+        currentCoroutineContext().ensureActive()
+        val descriptor = context.contentResolver.openFileDescriptor(uri, "w")
+            ?: throw IOException("The selected provider could not open the backup file.")
+        ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
+            try {
+                // Existing regular files need truncation. A cloud provider can return a write-only pipe.
+                if (descriptor.statSize > 0) output.channel.truncate(0)
+                write(output)
+            } catch (failure: Exception) {
+                runCatching { descriptor.closeWithError("Incomplete Narratr backup") }
+                throw failure
+            }
+        }
+    }
 
     suspend fun save(projectId: String, output: OutputStream) = withContext(Dispatchers.IO) {
         val project = ProjectRepository.open(context).getProject(projectId) ?: throw IOException("This audiobook no longer exists.")

@@ -122,6 +122,7 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
             .build()
         try {
             check(track.state == AudioTrack.STATE_INITIALIZED) { "Audio playback could not start" }
+            val audibleFrames = end - start
             var written = 0L
             var rawPrevious = 0L
             var wraps = 0L
@@ -130,12 +131,12 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                 val raw = track.playbackHeadPosition.toLong() and 0xffffffffL
                 if (raw < rawPrevious) {
                     if (rawPrevious - raw <= 0x80000000L) {
-                        return (wraps * 0x100000000L + rawPrevious).coerceAtMost(written)
+                        return minOf(wraps * 0x100000000L + rawPrevious, written, audibleFrames)
                     }
                     wraps++
                 }
                 rawPrevious = raw
-                return (wraps * 0x100000000L + raw).coerceAtMost(written)
+                return minOf(wraps * 0x100000000L + raw, written, audibleFrames)
             }
             fun report() {
                 val frame = start + playedFrames()
@@ -177,11 +178,19 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                 ready()
                 renderer.render(book, start, end, cleaned = false, emit = write)
             }
+            check(written == audibleFrames) { "Playback could not read the full audio range" }
+            // A streaming track can wait for a full buffer before starting. Let even a tiny excerpt drain.
+            val padding = (track.bufferSizeInFrames - audibleFrames).coerceAtLeast(0L).toInt()
+            if (padding > 0) {
+                val silence = ShortArray(minOf(AUDIO_BLOCK, padding))
+                val filled = audibleFrames + padding
+                while (written < filled) write(silence, minOf(silence.size.toLong(), filled - written).toInt())
+            }
             var previous = -1L
             var lastAdvance = SystemClock.elapsedRealtime()
             while (true) {
                 val played = playedFrames()
-                if (played >= written) break
+                if (played >= audibleFrames) break
                 if (played != previous) {
                     lastAdvance = SystemClock.elapsedRealtime()
                     previous = played

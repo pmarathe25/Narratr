@@ -44,6 +44,10 @@ internal suspend fun importAudio(context: Context, uri: Uri, repository: Project
                 require(chunks.files.isNotEmpty()) { "The file contains no audio" }
                 folder.parentFile?.mkdirs()
                 check(stage.renameTo(folder)) { "Could not save the imported audio" }
+                // Validate after moving the files out of the evictable cache.
+                check(chunks.files.all { chunk ->
+                    File(folder, chunk.relativePath.substringAfterLast('/')).length() == chunk.frameCount * 2
+                }) { "An imported audio chunk is missing or incomplete" }
                 withContext(NonCancellable) {
                     repository.createProject(title, SourceTake(id, TakeKind.RECORDING, chunks.files, finished = true))
                         .also { published = true }
@@ -151,6 +155,10 @@ private class MonoConverter(format: MediaFormat, private val write: (ByteBuffer)
         }
     }
     fun accept(input: ByteBuffer) {
+        if (channels == 1 && encoding == AudioFormat.ENCODING_PCM_16BIT && !sonic.isActive && input.remaining() % 2 == 0) {
+            write(input)
+            return
+        }
         val frameBytes = channels * if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
         while (input.remaining() >= frameBytes) {
             mono.clear()

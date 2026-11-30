@@ -1,6 +1,5 @@
 package dev.narratr.backup
 
-import android.os.ParcelFileDescriptor
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -64,20 +63,7 @@ internal fun BackupFilesDialog(projectId: String?, onDismiss: () -> Unit, onRest
         val id = savingProject
         savingProject = null
         if (uri != null && id != null) transfer("Saving…") {
-            withContext(Dispatchers.IO) {
-                val descriptor = context.contentResolver.openFileDescriptor(uri, "w")
-                    ?: throw IOException("The selected provider could not open the backup file.")
-                ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
-                    try {
-                        // Cloud providers can return a write-only pipe. Existing regular files need truncation.
-                        if (descriptor.statSize > 0) output.channel.truncate(0)
-                        ProjectBackupFile(context).save(id, output)
-                    } catch (failure: Exception) {
-                        runCatching { descriptor.closeWithError("Incomplete Narratr backup") }
-                        throw failure
-                    }
-                }
-            }
+            ProjectBackupFile(context).saveToDocument(id, uri)
             documentStatus = "Backup saved."
         }
     }

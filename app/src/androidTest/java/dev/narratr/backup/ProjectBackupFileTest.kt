@@ -1,5 +1,6 @@
 package dev.narratr.backup
 
+import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.data.PcmChunk
@@ -30,6 +31,7 @@ class ProjectBackupFileTest {
         val relative = "recordings/$take/000000000000.pcm"
         val original = File(context.filesDir, relative)
         val bytes = ByteArray(150_000) { (it * 13).toByte() }
+        val document = File.createTempFile("existing-backup-", ".narratr", context.cacheDir)
         var restoredId: String? = null
         try {
             original.parentFile!!.mkdirs()
@@ -41,6 +43,8 @@ class ProjectBackupFileTest {
             val output = ByteArrayOutputStream()
             backup.save(project.id, output)
             val complete = output.toByteArray()
+            backup.saveToDocument(project.id, Uri.fromFile(document))
+            assertArrayEquals(complete, document.readBytes())
             val directories = File(context.filesDir, "takes")
             val before = directories.list().orEmpty().toSet()
             val projectsBefore = repo.listProjectIds().toSet()
@@ -68,14 +72,14 @@ class ProjectBackupFileTest {
             assertEquals("Renamed after restore", repo.getProject(id)!!.timeline.sections.last().title)
 
             assertTrue(original.delete())
-            val incomplete = ByteArrayOutputStream()
             try {
-                backup.save(project.id, incomplete)
+                backup.saveToDocument(project.id, Uri.fromFile(document))
                 throw AssertionError("A project with missing audio was exported")
             } catch (_: IOException) {
-                assertTrue(incomplete.size() < complete.size)
+                assertArrayEquals(complete, document.readBytes())
             }
         } finally {
+            document.delete()
             restoredId?.let { repo.deleteProject(it) }
             repo.deleteProject(project.id)
             original.parentFile?.delete()

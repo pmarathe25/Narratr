@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
+import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
@@ -66,6 +67,9 @@ import dev.narratr.data.BandStyle
 import dev.narratr.data.SelectionEffectBand
 import dev.narratr.data.selectionEffectBands
 import dev.narratr.data.TimelineLayout
+import dev.narratr.data.TimelineJoin
+import dev.narratr.data.TimelineSpan
+import dev.narratr.data.SourceTake
 import dev.narratr.data.TakeRegion
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
@@ -81,15 +85,22 @@ import kotlin.math.sqrt
 
 private const val PEAK_COUNT = 840
 private const val EXACT_PEAK_WINDOW = 90L * SAMPLE_RATE
+private val TakeMarkerMinWidth = 2.dp
 
 internal class WaveformCache(private val renderer: AudioRenderer) {
     private val windows = object : LinkedHashMap<WindowKey, FloatArray>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<WindowKey, FloatArray>?): Boolean = size > 12
     }
 
-    fun key(book: ProjectSnapshot, start: Long, end: Long) = WindowKey(
-        book.id, book.timeline.spans, book.timeline.joins, book.timeline.cleanup, book.timeline.sections, book.takes, start, end,
-    )
+    fun key(book: ProjectSnapshot, start: Long, end: Long): WindowKey {
+        val timeline = book.timeline
+        val legacy = timeline.effects == null
+        val sections = if (legacy && timeline.sections.any { it.cleanup != null }) {
+            timeline.sections.map { it.frame to it.cleanup }
+        } else emptyList()
+        val source = Source(book.id, timeline.spans, timeline.joins, timeline.cleanup.takeIf { legacy }, sections, book.takes)
+        return WindowKey(source, start, end)
+    }
 
     suspend fun load(book: ProjectSnapshot, key: WindowKey): FloatArray {
         synchronized(windows) { windows[key] }?.let { return it }
@@ -132,15 +143,15 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
         return peaks
     }
 
-    data class WindowKey(
+    data class WindowKey(val source: Source, val start: Long, val end: Long)
+
+    data class Source(
         val projectId: String,
-        val spans: List<dev.narratr.data.TimelineSpan>,
-        val joins: List<dev.narratr.data.TimelineJoin>,
-        val cleanup: dev.narratr.data.CleanupSettings,
-        val sections: List<Section>,
-        val takes: List<dev.narratr.data.SourceTake>,
-        val start: Long,
-        val end: Long,
+        val spans: List<TimelineSpan>,
+        val joins: List<TimelineJoin>,
+        val legacyCleanup: CleanupSettings?,
+        val legacySections: List<Pair<Long, CleanupSettings?>>,
+        val takes: List<SourceTake>,
     )
 }
 
@@ -177,7 +188,7 @@ internal fun Waveform(
         else (bucket - padding).coerceIn(0L, savedLimit)
     val savedEnd = if (following) visibleSavedEnd else minOf(savedLimit, bucket + length + 2 * padding)
     val key = remember(book, savedStart, savedEnd) { cache.key(book, savedStart, savedEnd) }
-    var wave by remember(book.timeline.spans, book.timeline.cleanup, book.timeline.joins) { mutableStateOf<WaveformData?>(null) }
+    var wave by remember(key.source) { mutableStateOf<WaveformData?>(null) }
     var failed by remember(key) { mutableStateOf(false) }
     LaunchedEffect(key) {
         if (savedEnd > savedStart) {
@@ -304,7 +315,16 @@ internal fun Waveform(
                                         } else emptyList()
                                         val point = points.minByOrNull { it.second }?.first
                                         if (point != null) seek(point.start)
-                                        else if (duration != 0L) seek(frame)
+                                        else if (duration != 0L) {
+                                            val marker = if (bottom <= 8.dp.toPx() && hitRegions.none { frame in it.start until it.end }) {
+                                                hitRegions.asSequence().filter { region ->
+                                                    if (region.start == region.end) return@filter false
+                                                    val left = ((maxOf(region.start, initial.start) - initial.start).toDouble() / initial.length * width).toFloat()
+                                                    finger.position.x in left..(left + TakeMarkerMinWidth.toPx())
+                                                }.minByOrNull { abs(it.start - frame) }
+                                            } else null
+                                            seek(marker?.let { frame.coerceIn(it.start, it.end - 1) } ?: frame)
+                                        }
                                     }
                                     finger.consume()
                                 }
@@ -418,7 +438,7 @@ internal fun Waveform(
                                 translate(center, head) { drawPath(pointHead, ink) }
                                 continue
                             }
-                            drawLine(ink, Offset(left, base), Offset(maxOf(right, left + 2.dp.toPx()), base), 2.dp.toPx())
+                            drawLine(ink, Offset(left, base), Offset(maxOf(right, left + TakeMarkerMinWidth.toPx()), base), 2.dp.toPx())
                             if (region.start >= start) drawLine(ink, Offset(left, base - 6.dp.toPx()), Offset(left, base), 2.dp.toPx())
                             if (region.end <= end) drawLine(ink, Offset(right, base - 6.dp.toPx()), Offset(right, base), 2.dp.toPx())
                         }
