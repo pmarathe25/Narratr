@@ -1,11 +1,11 @@
 ## Changes
 
-- Waveform toolbar buttons keep the same size as actions appear or wrap on narrow screens. Tapping the visible marker for a very short take now puts the playhead inside that take.
-- Chapter renames reuse the cached waveform. Take previews refresh fewer controls during playback, and effect edits on split tracks search for boundaries with less work.
-- Very short playback ranges can finish even when they contain less audio than the Android output buffer.
-- Imports of 48 kHz mono PCM copy samples directly. Narratr verifies that every imported chunk is present before adding the audiobook to the library.
-- Discarding a saved take now schedules a Drive backup update. Backup file saves prepare the replacement before writing over an existing document.
+- The Takes panel starts collapsed. Expand it to hear a lead-in, record another take, or use, adjust, and delete individual takes. Each take has its own crossfade controls and join previews.
+- Deleting the active take restores the original audio. Undo brings the deleted take back.
+- A single floating-controls toggle at the right of the recording toolbar applies to narration and retakes. Scissors appear beside Play and Record when audio is selected.
+- Tap a saved range in the time ruler to move the playhead to its start and open the Selection tab.
+- Audio import and waveform processing are faster. Long waveform overviews can use the Qualcomm compute DSP on compatible devices.
 
 ## Installation
 
-Install the universal APK over Narratr 1.7.6, or choose the APK for your device’s architecture. Download checksums are included in `SHA256SUMS`.
+Install the universal APK over Narratr 1.7.7, or choose the APK for your device’s architecture. Download checksums are included in `SHA256SUMS`.
