@@ -315,8 +315,8 @@ internal fun Editor(
         if (reveal && frame !in start..window.end) left = (frame - width / 2).coerceAtLeast(0)
         if (live == null) model.remember(id, frame.coerceIn(0L, total))
     }
-    fun openSavedSelection(scope: EffectScope, range: Selection) {
-        seek(range.start, reveal = true)
+    fun openSavedSelection(scope: EffectScope, range: Selection, reveal: Boolean = false) {
+        seek(range.start, reveal = reveal)
         tab = ScopeTab.Selection
         draftRange = null
         selectedPassage = scope
@@ -389,16 +389,16 @@ internal fun Editor(
         }
     }
 
-    fun deleteSelectedAudio(range: Selection) {
+    fun cutSelectedAudio(range: Selection) {
         clearSelection()
         val previousCuts = regions.filter { it.activeId == CUT_TAKE_VERSION }.mapTo(mutableSetOf()) { it.id }
         updateEffect {
             val edited = model.repository.removeRange(id, range.start, range.end)
-            val deletion = edited.takeRegions().firstOrNull { it.activeId == CUT_TAKE_VERSION && it.id !in previousCuts }
-            if (deletion == null) edited else {
+            val cut = edited.takeRegions().firstOrNull { it.activeId == CUT_TAKE_VERSION && it.id !in previousCuts }
+            if (cut == null) edited else {
                 newestVersion = CUT_TAKE_VERSION
                 editingScroll.requestScrollToItem(0)
-                model.repository.setListeningPosition(id, deletion.start)
+                model.repository.setListeningPosition(id, cut.start)
             }
         }
     }
@@ -528,11 +528,6 @@ internal fun Editor(
                                         val frame = position
                                         model.action { model.repository.addSection(id, frame = frame) }
                                     }) { Glyph(R.drawable.overlay_section, "Mark new section", modifier = Modifier.size(20.dp)) }
-                                selectedRange?.let { range ->
-                                    IconButton(enabled = canEdit, colors = colors, onClick = { deleteSelectedAudio(range) }) {
-                                        Glyph(R.drawable.ic_delete_project, "Delete selected audio", modifier = Modifier.size(19.dp))
-                                    }
-                                }
                                 IconButton(enabled = canEdit && book.undo.isNotEmpty(), colors = colors, onClick = {
                                     updateEffect { model.repository.undo(id) }
                                 }) { Icon(painterResource(R.drawable.ic_undo), "Undo", Modifier.size(19.dp)) }
@@ -553,6 +548,7 @@ internal fun Editor(
                             },
                             onPlay = ::playPause,
                             onRecord = { if (selectedRange == null) record() else recordVersion(selectedRange) },
+                            onCutSelection = { selectedRange?.let(::cutSelectedAudio) },
                             onOverlay = ::toggleOverlay,
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -588,7 +584,7 @@ internal fun Editor(
                             }, onSelectionFinished = ::chooseRange,
                             onSavedSelection = { number ->
                                 savedPassages.firstOrNull { markerNumbers[it.first] == number }?.let { (scope, range) ->
-                                    openSavedSelection(scope, range)
+                                    openSavedSelection(scope, range, reveal = true)
                                 }
                             },
                             takeRegions = if (live == null) regions else emptyList(),
@@ -636,7 +632,7 @@ internal fun Editor(
                                     openSavedSelection(scope, range)
                                 }) {
                                     if (canEdit) IconButton(onClick = { scopeToDelete = scope }) {
-                                        Glyph(R.drawable.ic_delete_project, "Delete selection ${range.timeLabel()}", tint = Muted, modifier = Modifier.size(17.dp))
+                                        Glyph(R.drawable.ic_delete_project, "Delete saved selection ${range.timeLabel()}", tint = Muted, modifier = Modifier.size(17.dp))
                                     }
                                 }
                             }
@@ -788,7 +784,7 @@ private val TransportButtonSize = 48.dp
 private val TransportIconSize = 22.dp
 private val TransportRecordDotSize = 12.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun RecorderTransport(
     live: CaptureState?,
@@ -802,28 +798,42 @@ private fun RecorderTransport(
     playLabel: String,
     onPlay: () -> Unit,
     onRecord: () -> Unit,
+    onCutSelection: () -> Unit,
     onOverlay: () -> Unit,
 ) {
     val bar = Modifier.fillMaxWidth()
     if (live == null) {
         val hasSelection = selection != null
-        Row(bar, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (hasAudio) {
-                FilledIconButton(onClick = onPlay, enabled = canPlay,
-                    modifier = Modifier.size(TransportButtonSize),
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Panel)) {
-                    SelectionTransportGlyph(hasSelection) {
-                        Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
-                            if (playing) "Pause" else playLabel, modifier = Modifier.size(TransportIconSize))
+        val spacing = Arrangement.spacedBy(3.dp)
+        Row(bar, horizontalArrangement = spacing, verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(Modifier.weight(1f), horizontalArrangement = spacing, verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically) {
+                if (hasAudio) {
+                    FilledIconButton(onClick = onPlay, enabled = canPlay,
+                        modifier = Modifier.size(TransportButtonSize),
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Panel)) {
+                        SelectionTransportGlyph(hasSelection) {
+                            Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
+                                if (playing) "Pause" else playLabel, modifier = Modifier.size(TransportIconSize))
+                        }
+                    }
+                }
+                RecordTransportButton(
+                    if (hasSelection) RecordTarget.Selection else RecordTarget.End, canEdit, onRecord,
+                    Modifier.clip(CircleShape).background(PanelRaised)
+                        .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent),
+                )
+                if (hasSelection) {
+                    val label = "Cut selected audio"
+                    TooltipBox(
+                        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                        tooltip = { PlainTooltip { Text(label) } },
+                        state = rememberTooltipState(),
+                    ) {
+                        TransportIcon(R.drawable.ic_cut_audio, label, canEdit, onCutSelection)
                     }
                 }
             }
-            RecordTransportButton(
-                if (hasSelection) RecordTarget.Selection else RecordTarget.End, canEdit, onRecord,
-                Modifier.clip(CircleShape).background(PanelRaised)
-                    .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent),
-            )
-            Spacer(Modifier.weight(1f))
             TooltipBox(
                 positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
                 tooltip = { PlainTooltip { Text("Floating controls for all recordings") } },

@@ -112,14 +112,17 @@ class RetakeRecoveryTest {
             assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
             assertEquals(book.undo.size, snapshot().undo.size)
             list.performScrollToIndex(0)
-            compose.onNodeWithContentDescription("Delete selected audio").assertIsDisplayed().assertIsEnabled().performClick()
+            compose.onAllNodes(hasContentDescription("Cut selected audio")).assertCountEquals(1)
+            compose.onNodeWithContentDescription("Cut selected audio").assertIsDisplayed().assertIsEnabled().performClick()
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
             val takes = compose.onNodeWithText("Takes")
             val restore = compose.onNodeWithContentDescription("Use Original")
             takes.performScrollTo()
             restore.assertDoesNotExist()
             compose.onNodeWithContentDescription("Audiobooks").performClick()
-            compose.onNodeWithText(book.title).performClick()
+            val project = compose.onNodeWithText(book.title)
+            compose.waitUntil(15_000) { runCatching { project.assertIsDisplayed() }.isSuccess }
+            project.performClick()
             compose.waitUntil(15_000) { runCatching { takes.fetchSemanticsNode() }.isSuccess }
             restore.assertDoesNotExist()
             takes.performScrollTo().performClick()
@@ -281,17 +284,14 @@ class RetakeRecoveryTest {
             }
             select(.375f, .60f)
             val selectedButtons = transportBounds(
-                "Play selection", "Record take for selection", "Floating recording controls",
+                "Play selection", "Record take for selection", "Cut selected audio", "Floating recording controls",
             )
-            val (selectedPlay, selectedRecord, selectedOverlay) = selectedButtons
+            val (selectedPlay, selectedRecord, selectedCut, selectedOverlay) = selectedButtons
             assertEquals(selectedPlay.top, selectedRecord.top, 1f)
-            assertEquals(selectedRecord.top, selectedOverlay.top, 1f)
+            assertEquals(selectedRecord.top, selectedCut.top, 1f)
+            assertEquals(with(compose.density) { 3.dp.roundToPx().toFloat() }, selectedCut.left - selectedRecord.right, 1f)
             assertEquals(initialOverlay.right, selectedOverlay.right, 1f)
-            assertTrue(selectedOverlay.left - selectedRecord.right > with(compose.density) { 3.dp.toPx() })
-            val deleteAudio = compose.onNodeWithContentDescription("Delete selected audio").assertIsDisplayed()
-            val undo = compose.onNodeWithContentDescription("Undo").assertIsDisplayed()
-            assertEquals(undo.fetchSemanticsNode().boundsInRoot.top, deleteAudio.fetchSemanticsNode().boundsInRoot.top, 1f)
-            assertTrue(deleteAudio.fetchSemanticsNode().boundsInRoot.bottom <= selectedButtons.first().top)
+            assertTrue(selectedOverlay.left - selectedCut.right > with(compose.density) { 3.dp.toPx() })
 
             select(.25f, .50f)
             compose.onNodeWithContentDescription("Record take for selection").assertIsEnabled()
