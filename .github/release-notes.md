@@ -1,7 +1,7 @@
 ## Changes
 
 - Save and restore editable `.narratr` backup files from Settings using Android’s file picker.
-- Manage sections in the Section tab. Tap a section to jump to it, or use its menu to rename or delete it.
+- Manage sections in the Section tab. Tap a section to jump to it. Rename and delete controls are on each row.
 
 ## Installation
 

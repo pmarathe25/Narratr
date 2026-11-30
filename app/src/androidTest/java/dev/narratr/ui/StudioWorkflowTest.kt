@@ -225,9 +225,8 @@ class StudioWorkflowTest {
         compose.onNode(inSections and hasText("Chapter two")).assertIsSelected()
         compose.onNode(inSections and hasText("Opening")).performScrollTo().performClick()
         list.performScrollToNode(hasContentDescription("Section list"))
-        compose.onNode(inSections and hasContentDescription("Options for Opening")).performClick()
-        compose.onNodeWithText("Rename").performClick()
-        compose.onNodeWithText("Edit section").assertIsDisplayed()
+        compose.onNode(inSections and hasContentDescription("Rename Opening")).performClick()
+        compose.onNodeWithText("Rename section").assertIsDisplayed()
         compose.onNodeWithText("Cancel").performClick()
         compose.onNode(inSections and hasText("Add section")).performClick()
         compose.onNodeWithText("New section").assertIsDisplayed()
@@ -332,8 +331,7 @@ class StudioWorkflowTest {
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 1 } }
             first.assertDoesNotExist()
             compose.onNodeWithText("Section").performScrollTo().performClick()
-            compose.onNodeWithContentDescription("Options for Section 2").performScrollTo().performClick()
-            compose.onNodeWithText("Delete").performClick()
+            compose.onNodeWithContentDescription("Delete Section 2").performScrollTo().performClick()
             compose.onNodeWithText("Delete").performClick()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.sections?.size == 1 } }
             compose.onNodeWithText("Export").performClick()

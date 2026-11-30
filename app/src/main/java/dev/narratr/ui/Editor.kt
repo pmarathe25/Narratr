@@ -32,12 +32,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -354,11 +351,12 @@ internal fun Editor(
 
     val currentSection = sections.lastOrNull { it.frame <= position }
     val sectionControls: @Composable () -> Unit = {
-        val header: (@Composable () -> Unit)? = if (canEdit && total > 0 || sections.isEmpty()) {
+        val canAddSection = canEdit && total > 0
+        val header: (@Composable () -> Unit)? = if (canAddSection || sections.isEmpty()) {
             {
                 FlowRow(Modifier.fillMaxWidth().background(Panel), itemVerticalAlignment = Alignment.CenterVertically) {
                     if (sections.isEmpty()) Text("No sections yet", Modifier.padding(8.dp), color = Muted)
-                    if (canEdit && total > 0) TextButton(onClick = { tool = Tool.Section }) {
+                    if (canAddSection) TextButton(onClick = { tool = Tool.Section }) {
                         Icon(Icons.Default.Add, null, Modifier.size(17.dp))
                         Text("Add section")
                     }
@@ -370,21 +368,11 @@ internal fun Editor(
             ScopeRow(section.title, clock(section.frame), section.id == currentSection?.id,
                 markerNumber = section.markerNumber, onChoose = { goToMarker(section.frame) }) {
                 if (canEdit) {
-                    Box {
-                        var options by remember(section.id) { mutableStateOf(false) }
-                        IconButton(onClick = { options = true }) {
-                            Icon(Icons.Default.MoreVert, "Options for ${section.title}", tint = Muted)
-                        }
-                        DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
-                            DropdownMenuItem(text = { Text("Rename") }, onClick = {
-                                options = false
-                                sectionToEdit = section
-                            })
-                            if (index > 0) DropdownMenuItem(text = { Text("Delete") }, onClick = {
-                                options = false
-                                scopeToDelete = EffectScope(section.id)
-                            })
-                        }
+                    IconButton(onClick = { sectionToEdit = section }) {
+                        Icon(Icons.Default.Edit, "Rename ${section.title}", tint = Muted, modifier = Modifier.size(17.dp))
+                    }
+                    if (index > 0) IconButton(onClick = { scopeToDelete = EffectScope(section.id) }) {
+                        Glyph(R.drawable.ic_delete_project, "Delete ${section.title}", tint = Muted, modifier = Modifier.size(17.dp))
                     }
                 }
             }
@@ -677,7 +665,7 @@ internal fun Editor(
 
     sectionToEdit?.let { section ->
         TextEntryDialog(
-            title = "Edit section",
+            title = "Rename section",
             label = "Section title",
             confirmLabel = "Save",
             initial = section.title,
