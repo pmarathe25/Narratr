@@ -1,5 +1,6 @@
 package dev.narratr.audio
 
+import androidx.annotation.Keep
 import dev.narratr.data.SAMPLE_RATE
 import kotlin.math.PI
 import kotlin.math.abs
@@ -201,56 +202,82 @@ internal class LoudnessMeter {
 
 /** Four samples per frame, using a windowed sinc for the intersample phases. */
 internal class TruePeakMeter {
-    private val taps = 32
-    private val block = 64
-    private val samples = DoubleArray(taps - 1 + block)
-    private val coefficients = Array(3) { phase ->
-        val values = DoubleArray(taps) { tap ->
-            val x = tap - (taps / 2 - 1) - (phase + 1) / 4.0
-            val sinc = sin(PI * x) / (PI * x)
-            val window = 0.5 + 0.5 * cos(2 * PI * x / taps)
-            sinc * window
-        }
-        val sum = values.sum()
-        for (index in values.indices) values[index] /= sum
-        values
-    }
-    private val interpolationBound = coefficients.maxOf { phase -> phase.sumOf { abs(it) } }
+    private val samples = DoubleArray(TAPS - 1 + BLOCK)
     private var position = 0
     private var previousPeak = 0.0
     private var blockPeak = 0.0
     private var maximum = 0.0
 
     fun add(input: Double) {
-        samples[taps - 1 + position++] = input
+        samples[TAPS - 1 + position++] = input
         blockPeak = maxOf(blockPeak, abs(input))
-        if (position == block) finishBlock()
+        if (position == BLOCK) finishBlock()
     }
 
     private fun finishBlock() {
         maximum = maxOf(maximum, blockPeak)
         // A quiet block cannot change the maximum even if its samples add in phase.
         if (maxOf(previousPeak, blockPeak) * interpolationBound > maximum) {
-            for (start in 0 until position) {
-                for (phase in coefficients) {
-                    var interpolated = 0.0
-                    for (tap in 0 until taps) interpolated += phase[tap] * samples[start + tap]
-                    maximum = maxOf(maximum, abs(interpolated))
-                }
-            }
+            val interpolated = if (TruePeakNative.available) {
+                TruePeakNative.interpolatedPeak(samples, position, nativeCoefficients)
+            } else scalarPeak()
+            maximum = maxOf(maximum, interpolated)
         }
-        samples.copyInto(samples, 0, position, position + taps - 1)
+        samples.copyInto(samples, 0, position, position + TAPS - 1)
         previousPeak = blockPeak
         blockPeak = 0.0
         position = 0
     }
 
+    private fun scalarPeak(): Double {
+        var peak = 0.0
+        for (start in 0 until position) {
+            for (phase in coefficients) {
+                var interpolated = 0.0
+                for (tap in 0 until TAPS) interpolated += phase[tap] * samples[start + tap]
+                peak = maxOf(peak, abs(interpolated))
+            }
+        }
+        return peak
+    }
+
     fun peak(): Double {
         // Let the final real frames pass through every interpolation phase.
-        repeat(taps) { add(0.0) }
+        repeat(TAPS) { add(0.0) }
         if (position > 0) finishBlock()
         return maximum
     }
+
+    private companion object {
+        // Keep the dimensions consistent with true_peak.c.
+        const val TAPS = 32
+        const val BLOCK = 64
+        val coefficients = Array(3) { phase ->
+            val values = DoubleArray(TAPS) { tap ->
+                val x = tap - (TAPS / 2 - 1) - (phase + 1) / 4.0
+                val sinc = sin(PI * x) / (PI * x)
+                val window = 0.5 + 0.5 * cos(2 * PI * x / TAPS)
+                sinc * window
+            }
+            val sum = values.sum()
+            for (index in values.indices) values[index] /= sum
+            values
+        }
+        val interpolationBound = coefficients.maxOf { phase -> phase.sumOf { abs(it) } }
+        val nativeCoefficients = DoubleArray(coefficients.size * TAPS) { coefficients[it / TAPS][it % TAPS] }
+    }
+}
+
+@Keep
+private object TruePeakNative {
+    val available = System.getProperty("os.arch") == "aarch64" && try {
+        System.loadLibrary("narratr_dsp")
+        true
+    } catch (_: UnsatisfiedLinkError) {
+        false
+    }
+
+    external fun interpolatedPeak(samples: DoubleArray, frames: Int, coefficients: DoubleArray): Double
 }
 
 private fun amplitude(db: Double): Double = 10.0.pow(db / 20)

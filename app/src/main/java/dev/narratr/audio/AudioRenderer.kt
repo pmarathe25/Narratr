@@ -1,5 +1,6 @@
 package dev.narratr.audio
 
+import android.content.Context
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import dev.narratr.data.FrameInterval
@@ -28,7 +29,10 @@ import kotlin.math.pow
 
 /** The frame-coordinate renderer used by playback, previews, waveform reads and exports. */
 @OptIn(UnstableApi::class)
-class AudioRenderer(private val filesDir: File) {
+class AudioRenderer private constructor(private val filesDir: File, private val context: Context?) {
+    constructor(filesDir: File) : this(filesDir, null)
+    internal constructor(context: Context) : this(context.filesDir, context.applicationContext)
+
     /** The output array is valid for the duration of [emit]. */
     fun render(
         book: ProjectSnapshot,
@@ -52,10 +56,13 @@ class AudioRenderer(private val filesDir: File) {
 
     /** Long visual overviews use source peaks at edited positions without running the playback DSP. */
     internal fun waveformOverview(book: ProjectSnapshot, start: Long, end: Long, columns: Int,
+                                  measurePeaks: WaveformPeaks? = context?.let(HexagonWaveform::processor),
                                   checkActive: () -> Unit): FloatArray =
         PcmFiles(filesDir, book.takes).use { files ->
-            sampleOverviewPeaks(TimelineLayout(book.timeline.spans), start, end, columns, checkActive) { takeId, frame, buffer, count ->
-                files.read(files[takeId], frame, buffer, count)
+            checkActive()
+            sampleOverviewPeaks(TimelineLayout(book.timeline.spans), start, end, columns, checkActive, measurePeaks) {
+                    takeId, frame, buffer, count, offset ->
+                files.read(files[takeId], frame, buffer, count, offset)
             }
         }
 

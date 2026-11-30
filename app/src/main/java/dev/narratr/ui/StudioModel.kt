@@ -28,7 +28,7 @@ import kotlinx.coroutines.withContext
 
 internal class StudioModel(app: Application) : AndroidViewModel(app) {
     val repository = ProjectRepository.open(app)
-    val renderer = AudioRenderer(app.filesDir)
+    val renderer = AudioRenderer(app)
     val library = repository.observeProjectSummaries()
 
     private val selectedProject = MutableStateFlow<String?>(null)

@@ -50,6 +50,27 @@ android {
     }
 }
 
+providers.gradleProperty("hexagonClang").orNull?.let { clangPath ->
+    val sources = layout.projectDirectory.dir("src/main/cpp/hexagon")
+    val assets = layout.buildDirectory.dir("generated/hexagon/assets")
+    val module = assets.map { it.file("hexagon/libnarratr_waveform_skel.so") }
+    val compiler = rootProject.file(clangPath)
+    val compileHexagon = tasks.register<Exec>("compileHexagonWaveform") {
+        inputs.files(compiler, sources.file("waveform_skel.c"), sources.file("waveform_rpc.h"))
+        outputs.file(module)
+        val binary = module.get().asFile
+        doFirst { binary.parentFile.mkdirs() }
+        commandLine(
+            compiler.absolutePath, "--target=hexagon-unknown-none-elf", "-mcpu=hexagonv68",
+            "-O3", "-ffreestanding", "-fPIC", "-fno-stack-protector", "-fuse-ld=lld",
+            "-shared", "-nostdlib", "-Wl,--no-undefined",
+            sources.file("waveform_skel.c").asFile.absolutePath, "-o", binary.absolutePath,
+        )
+    }
+    android.sourceSets.getByName("main").assets.srcDir(assets)
+    tasks.named("preBuild") { dependsOn(compileHexagon) }
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.04.01"))
     implementation("androidx.compose.material3:material3")

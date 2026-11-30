@@ -3,12 +3,16 @@ package dev.narratr.audio
 import android.net.Uri
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.data.*
+import dev.narratr.export.Mp3Range
+import dev.narratr.export.encodeMp3
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.sin
 
 class AudioImportTest {
     @Test fun stereoWavStaysIntactThroughImportEditBypassAndRemoval() = runBlocking {
@@ -63,6 +67,34 @@ class AudioImportTest {
                 assertArrayEquals(wav.copyOfRange(start, end), File(context.filesDir, chunk.relativePath).readBytes())
                 start = end
             }
+        } finally {
+            id?.let { repo.deleteProject(it) }
+            file.delete()
+        }
+        Unit
+    }
+
+    @Test fun compressedAudioImportsAtTheWorkingRateWithItsPitchIntact() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repo = ProjectRepository.open(context)
+        val file = File.createTempFile("compressed-narration", ".mp3", context.cacheDir)
+        val samples = ShortArray(SAMPLE_RATE) { (10_000 * sin(2 * PI * 440 * it / SAMPLE_RATE)).toInt().toShort() }
+        val frames = samples.size.toLong()
+        var id: String? = null
+        try {
+            encodeMp3(context.cacheDir, frames, listOf(Mp3Range(frames, null)),
+                renderMastered = { emit -> emit(samples, samples.size) },
+                publish = { encoded, _ -> encoded.copyTo(file, overwrite = true) })
+            val book = importAudio(context, Uri.fromFile(file), repo)
+            id = book.id
+            // Decoders may expose the MP3 encoder's priming and padding.
+            assertTrue(book.durationFrames in (frames - 1152)..(frames + 3 * 1152))
+            val input = ShortArray(AUDIO_BLOCK)
+            PcmFiles(context.filesDir, book.takes).use { pcm ->
+                pcm.read(book.takes.single(), SAMPLE_RATE / 2L, input, input.size)
+            }
+            val crossings = (1 until input.size).count { input[it - 1] <= 0 && input[it] > 0 }
+            assertTrue("Expected 440 Hz in the imported samples, measured $crossings crossings", crossings in 36..39)
         } finally {
             id?.let { repo.deleteProject(it) }
             file.delete()

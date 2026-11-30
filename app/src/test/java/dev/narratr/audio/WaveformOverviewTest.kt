@@ -12,6 +12,7 @@ import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import dev.narratr.ui.WaveformCache
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
@@ -20,6 +21,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.RandomAccessFile
+import kotlin.math.abs
 
 class WaveformOverviewTest {
     @get:Rule val files = TemporaryFolder()
@@ -35,7 +37,7 @@ class WaveformOverviewTest {
             ))
             var framesRead = 0
             var checks = 0
-            val peaks = sampleOverviewPeaks(layout, 0L, layout.duration, columns, { checks++ }) { take, frame, buffer, count ->
+            val peaks = sampleOverviewPeaks(layout, 0L, layout.duration, columns, { checks++ }) { take, frame, buffer, count, offset ->
                 assertTrue(count in 1..384)
                 framesRead += count
                 val value = if (take == "pause") 0 else {
@@ -44,7 +46,7 @@ class WaveformOverviewTest {
                     val bin = 2 * half / (columns / 2)
                     if ((frame - trim) % bin in (bin * 3 / 8)..(bin * 5 / 8)) 0 else 16384
                 }
-                buffer.fill(value.toShort(), 0, count)
+                buffer.fill(value.toShort(), offset, offset + count)
             }
             assertEquals(8 * columns, checks)
             assertEquals(8 * 384 * columns, framesRead)
@@ -95,16 +97,62 @@ class WaveformOverviewTest {
             TimelineSpan("silence", insertedAt, duration - 2),
         ))
         var retakeReads = 0
-        val peaks = sampleOverviewPeaks(layout, 0, duration, 60, {}) { take, frame, buffer, count ->
+        val peaks = sampleOverviewPeaks(layout, 0, duration, 60, {}) { take, frame, buffer, count, offset ->
             if (take == "retake") {
                 retakeReads++
                 assertEquals(0L, frame)
                 assertEquals(2, count)
             }
-            buffer.fill(if (take == "retake") 16384 else 0, 0, count)
+            buffer.fill(if (take == "retake") 16384 else 0, offset, offset + count)
         }
         assertEquals(1, retakeReads)
         assertEquals(.5f, peaks[30], 0f)
         assertEquals(1, peaks.count { it > 0f })
+    }
+
+    @Test fun batchedPeaksMatchCpuAcrossShortEditsAndAnOffloadFailure() {
+        val layout = TimelineLayout(listOf(
+            TimelineSpan("voice", 0, 2053, gainDb = -3.0),
+            TimelineSpan("short", 0, 2),
+            TimelineSpan("voice", 2053, 6000, gainDb = -6.0),
+        ))
+        fun overview(offload: WaveformPeaks? = null) =
+            sampleOverviewPeaks(layout, 0, layout.duration, 20, {}, offload) { take, frame, samples, count, offset ->
+                for (index in 0 until count) {
+                    samples[offset + index] = if (take == "short") 1234 else ((frame + index) * 17).toShort()
+                }
+            }
+
+        val expected = overview()
+        for (fail in listOf(false, true)) {
+            val batches = mutableListOf<Int>()
+            val actual = overview { samples, windows, peaks ->
+                batches += windows
+                for (window in 0 until windows) {
+                    val start = window * FRAMES_PER_SLICE
+                    peaks[window] = (start until start + FRAMES_PER_SLICE).maxOf { abs(samples[it].toInt()) }
+                }
+                // A failed call can have written partial or invalid output.
+                if (fail && batches.size == 2) {
+                    peaks.fill(0)
+                    false
+                } else true
+            }
+            assertArrayEquals(expected, actual, 0f)
+            assertEquals(if (fail) listOf(64, 64) else listOf(64, 64, 34), batches)
+        }
+    }
+
+    @Test fun batchDestinationOffsetIsPreservedAcrossPcmChunks() {
+        val first = files.newFile("first.pcm").apply { writeBytes(byteArrayOf(10, 0, 20, 0)) }
+        val second = files.newFile("second.pcm").apply { writeBytes(byteArrayOf(-1, -1, 0, -128)) }
+        val take = SourceTake("voice", TakeKind.RECORDING,
+            listOf(PcmChunk(first.name, 2), PcmChunk(second.name, 2)), finished = true)
+        val batch = ShortArray(FRAMES_PER_SLICE * 2) { 123 }
+        PcmFiles(files.root, listOf(take)).use { pcm ->
+            pcm.read(take, 1, batch, count = 3, targetOffset = FRAMES_PER_SLICE)
+        }
+        assertArrayEquals(shortArrayOf(123, 20, -1, Short.MIN_VALUE, 123),
+            batch.copyOfRange(FRAMES_PER_SLICE - 1, FRAMES_PER_SLICE + 4))
     }
 }

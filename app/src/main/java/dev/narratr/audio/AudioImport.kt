@@ -3,6 +3,8 @@ package dev.narratr.audio
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
@@ -20,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -38,20 +41,34 @@ internal suspend fun importAudio(context: Context, uri: Uri, repository: Project
         var published = false
         try {
             val job = currentCoroutineContext()
-            ImportChunks(stage, id).use { chunks ->
-                decodeAudio(context, uri, { job.ensureActive() }, chunks::write)
+            fun decode(preferSoftware: Boolean) = ImportChunks(stage, id).use { chunks ->
+                decodeAudio(context, uri, { job.ensureActive() }, preferSoftware, chunks::write)
                 chunks.close()
-                require(chunks.files.isNotEmpty()) { "The file contains no audio" }
-                folder.parentFile?.mkdirs()
-                check(stage.renameTo(folder)) { "Could not save the imported audio" }
-                // Validate after moving the files out of the evictable cache.
-                check(chunks.files.all { chunk ->
-                    File(folder, chunk.relativePath.substringAfterLast('/')).length() == chunk.frameCount * 2
-                }) { "An imported audio chunk is missing or incomplete" }
-                withContext(NonCancellable) {
-                    repository.createProject(title, SourceTake(id, TakeKind.RECORDING, chunks.files, finished = true))
-                        .also { published = true }
+                chunks.files
+            }
+            val files = try {
+                decode(preferSoftware = false)
+            } catch (hardware: HardwareDecoderFailure) {
+                job.ensureActive()
+                // Start from the original document and discard every chunk from the first decoder.
+                check(stage.deleteRecursively() && stage.mkdir()) { "Could not restart the import" }
+                try {
+                    decode(preferSoftware = true)
+                } catch (error: Exception) {
+                    error.addSuppressed(hardware)
+                    throw error
                 }
+            }
+            require(files.isNotEmpty()) { "The file contains no audio" }
+            folder.parentFile?.mkdirs()
+            check(stage.renameTo(folder)) { "Could not save the imported audio" }
+            // Validate after moving the files out of the evictable cache.
+            check(files.all { chunk ->
+                File(folder, chunk.relativePath.substringAfterLast('/')).length() == chunk.frameCount * 2
+            }) { "An imported audio chunk is missing or incomplete" }
+            withContext(NonCancellable) {
+                repository.createProject(title, SourceTake(id, TakeKind.RECORDING, files, finished = true))
+                    .also { published = true }
             }
         } finally {
             stage.deleteRecursively()
@@ -85,10 +102,24 @@ private class ImportChunks(private val directory: File, private val id: String) 
     }
 }
 
+private class HardwareDecoderFailure(cause: Exception) : IOException("Hardware audio decoder failed", cause)
+
+private class UnsupportedDecodedAudio : IllegalArgumentException("Unsupported decoded audio format")
+
+private fun findDecoder(format: MediaFormat, mime: String, matches: (MediaCodecInfo) -> Boolean): String? =
+    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+        if (info.isEncoder || info.isAlias || !matches(info)) return@firstOrNull false
+        val type = info.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) } ?: return@firstOrNull false
+        info.getCapabilitiesForType(type).isFormatSupported(format)
+    }?.name
+
 @OptIn(UnstableApi::class)
-private fun decodeAudio(context: Context, uri: Uri, checkActive: () -> Unit, write: (ByteBuffer) -> Unit) {
+private fun decodeAudio(
+    context: Context, uri: Uri, checkActive: () -> Unit, preferSoftware: Boolean, write: (ByteBuffer) -> Unit,
+) {
     val extractor = MediaExtractor()
     var decoder: MediaCodec? = null
+    var hardware = false
     try {
         extractor.setDataSource(context, uri, null)
         val track = (0 until extractor.trackCount).firstOrNull {
@@ -96,10 +127,25 @@ private fun decodeAudio(context: Context, uri: Uri, checkActive: () -> Unit, wri
         } ?: error("No supported audio track in this file")
         extractor.selectTrack(track)
         val format = extractor.getTrackFormat(track)
-        val codec = MediaCodec.createDecoderByType(requireNotNull(format.getString(MediaFormat.KEY_MIME)))
-        decoder = codec
-        codec.configure(format, null, null, 0)
-        codec.start()
+        val mime = requireNotNull(format.getString(MediaFormat.KEY_MIME))
+        val name = when {
+            preferSoftware -> findDecoder(format, mime) { it.isSoftwareOnly }
+            mime != MediaFormat.MIMETYPE_AUDIO_RAW -> findDecoder(format, mime) { it.isHardwareAccelerated }
+            else -> null
+        }
+        hardware = name != null && !preferSoftware
+        val codec = try {
+            (name?.let(MediaCodec::createByCodecName) ?: MediaCodec.createDecoderByType(mime)).also {
+                decoder = it
+                it.configure(format, null, null, 0)
+                it.start()
+            }
+        } catch (error: Exception) {
+            if (hardware && (error is IOException || error is IllegalArgumentException || error is IllegalStateException)) {
+                throw HardwareDecoderFailure(error)
+            }
+            throw error
+        }
         var inputDone = false
         val info = MediaCodec.BufferInfo()
         var convert: MonoConverter? = null
@@ -133,9 +179,18 @@ private fun decodeAudio(context: Context, uri: Uri, checkActive: () -> Unit, wri
             }
         }
         convert?.finish()
+    } catch (error: MediaCodec.CodecException) {
+        if (hardware) throw HardwareDecoderFailure(error)
+        throw error
+    } catch (error: UnsupportedDecodedAudio) {
+        if (hardware) throw HardwareDecoderFailure(error)
+        throw error
     } finally {
-        decoder?.release()
-        extractor.release()
+        try {
+            decoder?.release()
+        } finally {
+            extractor.release()
+        }
     }
 }
 
@@ -150,8 +205,8 @@ private class MonoConverter(format: MediaFormat, private val write: (ByteBuffer)
         flush()
     }
     init {
-        require(channels > 0 && encoding in listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)) {
-            "Unsupported decoded audio format"
+        if (channels <= 0 || (encoding != AudioFormat.ENCODING_PCM_FLOAT && encoding != AudioFormat.ENCODING_PCM_16BIT)) {
+            throw UnsupportedDecodedAudio()
         }
     }
     fun accept(input: ByteBuffer) {

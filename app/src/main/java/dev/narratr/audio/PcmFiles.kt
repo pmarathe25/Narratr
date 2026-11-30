@@ -22,8 +22,8 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
         "Missing audio take $id"
     }.take
 
-    fun read(take: SourceTake, start: Long, target: ShortArray, count: Int) {
-        require(start >= 0 && count in 0..minOf(target.size, AUDIO_BLOCK))
+    fun read(take: SourceTake, start: Long, target: ShortArray, count: Int, targetOffset: Int = 0) {
+        require(start >= 0 && count in 0..AUDIO_BLOCK && targetOffset in 0..target.size - count)
         val starts = takesById.getValue(take.id).starts
         require(start <= starts.last() - count)
         if (count == 0) return
@@ -40,7 +40,7 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
                 file.readFully(bytes, 0, frames * 2)
                 relativeOffset = byteOffset + frames * 2L
                 shorts.position(0)
-                shorts.get(target, offset, frames)
+                shorts.get(target, targetOffset + offset, frames)
                 position += frames
                 offset += frames
             }

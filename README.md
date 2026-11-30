@@ -13,6 +13,21 @@ Open the project in Android Studio or use the Gradle wrapper with JDK 17, Androi
 
 Run the JVM tests with `./gradlew testDebugUnitTest`. With a device or emulator connected, run `./gradlew connectedDebugAndroidTest`.
 
+### Hexagon DSP release candidate
+
+An ARM64 Snapdragon phone can use the Hexagon compute DSP for waveform overviews longer than 90 seconds. The firmware needs to expose `libcdsprpc.so` to Android apps and allow an unsigned FastRPC compute session. A background check compares the DSP’s results and batch times with ARM64 NEON. Narratr selects the DSP for full batches when the results match exactly and the median is at least 10% faster without a slower worst run. Pending checks, short batches and failed calls use the CPU.
+
+Use a Clang toolchain with the Hexagon target, its resource headers, and LLD to build the candidate. The module targets Hexagon v68. The regular release uses CPU waveform processing while physical-device qualification is pending.
+
+```sh
+./gradlew -PhexagonClang=/path/to/hexagon-capable/clang :app:installDebug :app:installDebugAndroidTest
+adb shell am instrument -w -e class dev.narratr.audio.HexagonWaveformTest \
+  -e requireHexagon true -e requireSpeedup true dev.narratr.test/androidx.test.runner.AndroidJUnitRunner
+adb logcat -d -s NarratrHexagonTest
+```
+
+The device test checks each supported batch size against a scalar reference, then measures an edited 120-second overview across two PCM chunks. For ISA emulation, run `scripts/test-hexagon-waveform.sh /path/to/clang /path/to/qemu-hexagon`. [Qualcomm Hexagon toolchain](https://github.com/qualcomm/toolchain_for_hexagon) · [Qualcomm FastRPC](https://github.com/qualcomm/fastrpc)
+
 ## Record and edit
 
 Choose **Import audio** to open an existing recording, or **New audiobook** to record one. Import reads the first supported audio track into the studio’s 48 kHz mono working format. The original document stays untouched.
