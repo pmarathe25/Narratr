@@ -108,12 +108,13 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         mutableNotice.value = message
     }
 
-    fun play(book: ProjectSnapshot, start: Long, end: Long, cleaned: Boolean, preview: Boolean) {
+    fun play(book: ProjectSnapshot, start: Long, end: Long, cleaned: Boolean, preview: Boolean, takePreview: TakePreview? = null) {
         stopPlayback()
         if (end <= start) return
         val generation = ++playbackGeneration
         var lastSaved = start
-        mutableListening.value = PlaybackStatus(book.id, start, preview, preparing = true)
+        val playback = PlaybackStatus(book.id, start, preview, preparing = true, takePreview = takePreview)
+        mutableListening.value = playback
         try {
             playbackEngine.start(
                 book = book,
@@ -129,7 +130,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
                 onPosition = { frame ->
                     viewModelScope.launch {
                         if (playbackGeneration == generation) {
-                            mutableListening.value = PlaybackStatus(book.id, frame, preview)
+                            mutableListening.value = playback.copy(frame = frame, preparing = false)
                             if (!preview && frame - lastSaved >= SAMPLE_RATE * 15L) {
                                 lastSaved = frame
                                 remember(book.id, frame)
@@ -241,7 +242,20 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
-internal data class PlaybackStatus(val projectId: String, val frame: Long, val preview: Boolean, val preparing: Boolean = false)
+internal data class PlaybackStatus(
+    val projectId: String,
+    val frame: Long,
+    val preview: Boolean,
+    val preparing: Boolean = false,
+    val takePreview: TakePreview? = null,
+)
+
+internal sealed interface TakePreview {
+    val regionId: String
+
+    data class LeadIn(override val regionId: String) : TakePreview
+    data class Version(override val regionId: String, val versionId: String) : TakePreview
+}
 internal data class ExportStatus(
     val projectId: String,
     val projectTitle: String,

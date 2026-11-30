@@ -240,7 +240,7 @@ private fun GlobalSettings(model: StudioModel, onDrive: () -> Unit, onBackupFile
     }
 }
 
-internal data class CaptureLauncher(val launch: (CaptureMode, String?, String) -> Unit, val pending: CaptureMode?)
+internal data class CaptureLauncher(val launch: (CaptureMode, String?, String, Boolean) -> Unit, val pending: CaptureMode?)
 
 @Composable
 internal fun rememberCaptureLauncher(
@@ -252,13 +252,14 @@ internal fun rememberCaptureLauncher(
     var pending by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
     var toneId by rememberSaveable { mutableStateOf<String?>(null) }
     var takeId by rememberSaveable { mutableStateOf(java.util.UUID.randomUUID().toString()) }
+    var showOverlay by rememberSaveable { mutableStateOf(false) }
     var microphoneDenied by rememberSaveable { mutableStateOf(false) }
     var askedForNotifications by rememberSaveable { mutableStateOf(false) }
 
     fun launch(mode: CaptureMode) {
         try {
             model.stopPlayback()
-            RecordingService.start(context, projectId, mode, toneId, takeId)
+            RecordingService.start(context, projectId, mode, toneId, takeId, showOverlay)
         } catch (failure: Exception) {
             model.report(failure.message ?: "Recording could not start.")
         }
@@ -268,7 +269,7 @@ internal fun rememberCaptureLauncher(
         val mode = pending
         pending = null
         if (mode != null) {
-            if (!granted && !Settings.canDrawOverlays(context)) {
+            if (!granted && (!showOverlay || !Settings.canDrawOverlays(context))) {
                 model.report("Enable notifications or the floating controls to manage recording outside Narratr.")
             }
             launch(mode)
@@ -278,7 +279,7 @@ internal fun rememberCaptureLauncher(
         if (
             mode == CaptureMode.Append && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !Settings.canDrawOverlays(context) &&
+            (!showOverlay || !Settings.canDrawOverlays(context)) &&
             !askedForNotifications
         ) {
             askedForNotifications = true
@@ -337,10 +338,11 @@ internal fun rememberCaptureLauncher(
         )
     }
 
-    return CaptureLauncher(launch = launch@ { mode, sample, id ->
+    return CaptureLauncher(launch = launch@ { mode, sample, id, overlay ->
         if (pending != null || RecordingService.state.value.isActive) return@launch
         toneId = sample
         takeId = id
+        showOverlay = overlay
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             withMicrophone(mode)
         } else {

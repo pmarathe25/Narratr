@@ -90,7 +90,7 @@ internal fun BackgroundSampleDialog(
 }
 
 @Composable
-internal fun OverlayDialog(recording: Boolean, onRecord: () -> Unit, onDismiss: () -> Unit, report: (String) -> Unit) {
+internal fun OverlayDialog(recording: Boolean, onEnable: () -> Unit, onDismiss: () -> Unit, report: (String) -> Unit) {
     val context = LocalContext.current
     val activity = LocalActivity.current
     val originalTakeId = rememberSaveable { RecordingService.state.value.takeId.orEmpty() }
@@ -102,11 +102,12 @@ internal fun OverlayDialog(recording: Boolean, onRecord: () -> Unit, onDismiss: 
             onDismiss()
             val capture = RecordingService.state.value
             if (showExistingTake) {
-                if (capture.isActive && capture.takeId == originalTakeId && activity?.moveTaskToBack(true) != true) {
-                    report("Switch to your reader to show the recording overlay.")
+                if (capture.isActive && capture.takeId == originalTakeId) {
+                    RecordingService.enableOverlay(originalTakeId)
+                    if (activity?.moveTaskToBack(true) != true) report("Switch to your reader to show the recording overlay.")
                 }
             } else if (!capture.isActive) {
-                onRecord()
+                onEnable()
             }
             onPauseOrDispose { }
         }
@@ -115,7 +116,7 @@ internal fun OverlayDialog(recording: Boolean, onRecord: () -> Unit, onDismiss: 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Recording overlay") },
-        text = { Text("Allow Narratr to display over other apps so you can pause, mark sections, and finish while reading.") },
+        text = { Text("Allow Narratr to show recording controls over other apps.") },
         confirmButton = {
             TextButton(onClick = {
                 try {

@@ -11,7 +11,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -43,7 +42,7 @@ internal val TakeInk = Color(0xFFF0BC95)
 internal fun TakeRegion.isVisibleIn(window: WaveWindow): Boolean =
     if (start == end) start in window.start..window.end else start < window.end && end > window.start
 
-private fun TakeRegion.timeLabel(): String = if (start == end) clock(start, true)
+internal fun TakeRegion.timeLabel(): String = if (start == end) clock(start, true)
     else "${clock(start, true)}–${clock(end, true)}"
 
 private fun TakeRegion.versionNames(): Map<String, String> {
@@ -74,26 +73,18 @@ private fun TakeRegion.pointLabel(): String = if (activeId == CUT_TAKE_VERSION) 
 internal fun TakeLanes(
     book: ProjectSnapshot,
     regions: List<TakeRegion>,
-    selection: Selection?,
     newestVersion: String?,
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
-    onRecord: (TakeRegion) -> Unit,
-    onUse: (Long) -> Unit,
+    onUse: (String, String) -> Unit,
 ) {
-    var audition by remember { mutableStateOf<Pair<String, String>?>(null) }
     regions.forEach { region ->
         key(region.id) {
             val label = if (region.start == region.end) region.pointLabel() else "Takes"
             Text("$label · ${region.timeLabel()}", Modifier.padding(vertical = 6.dp), color = TakeInk,
                 style = MaterialTheme.typography.labelLarge)
-            RegionVersions(book, region, newestVersion, cache, model, enabled,
-                audition = audition?.takeIf { it.first == region.id }?.second,
-                onAudition = { version ->
-                    if (version != null) audition = region.id to version
-                    else if (audition?.first == region.id) audition = null
-                }, onRecord = onRecord.takeUnless { selection == Selection(region.start, region.end) }, onUse = onUse)
+            RegionVersions(book, region, newestVersion, cache, model, enabled, onUse)
         }
     }
 }
@@ -106,22 +97,14 @@ private fun RegionVersions(
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
-    audition: String?,
-    onAudition: (String?) -> Unit,
-    onRecord: ((TakeRegion) -> Unit)?,
-    onUse: (Long) -> Unit,
+    onUse: (String, String) -> Unit,
 ) {
     val names = remember(region.versions) { region.versionNames() }
     val joinVersions = remember(region.versions) { region.versions.filter { it.id != ORIGINAL_TAKE_VERSION && it.spans.isNotEmpty() } }
     val listening by model.listening.collectAsStateWithLifecycle()
-    val currentAudition by rememberUpdatedState(audition)
-    var selecting by remember { mutableStateOf(false) }
     DisposableEffect(region.id) {
         onDispose {
-            if (currentAudition != null) {
-                if (model.listening.value?.preview == true) model.stopPlayback()
-                onAudition(null)
-            }
+            if (model.listening.value?.takePreview?.regionId == region.id) model.stopPlayback()
         }
     }
     val lane: @Composable (Int, TakeVersion) -> Unit = { index, version ->
@@ -129,10 +112,11 @@ private fun RegionVersions(
         val label = names.getValue(version.id)
         val active = region.activeId == version.id
         val partial = !original && book.takes.firstOrNull { it.id == version.id }?.interrupted == true
-        val playing = audition == version.id && listening?.preview == true
+        val takePreview = TakePreview.Version(region.id, version.id)
+        val playing = listening?.takePreview == takePreview
         val proposal = remember(book, region.id, version.id) { book.previewTake(region.id, version.id) }
         val audible = proposal.end > proposal.start
-        val ready = enabled && !selecting && (original || !audible || version.levelMatched)
+        val ready = enabled && (original || !audible || version.levelMatched)
         LaunchedEffect(version.id, version.levelMatched) {
             if (!original && audible && !version.levelMatched) {
                 val take = book.takes.firstOrNull { it.id == version.id } ?: return@LaunchedEffect
@@ -147,11 +131,8 @@ private fun RegionVersions(
         }
         Row(Modifier.fillMaxWidth().padding(end = 7.dp), verticalAlignment = Alignment.CenterVertically) {
             val auditionAction = if (audible) Modifier.clickable(enabled = ready, role = Role.Button) {
-                if (playing) { model.stopPlayback(); onAudition(null) }
-                else {
-                    onAudition(version.id)
-                    model.play(proposal.book, proposal.start, proposal.end, cleaned = true, preview = true)
-                }
+                if (playing) model.stopPlayback()
+                else model.play(proposal.book, proposal.start, proposal.end, cleaned = true, preview = true, takePreview = takePreview)
             }.semantics { contentDescription = if (playing) "Stop $label" else "Play $label" }
             else Modifier.semantics(mergeDescendants = true) {}
             Row(Modifier.weight(1f).then(auditionAction).semantics { if (active) stateDescription = "Active" }
@@ -177,16 +158,7 @@ private fun RegionVersions(
                     Text("Active", color = TakeInk, style = MaterialTheme.typography.labelSmall)
                 }
             } else TextButton(enabled = ready, modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
-                onClick = {
-                    model.stopPlayback()
-                    selecting = true
-                    model.action {
-                        try {
-                            val updated = model.repository.selectTake(book.id, region.id, version.id)
-                            updated.takeRegions().firstOrNull { it.id == region.id }?.let { onUse(it.start) }
-                        } finally { selecting = false }
-                    }
-                }) { Text("Use", color = if (ready) TakeInk else MeterMuted) }
+                onClick = { onUse(region.id, version.id) }) { Text("Use", color = if (ready) TakeInk else MeterMuted) }
         }
         if (index < region.versions.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 9.dp),
             color = Color.White.copy(alpha = .09f))
@@ -208,30 +180,14 @@ private fun RegionVersions(
             itemsIndexed(region.versions, key = { _, version -> version.id }) { index, version -> lane(index, version) }
         }
     }
-    var options by remember { mutableStateOf(false) }
     var editingVersion by rememberSaveable { mutableStateOf<String?>(null) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (onRecord != null) IconButton(enabled = enabled && !selecting, onClick = { onRecord(region) },
-            modifier = Modifier.semantics { contentDescription = "Record another take" }) {
-            val ink = if (enabled && !selecting) MeterLive else MeterMuted
-            RecordTransportGlyph(selected = true, dot = ink, brackets = ink)
-        }
-        Spacer(Modifier.weight(1f))
-        if (region.start > 0 || joinVersions.isNotEmpty()) Box {
-            IconButton(enabled = enabled, onClick = { options = true }) {
-                Icon(Icons.Default.MoreVert, "Take options", tint = MeterMuted)
-            }
-            DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
-                if (region.start > 0) DropdownMenuItem(text = { Text("Play lead-in") }, onClick = {
-                    options = false
-                    model.play(book, (region.start - 3L * SAMPLE_RATE).coerceAtLeast(0), region.start, true, true)
-                    onAudition(region.activeId)
-                })
-                if (joinVersions.isNotEmpty()) DropdownMenuItem(text = { Text("Join settings") }, onClick = {
-                    options = false
-                    model.stopPlayback()
-                    editingVersion = joinVersions.find { it.id == region.activeId }?.id ?: joinVersions.last().id
-                })
+    if (joinVersions.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            IconButton(enabled = enabled, onClick = {
+                model.stopPlayback()
+                editingVersion = joinVersions.find { it.id == region.activeId }?.id ?: joinVersions.last().id
+            }) {
+                Glyph(R.drawable.ic_settings, "Join settings", tint = MeterMuted)
             }
         }
     }

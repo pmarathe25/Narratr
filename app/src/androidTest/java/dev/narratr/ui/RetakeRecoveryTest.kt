@@ -2,13 +2,22 @@ package dev.narratr.ui
 
 import android.Manifest
 import android.app.Application
+import android.os.ParcelFileDescriptor
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.view.descendants
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -31,12 +40,18 @@ import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
+import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.RecordingService
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
@@ -44,7 +59,7 @@ import org.junit.Rule
 import org.junit.Test
 
 class RetakeRecoveryTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
 
     private fun useVersion(label: String) {
@@ -115,6 +130,13 @@ class RetakeRecoveryTest {
     }
 
     @Test fun interruptedTakeCanBeAuditionedAndSwappedWithOriginalWithoutLosingEither() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        val overlayPermission = "${app.packageName} SYSTEM_ALERT_WINDOW"
+        fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+            .bufferedReader().use { it.readText() }
+        val originalMode = Regex("SYSTEM_ALERT_WINDOW: (\\w+)").find(shell("appops get $overlayPermission"))
+            ?.groupValues?.get(1) ?: "default"
         val model = StudioModel(app)
         val prompt = model.promptForRoomTone.value
         val audio = File(app.filesDir, "retake-review-${UUID.randomUUID()}.pcm")
@@ -134,21 +156,50 @@ class RetakeRecoveryTest {
         try {
             runBlocking { model.repository.keepRetake(book.id, range.start, range.end, retake.id) }
             model.open(book.id)
-            compose.setContent { NarratrApp(model) }
+            val activity = compose.activity
+            compose.setContent {
+                CompositionLocalProvider(LocalActivity provides activity) { NarratrApp(model) }
+            }
             fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
             fun activeVersion() = snapshot().takeRegions().singleOrNull()?.activeId
             val preview = compose.onNodeWithContentDescription("Play Take 2")
+            val another = compose.onNodeWithContentDescription("Record another take")
+            val leadIn = compose.onNodeWithContentDescription("Play lead-in")
             val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
             compose.waitUntil(20_000) { runCatching { wave.fetchSemanticsNode() }.isSuccess }
             preview.assertDoesNotExist()
+            leadIn.assertDoesNotExist()
+            another.assertDoesNotExist()
             wave.performTouchInput {
                 down(Offset(width * .375f, height - 4.dp.toPx()))
                 up()
             }
             compose.onNodeWithText("0:01.5").assertExists()
             compose.onNodeWithContentDescription("Browse take passages").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
-            compose.onNodeWithContentDescription("Record another take").assertIsEnabled()
+            val record = compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
+            val overlay = compose.onNodeWithContentDescription("Floating recording controls")
+            val recordBounds = record.fetchSemanticsNode().boundsInRoot
+            val anotherBounds = another.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val overlayBounds = overlay.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertEquals(recordBounds.top, anotherBounds.top, 1f)
+            assertEquals(recordBounds.top, overlayBounds.top, 1f)
+            assertEquals(recordBounds.top, leadIn.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)
+            assertEquals(recordBounds.right, anotherBounds.left, 1f)
+            assertEquals(with(compose.density) { 1.dp.toPx() }, overlayBounds.left - anotherBounds.right, 1f)
+            val minimumTouchWidth = with(compose.density) { 48.dp.toPx() }
+            assertTrue(listOf(recordBounds, anotherBounds, overlayBounds).all { it.width >= minimumTouchWidth - 1f })
+            val leadInPlayback = runBlocking {
+                withTimeout(15_000) {
+                    val started = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                        requireNotNull(model.listening.first { it?.takePreview is TakePreview.LeadIn })
+                    }
+                    leadIn.performClick()
+                    started.await()
+                }
+            }
+            assertEquals(0L, leadInPlayback.frame)
+            preview.assertIsEnabled()
+            compose.onNodeWithText("0:01.5").assertExists()
             compose.onNodeWithText("Interrupted").assertExists()
             compose.waitUntil(15_000) { runCatching { preview.assertIsEnabled() }.isSuccess }
             preview.performScrollTo().performClick()
@@ -169,7 +220,8 @@ class RetakeRecoveryTest {
             val region = snapshot().takeRegions().single()
             assertEquals(setOf(ORIGINAL_TAKE_VERSION, retake.id), region.versions.map { it.id }.toSet())
 
-            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.RECORD_AUDIO)
+            automation.grantRuntimePermission(app.packageName, Manifest.permission.RECORD_AUDIO)
+            shell("appops set $overlayPermission allow")
             model.setPromptForRoomTone(false)
             val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
             list.performScrollToNode(hasContentDescription("Timeline ruler"))
@@ -180,18 +232,50 @@ class RetakeRecoveryTest {
             }
             compose.onNodeWithContentDescription("Record another take").assertDoesNotExist()
             list.performScrollToIndex(0)
-            compose.onNodeWithContentDescription("Record take").assertIsDisplayed().assertIsEnabled().performClick()
-            val live = runBlocking {
-                withTimeout(25_000) { RecordingService.state.first { it.projectId == book.id && it.mode == CaptureMode.Retake && it.isActive } }
+            compose.onNodeWithContentDescription("Record take").assertIsDisplayed().assertIsEnabled()
+            wave.performTouchInput { down(Offset(width * .8f, centerY)); up() }
+            wave.performTouchInput { down(Offset(width * .375f, centerY)); up() }
+            overlay.performClick().assertIsOn()
+            assertTrue(!RecordingService.state.value.isActive)
+            another.assertIsDisplayed().performClick()
+            runBlocking {
+                val live = withTimeoutOrNull(25_000) {
+                    RecordingService.state.first {
+                        it.projectId == book.id && it.mode == CaptureMode.Retake &&
+                            (it.phase == CapturePhase.Recording || it.phase == CapturePhase.Failed)
+                    }
+                } ?: error("Retake did not start. Current state: ${RecordingService.state.value}")
+                assertEquals(live.message, CapturePhase.Recording, live.phase)
+                assertEquals(region.id, snapshot().pendingRetakes[live.takeId])
+
+                // Switch away explicitly if the test activity stays foregrounded by the runner.
+                if (withTimeoutOrNull(3_000) { RecordingService.visibleEditor.first { it != book.id }; true } != true) {
+                    shell("input keyevent KEYCODE_HOME")
+                }
+                val floating = withTimeoutOrNull(20_000) {
+                    var shown = false
+                    while (!shown) {
+                        instrumentation.runOnMainSync {
+                            shown = WindowInspector.getGlobalWindowViews().filterIsInstance<ViewGroup>().any { view ->
+                                (view.layoutParams as? WindowManager.LayoutParams)?.title == "Narratr recording controls" &&
+                                    view.descendants.any { it.isShown && it.contentDescription == "Finish retake" }
+                            }
+                        }
+                        if (!shown) delay(100)
+                    }
+                    true
+                }
+                assertTrue("Floating retake controls were missing. Visible project: ${RecordingService.visibleEditor.value}. Notice: ${model.notice.value}",
+                    floating == true)
             }
-            assertEquals(region.id, snapshot().pendingRetakes[live.takeId])
         } finally {
             val live = RecordingService.state.value
             if (live.projectId == book.id && live.isActive) {
                 RecordingService.command(app, CaptureCommand.Cancel, live.takeId)
-                compose.waitUntil(20_000) { !RecordingService.state.value.isActive }
+                runBlocking { withTimeout(20_000) { RecordingService.state.first { !it.isActive } } }
             }
             model.setPromptForRoomTone(prompt)
+            shell("appops set $overlayPermission $originalMode")
             runBlocking { model.repository.deleteProject(book.id) }
             clearRetakeRanges(app, book.id)
             audio.delete()

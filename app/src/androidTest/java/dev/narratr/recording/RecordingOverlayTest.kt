@@ -100,6 +100,13 @@ class RecordingOverlayTest {
                 assertFalse(reopened.control("Pause").isShown)
                 reopened.control("Discard sample").performClick()
                 assertEquals(CaptureCommand.Cancel, commands.last())
+
+                overlay.update(sample.copy(mode = CaptureMode.Retake))
+                assertTrue(reopened.control("Finish retake").isShown)
+                assertTrue(reopened.control("Discard retake").isShown)
+                assertFalse(reopened.control("New section").isShown)
+                reopened.control("Discard retake").performClick()
+                assertEquals(CaptureCommand.Cancel, commands.last())
             }
         } finally {
             onMain { overlay.close() }

@@ -193,7 +193,7 @@ class StudioWorkflowTest {
             effectSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, 0, second)))),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
-        val overlay = compose.onNode(hasContentDescription("Record with overlay") and hasAnyAncestor(hasScrollToIndexAction()))
+        val overlay = compose.onNode(hasContentDescription("Floating recording controls") and hasAnyAncestor(hasScrollToIndexAction()))
         val overlayBounds = overlay.fetchSemanticsNode().boundsInRoot
         compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
         compose.onNodeWithContentDescription("Delete selected audio").assertDoesNotExist()

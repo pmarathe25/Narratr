@@ -67,8 +67,9 @@ class RecordingService : Service() {
     override fun onCreate() {
         super.onCreate()
         scope.launch(Dispatchers.Main.immediate) {
-            controlUpdates.receiveAsFlow().combine(visibleEditor) { capture, editor -> capture to editor }
-                .collect { (capture, editor) -> renderControls(capture, editor) }
+            combine(controlUpdates.receiveAsFlow(), visibleEditor, floatingTake) { capture, editor, floating ->
+                Triple(capture, editor, floating)
+            }.collect { (capture, editor, floating) -> renderControls(capture, editor, floating) }
         }
     }
 
@@ -100,7 +101,7 @@ class RecordingService : Service() {
             val incoming = Channel<Signal>(Channel.UNLIMITED)
             commands = incoming
             overlay = RecordingOverlay(this) { command ->
-                if (command == CaptureCommand.Finish) {
+                if (command == CaptureCommand.Finish || command == CaptureCommand.Cancel && active.mode == CaptureMode.Retake) {
                     // Launch while the user's overlay window is still visible.
                     try {
                         startActivity(MainActivity.projectIntent(this, active.projectId))
@@ -355,10 +356,12 @@ class RecordingService : Service() {
         }
     }
 
-    private fun renderControls(capture: CaptureState, visibleProject: String?) {
+    private fun renderControls(capture: CaptureState, visibleProject: String?, floating: String?) {
         val active = state.value
         if (!active.isActive || capture.takeId != active.takeId) return
-        if (visibleProject == capture.projectId) overlay?.close() else runCatching { overlay?.update(capture) }
+        if (visibleProject != capture.projectId && floating == capture.takeId) {
+            runCatching { overlay?.update(capture) }
+        } else overlay?.close()
         val status = capture.phase to capture.capturedFrames / SAMPLE_RATE
         if (lastNotificationStatus != status) {
             lastNotificationStatus = status
@@ -479,6 +482,7 @@ class RecordingService : Service() {
         private const val MICROPHONE_STALL_MS = 3_000L
         private val DIRECT_EXECUTOR = Executor(Runnable::run)
         private val mutableState = MutableStateFlow(CaptureState())
+        private val floatingTake = MutableStateFlow<String?>(null)
         private val storageLock = Mutex()
         internal val visibleEditor = MutableStateFlow<String?>(null)
         val state: StateFlow<CaptureState> = mutableState.asStateFlow()
@@ -487,10 +491,12 @@ class RecordingService : Service() {
         fun start(
             context: Context, projectId: String, mode: CaptureMode = CaptureMode.Append,
             roomToneTakeId: String? = null, takeId: String = UUID.randomUUID().toString(),
+            showOverlay: Boolean = false,
         ) {
             val next = CaptureState(projectId, takeId, mode, CapturePhase.Starting, roomToneTakeId = roomToneTakeId)
             val previous = mutableState.getAndUpdate { if (it.isActive) it else next }
             if (previous.isActive) return
+            floatingTake.value = takeId.takeIf { showOverlay }
             try {
                 context.startForegroundService(Intent(context, RecordingService::class.java)
                     .setAction(ACTION_START)
@@ -498,6 +504,11 @@ class RecordingService : Service() {
             } catch (failure: RuntimeException) {
                 mutableState.compareAndSet(next, next.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure)))
             }
+        }
+
+        internal fun enableOverlay(takeId: String) {
+            val capture = state.value
+            if (capture.isActive && capture.takeId == takeId) floatingTake.value = takeId
         }
 
         fun command(context: Context, command: CaptureCommand, takeId: String? = state.value.takeId) {

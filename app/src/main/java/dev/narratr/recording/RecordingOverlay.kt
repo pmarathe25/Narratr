@@ -139,9 +139,7 @@ internal class RecordingOverlay(
         private val section = button(CaptureCommand.NewSection)
         private val pause = button(CaptureCommand.PauseResume)
         private val finish = button(CaptureCommand.Finish)
-        private val discard = button(CaptureCommand.Cancel).apply {
-            show(R.drawable.ic_delete_project, "Discard sample", CORAL)
-        }
+        private val discard = button(CaptureCommand.Cancel)
         private var latest: CaptureState? = null
         private var confirmation: Section? = null
         private val clearConfirmation = Runnable {
@@ -239,7 +237,8 @@ internal class RecordingOverlay(
             section.visibility = if (capture.mode == CaptureMode.Append && !saving) VISIBLE else GONE
             pause.visibility = if (!saving && (!timedSample || paused)) VISIBLE else GONE
             finish.visibility = if (!saving && !timedSample) VISIBLE else GONE
-            discard.visibility = if (!saving && timedSample) VISIBLE else GONE
+            discard.visibility = if (!saving && capture.mode != CaptureMode.Append) VISIBLE else GONE
+            discard.show(R.drawable.ic_delete_project, if (timedSample) "Discard sample" else "Discard retake", CORAL)
             section.show(if (marker == null) R.drawable.overlay_section else R.drawable.overlay_check, "New section",
                 if (marker == null) PAPER else CONFIRMED)
             pause.show(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause, if (paused) "Resume" else "Pause")

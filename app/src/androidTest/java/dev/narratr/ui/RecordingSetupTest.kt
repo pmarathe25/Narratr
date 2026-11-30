@@ -20,6 +20,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -85,7 +87,7 @@ class RecordingSetupTest {
         compose.setContent {
             CompositionLocalProvider(LocalContext provides denied, LocalActivity provides null, LocalActivityResultRegistryOwner provides registry) {
                 val launcher = rememberCaptureLauncher("permission-check", model)
-                Button(enabled = launcher.pending == null, onClick = { launcher.launch(CaptureMode.Append, null, "take") }) {
+                Button(enabled = launcher.pending == null, onClick = { launcher.launch(CaptureMode.Append, null, "take", false) }) {
                     Text("Begin")
                 }
             }
@@ -120,11 +122,13 @@ class RecordingSetupTest {
             model.setPromptForRoomTone(true)
             model.open(book.id)
             compose.setContent { NarratrApp(model) }
-            val overlay = compose.onNodeWithContentDescription("Record with overlay")
+            val overlay = compose.onNodeWithContentDescription("Floating recording controls")
             compose.waitUntil(15_000) { runCatching { overlay.fetchSemanticsNode() }.isSuccess }
-            overlay.performClick()
-
             val sample = compose.onNodeWithText("Record background sample")
+            overlay.assertIsOff().performClick().assertIsOn()
+            sample.assertDoesNotExist()
+            assertTrue(!RecordingService.state.value.isActive)
+            compose.onNodeWithContentDescription("Record at end").performClick()
             runBlocking {
                 withTimeout(20_000) {
                     val pause = launch(Dispatchers.Default) {
@@ -145,7 +149,7 @@ class RecordingSetupTest {
             compose.waitUntil(15_000) { runCatching { sample.assertIsEnabled() }.isSuccess }
             compose.onNodeWithText("Skip and record").assertIsEnabled()
             compose.onNodeWithText("Cancel").performClick()
-            overlay.assertIsEnabled()
+            overlay.assertIsOn().performClick().assertIsOff()
             assertTrue(runBlocking { requireNotNull(model.repository.getProject(book.id)).takes.isEmpty() })
         } finally {
             val live = RecordingService.state.value
