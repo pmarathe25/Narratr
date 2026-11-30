@@ -87,9 +87,9 @@ import kotlin.math.sqrt
 private const val PEAK_COUNT = 840
 private const val EXACT_PEAK_WINDOW = 90L * SAMPLE_RATE
 private val TakeMarkerMinWidth = 2.dp
-private val TakeLaneSpacing = 20.dp
+private val TakeLaneSpacing = 12.dp
 private val TakeLaneInset = 2.dp
-private val TakePointStem = 12.dp
+private val TakePointStem = 6.dp
 
 private fun Density.takeMarkerFrame(
     markers: List<TakeMarker>, window: WaveWindow, width: Float, tapX: Float, bottom: Float, frame: Long,
@@ -105,7 +105,10 @@ private fun Density.takeMarkerFrame(
             above in -3.dp.toPx()..6.dp.toPx() &&
                 tapX >= left && tapX < maxOf(x(region.end), left + TakeMarkerMinWidth.toPx())
         }
-    }.minByOrNull { (region) -> if (frame in region.start..region.end) 0 else 1 }?.region
+    }.minWithOrNull(compareBy<TakeMarker> { (region, lane) ->
+        val center = if (region.start == region.end) TakePointStem.toPx() else 0f
+        abs(aboveLane(lane) - center)
+    }.thenBy { (region) -> if (frame in region.start..region.end) 0 else 1 })?.region
     if (direct != null) return if (direct.start == direct.end) direct.start else frame.coerceIn(direct.start, direct.end - 1)
 
     // Keep a larger touch target for pins when the tap missed the marker drawn on every lane.

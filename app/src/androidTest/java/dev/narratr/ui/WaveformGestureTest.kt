@@ -121,9 +121,10 @@ class WaveformGestureTest {
         val window = WaveWindow(0, DEFAULT_WINDOW)
         val range = TakeRegion("range", window.frame(.25f), window.frame(.75f), "active", emptyList())
         val point = TakeRegion("point", window.frame(.5f), window.frame(.5f), CUT_TAKE_VERSION, emptyList())
-        val markers = takeMarkers(listOf(range, point))
-        assertEquals(listOf(0, 1), markers.map { it.lane })
-        assertTrue(markers[0].ink != markers[1].ink)
+        val shortRange = TakeRegion("short", point.start, point.start + 2, "active", emptyList())
+        val markers = takeMarkers(listOf(range, point, shortRange))
+        assertEquals(listOf(0, 1, 2), markers.map { it.lane })
+        assertEquals(3, markers.map { it.ink }.distinct().size)
         val sought = mutableListOf<Long>()
         compose.setContent {
             Column {
@@ -133,14 +134,17 @@ class WaveformGestureTest {
         }
         compose.onNodeWithContentDescription("Waveform,", substring = true).performTouchInput {
             val nearPoint = centerX + 4.dp.toPx()
-            down(Offset(nearPoint, height - 34.dp.toPx()))
+            down(Offset(nearPoint, height - 20.dp.toPx()))
             up()
             down(Offset(nearPoint, height - 2.dp.toPx()))
+            up()
+            down(Offset(centerX + 1.dp.toPx(), height - 26.dp.toPx()))
             up()
         }
         compose.runOnIdle {
             assertEquals(point.start, sought[0])
             assertTrue(sought[1] > point.start && sought[1] < range.end)
+            assertEquals(shortRange.end - 1, sought[2])
         }
     }
 
