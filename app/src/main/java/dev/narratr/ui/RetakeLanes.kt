@@ -41,10 +41,27 @@ import kotlin.math.roundToInt
 
 internal val TakeInk = Color(0xFFF0BC95)
 
+internal data class TakeMarker(val region: TakeRegion, val lane: Int) {
+    val ink: Color get() = if (lane == 0) TakeInk else selectionInk(lane)
+}
+
+internal fun takeMarkers(regions: List<TakeRegion>): List<TakeMarker> {
+    val laneEnds = mutableListOf<TakeRegion>()
+    return regions.sortedBy { it.start }.map { region ->
+        // Adjacent ranges can share a lane. A point at their boundary needs room for its pin.
+        val lane = laneEnds.indexOfFirst { previous ->
+            previous.end < region.start ||
+                (previous.end == region.start && previous.start < previous.end && region.start < region.end)
+        }
+        if (lane >= 0) laneEnds[lane] = region else laneEnds += region
+        TakeMarker(region, if (lane >= 0) lane else laneEnds.lastIndex)
+    }
+}
+
 internal fun TakeRegion.isVisibleIn(window: WaveWindow): Boolean =
     if (start == end) start in window.start..window.end else start < window.end && end > window.start
 
-private fun TakeRegion.timeLabel(): String = if (start == end) clock(start, true)
+private fun Selection.takeTimeLabel(): String = if (start == end) clock(start, true)
     else "${clock(start, true)}–${clock(end, true)}"
 
 private fun List<TakeVersion>.versionNames(): Map<String, String> {
@@ -74,25 +91,25 @@ private fun TakeRegion.pointLabel(): String = if (activeId == CUT_TAKE_VERSION) 
 @Composable
 internal fun TakesPanel(
     book: ProjectSnapshot,
-    hasRegions: Boolean,
-    regions: List<TakeRegion>,
+    markers: List<TakeMarker>,
+    originalRange: Selection,
     newestVersion: String?,
     selection: Selection?,
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
     onUse: (String, String) -> Unit,
-    onLeadIn: (TakeRegion) -> Unit,
-    onRecord: (TakeRegion) -> Unit,
+    onLeadIn: (String?, Long) -> Unit,
+    onRecord: (Selection, String?) -> Unit,
     onAttach: (String) -> Unit,
-    onDelete: (String) -> Unit,
+    onDelete: (String, String?) -> Unit,
 ) {
     val context = LocalContext.current
     val drafts = remember(book.takes, book.takeGroups, book.timeline.spans, book.timeline.deletedRetakes, book.undo, book.redo) {
         val placed = book.revisions.flatMap { it.spans.asSequence() }.map { it.takeId }.toMutableSet()
         book.takeGroups.forEach { group -> group.versions.forEach { placed += it.id } }
         book.takes.filter {
-            it.kind == TakeKind.RETAKE && it.finished && it.frameCount > 0 &&
+            it.kind == TakeKind.RETAKE && it.finished &&
                 it.id !in placed && it.id !in book.timeline.deletedRetakes
         }.map { it to savedRetakeRange(context, book, it.id) }
     }
@@ -105,7 +122,7 @@ internal fun TakesPanel(
     }
     val unassigned = drafts.filter { it.second == null }.map { it.first }
     var expanded by rememberSaveable(book.id) { mutableStateOf(false) }
-    if (!hasRegions && unassigned.isEmpty()) return
+    val count = markers.sumOf { it.region.versions.size }.coerceAtLeast(1) + unassigned.size
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp)
             .clickable(role = Role.Button) { expanded = !expanded }
@@ -114,45 +131,53 @@ internal fun TakesPanel(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Icon(Icons.Default.ArrowDropDown, null, Modifier.size(20.dp).rotate(if (expanded) 180f else 0f), tint = TakeInk)
-        Text("Takes", color = TakeInk, style = MaterialTheme.typography.labelLarge)
+        Text("Takes ($count)", color = TakeInk, style = MaterialTheme.typography.labelLarge)
     }
     if (!expanded) return
-    if (regions.isEmpty() && hasRegions) {
-        Text("No take at playhead", Modifier.padding(bottom = 8.dp), color = MeterMuted,
-            style = MaterialTheme.typography.labelMedium)
-    }
-    regions.forEach { region ->
-        key(region.id) {
-            PassageActions(book.id, region, model, enabled,
-                onLeadIn = { onLeadIn(region) }, onRecord = { onRecord(region) })
-            RegionVersions(book, region, newestVersion, cache, model, enabled, onUse, onDelete)
+    val passages: List<TakeMarker?> = markers.ifEmpty { listOf(null) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        passages.forEach { marker ->
+            val region = marker?.region
+            val range = region?.let { Selection(it.start, it.end) } ?: originalRange
+            val ink = marker?.ink ?: TakeInk
+            key(region?.id) {
+                Column {
+                    PassageActions(book.id, region, range, ink, model, enabled,
+                        onLeadIn = { onLeadIn(region?.id, range.start) }, onRecord = { onRecord(range, region?.id) })
+                    RegionVersions(book, region, range, ink, newestVersion, cache, model, enabled, onUse,
+                        onDelete = { onDelete(it, region?.id) })
+                }
+            }
         }
     }
-    SavedTakeShelf(book, unassigned, selection, model, enabled, onAttach, onDelete)
+    SavedTakeShelf(book, unassigned, selection, model, enabled, onAttach, onDelete = { onDelete(it, null) })
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun PassageActions(
     projectId: String,
-    region: TakeRegion,
+    region: TakeRegion?,
+    range: Selection,
+    ink: Color,
     model: StudioModel,
     enabled: Boolean,
     onLeadIn: () -> Unit,
     onRecord: () -> Unit,
 ) {
     val listening = model.listening.collectAsStateWithLifecycle()
-    val playingLeadIn by remember(projectId, region.id, listening) {
+    val playingLeadIn by remember(projectId, region?.id, listening) {
         derivedStateOf {
-            listening.value?.let { it.projectId == projectId && it.takePreview == TakePreview.LeadIn(region.id) } == true
+            listening.value?.let { it.projectId == projectId && it.takePreview == TakePreview.LeadIn(region?.id) } == true
         }
     }
     Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val time = if (region.start == region.end) "${region.pointLabel()} · ${region.timeLabel()}" else region.timeLabel()
-        Text(time, color = MeterMuted, style = MaterialTheme.typography.labelMedium)
+        val time = if (region != null && range.length == 0L) "${region.pointLabel()} · ${range.takeTimeLabel()}"
+            else range.takeTimeLabel()
+        Text(time, color = ink, style = MaterialTheme.typography.labelMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
             itemVerticalAlignment = Alignment.CenterVertically) {
-            if (region.start > 0) {
+            if (range.start > 0) {
                 TooltipBox(
                     positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
                     tooltip = { PlainTooltip { Text(if (playingLeadIn) "Stop lead-in playback" else "Play audio before the take") } },
@@ -165,7 +190,7 @@ private fun PassageActions(
                     )
                 }
             }
-            RecordTransportButton(RecordTarget.Passage, enabled, onRecord,
+            RecordTransportButton(RecordTarget.Passage, enabled && (region != null || range.length > 0L), onRecord,
                 Modifier.clip(CircleShape).background(PanelRaised))
         }
     }
@@ -175,7 +200,9 @@ private fun PassageActions(
 @Composable
 private fun RegionVersions(
     book: ProjectSnapshot,
-    region: TakeRegion,
+    region: TakeRegion?,
+    range: Selection,
+    ink: Color,
     newestVersion: String?,
     cache: WaveformCache,
     model: StudioModel,
@@ -183,38 +210,45 @@ private fun RegionVersions(
     onUse: (String, String) -> Unit,
     onDelete: (String) -> Unit,
 ) {
-    val allVersions = book.takeGroups.first { it.id == region.id }.versions
+    val regionId = region?.id
+    val versions = region?.versions ?: OriginalVersion
+    val allVersions = book.takeGroups.firstOrNull { it.id == regionId }?.versions ?: versions
     val names = remember(allVersions) { allVersions.versionNames() }
     var editingVersion by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingVersion by rememberSaveable { mutableStateOf<String?>(null) }
     val listening = model.listening.collectAsStateWithLifecycle()
-    val playingVersion by remember(region.id, listening) {
+    val playingVersion by remember(book.id, regionId, listening) {
         derivedStateOf(structuralEqualityPolicy()) {
-            (listening.value?.takePreview as? TakePreview.Version)?.takeIf { it.regionId == region.id }?.versionId
+            (listening.value?.takeIf { it.projectId == book.id }?.takePreview as? TakePreview.Version)
+                ?.takeIf { it.regionId == regionId }?.versionId
         }
     }
-    DisposableEffect(region.id) {
+    DisposableEffect(book.id, regionId, range.takeIf { region == null }) {
         onDispose {
-            if (model.listening.value?.takePreview?.regionId == region.id) model.stopPlayback()
+            val preview = model.listening.value?.takeIf { it.projectId == book.id }?.takePreview
+            if (preview != null && preview.regionId == regionId) model.stopPlayback()
         }
     }
     val lane: @Composable (Int, TakeVersion, Boolean) -> Unit = { index, version, stackActions ->
         val original = version.id == ORIGINAL_TAKE_VERSION
         val label = names.getValue(version.id)
-        val active = region.activeId == version.id
+        val active = (region?.activeId ?: ORIGINAL_TAKE_VERSION) == version.id
         val partial = !original && book.takes.firstOrNull { it.id == version.id }?.interrupted == true
-        val deletable = !original && version.id != CUT_TAKE_VERSION
-        val takePreview = TakePreview.Version(region.id, version.id)
+        val deletable = !original
+        val takePreview = TakePreview.Version(regionId, version.id)
         val playing = playingVersion == version.id
-        val proposal = remember(book, region.id, version.id) { book.previewTake(region.id, version.id) }
+        val proposal = remember(book, regionId, range, version.id) {
+            if (regionId == null) dev.narratr.data.TakePreview(book, range.start, range.end)
+            else book.previewTake(regionId, version.id)
+        }
         val audible = proposal.end > proposal.start
         val ready = enabled && (original || !audible || version.levelMatched)
         LaunchedEffect(version.id, version.levelMatched) {
-            if (!original && audible && !version.levelMatched) {
+            if (regionId != null && !original && audible && !version.levelMatched) {
                 val take = book.takes.firstOrNull { it.id == version.id } ?: return@LaunchedEffect
-                val base = book.previewTake(region.id, ORIGINAL_TAKE_VERSION)
+                val base = book.previewTake(regionId, ORIGINAL_TAKE_VERSION)
                 val gain = matchedGain(model, base.book, Selection(base.start, base.end), take)
-                val current = model.repository.getProject(book.id)?.takeRegions()?.find { it.id == region.id }
+                val current = model.repository.getProject(book.id)?.takeRegions()?.find { it.id == regionId }
                 if (current?.versions?.any { it.id == version.id && !it.levelMatched } == true) {
                     runCatching { model.repository.keepRetake(book.id, current.start, current.end, version.id, gain) }
                         .onFailure { if (it is CancellationException) throw it else model.report(it.message) }
@@ -233,28 +267,29 @@ private fun RegionVersions(
             Row(auditionWidth.then(auditionAction).semantics { if (active) stateDescription = "Active" }
                 .heightIn(min = 55.dp).padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                if (audible) Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume, tint = TakeInk,
+                if (audible) Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume, tint = ink,
                     modifier = Modifier.size(13.dp))
                 else Box(Modifier.width(13.dp), contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(7.dp).rotate(45f).background(TakeInk))
+                    Box(Modifier.size(7.dp).rotate(45f).background(ink))
                 }
                 Column {
-                    Text(label, color = if (active) TakeInk else Color.White, style = MaterialTheme.typography.labelLarge)
+                    Text(label, color = if (active) ink else Color.White, style = MaterialTheme.typography.labelLarge)
                     Text(if (partial) "Interrupted" else clock(proposal.end - proposal.start, true),
                         color = if (partial) MeterLive else MeterMuted, style = MaterialTheme.typography.labelSmall)
                 }
                 if (audible) LaneWaveform(proposal.book, proposal.start, proposal.end, cache,
-                    if (active || playing) TakeInk else MeterMuted, Modifier.weight(1f).height(28.dp))
+                    if (active || playing) ink else MeterMuted, Modifier.weight(1f).height(28.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (active) {
                     Row(Modifier.widthIn(min = 58.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)) {
-                        Glyph(R.drawable.overlay_check, tint = TakeInk, modifier = Modifier.size(12.dp))
-                        Text("Active", color = TakeInk, style = MaterialTheme.typography.labelSmall)
+                        Glyph(R.drawable.overlay_check, tint = ink, modifier = Modifier.size(12.dp))
+                        Text("Active", color = ink, style = MaterialTheme.typography.labelSmall)
                     }
-                } else TextButton(enabled = ready, modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
-                    onClick = { onUse(region.id, version.id) }) { Text("Use", color = if (ready) TakeInk else MeterMuted) }
+                } else if (regionId != null) TextButton(enabled = ready,
+                    modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
+                    onClick = { onUse(regionId, version.id) }) { Text("Use", color = if (ready) ink else MeterMuted) }
                 if (deletable && version.spans.isNotEmpty()) {
                     TakeActionIcon(R.drawable.ic_crossfade, "Crossfade for $label", ready) {
                         model.stopPlayback()
@@ -266,41 +301,43 @@ private fun RegionVersions(
                 }
             }
         }
-        if (index < region.versions.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 9.dp),
+        if (index < versions.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 9.dp),
             color = Color.White.copy(alpha = .09f))
     }
     val panel = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = .035f))
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val stackActions = maxWidth < 300.dp
-        if (region.versions.size <= 4) {
+        if (versions.size <= 4) {
             Column(panel) {
-                region.versions.forEachIndexed { index, version -> key(version.id) { lane(index, version, stackActions) } }
+                versions.forEachIndexed { index, version -> key(version.id) { lane(index, version, stackActions) } }
             }
         } else {
-            val initial = region.versions.indexOfFirst { it.id == newestVersion }.takeIf { it >= 0 }
-                ?: region.versions.indexOfFirst { it.id == region.activeId }.coerceAtLeast(0)
+            val initial = versions.indexOfFirst { it.id == newestVersion }.takeIf { it >= 0 }
+                ?: versions.indexOfFirst { it.id == region?.activeId }.coerceAtLeast(0)
             val list = rememberLazyListState(initialFirstVisibleItemIndex = initial)
             LaunchedEffect(newestVersion) {
-                val index = region.versions.indexOfFirst { it.id == newestVersion }
+                val index = versions.indexOfFirst { it.id == newestVersion }
                 if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
             }
             LazyColumn(panel.heightIn(max = 250.dp), state = list) {
-                itemsIndexed(region.versions, key = { _, version -> version.id }) { index, version ->
+                itemsIndexed(versions, key = { _, version -> version.id }) { index, version ->
                     lane(index, version, stackActions)
                 }
             }
         }
     }
-    region.versions.find { it.id == editingVersion }?.let { version ->
+    region?.versions?.find { it.id == editingVersion }?.let { version ->
         TakeJoinSettings(book, region, version, names.getValue(version.id), cache, model,
             onClose = { model.stopPlayback(); editingVersion = null })
     }
-    region.versions.find { it.id == deletingVersion }?.let { version ->
+    region?.versions?.find { it.id == deletingVersion }?.let { version ->
         DeleteTakeDialog(names.getValue(version.id), active = version.id == region.activeId,
             onDismiss = { deletingVersion = null },
             onDelete = { deletingVersion = null; onDelete(version.id) })
     }
 }
+
+private val OriginalVersion = listOf(TakeVersion(ORIGINAL_TAKE_VERSION, emptyList()))
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

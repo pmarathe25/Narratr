@@ -278,9 +278,9 @@ class ProjectRepository internal constructor(
         project.withEdit(project.previewTake(regionId, versionId).book.timeline)
     }
 
-    suspend fun deleteRetake(id: String, takeId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
+    suspend fun deleteRetake(id: String, takeId: String, regionId: String? = null): ProjectSnapshot = mutate(id, backup = true) { project ->
         project.requireIdleRecording()
-        project.removeRetake(takeId)
+        project.removeRetake(takeId, regionId)
     }
 
     suspend fun setTakeFade(id: String, regionId: String, versionId: String, fadeFrames: Long): ProjectSnapshot =
@@ -716,6 +716,9 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
     for (state in snapshot.revisions) {
         require(state.deletedRetakes.all { takeById[it]?.let { take -> take.kind == TakeKind.RETAKE && take.finished } == true }) {
             "Invalid deleted take"
+        }
+        require(state.deletedCutGroups.all { id -> groups[id]?.versions?.any { it.id == CUT_TAKE_VERSION } == true }) {
+            "Invalid deleted cut"
         }
         for (span in state.spans) {
             val take = takeById[span.takeId]

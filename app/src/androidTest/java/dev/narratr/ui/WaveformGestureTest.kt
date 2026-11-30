@@ -57,7 +57,7 @@ class WaveformGestureTest {
             Column {
                 Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, maxOf(duration, DEFAULT_WINDOW)),
                     duration, 0L, null, emptyList(), false, null, { sought += it }, {}, null,
-                    takeRegions = points)
+                    takeMarkers = takeMarkers(points))
             }
         }
         compose.onNodeWithContentDescription("Waveform").performTouchInput {
@@ -98,7 +98,7 @@ class WaveformGestureTest {
         compose.setContent {
             Column {
                 Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, window, window.end,
-                    0, null, emptyList(), false, null, { sought += it }, {}, null, takeRegions = listOf(take))
+                    0, null, emptyList(), false, null, { sought += it }, {}, null, takeMarkers = takeMarkers(listOf(take)))
             }
         }
         val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
@@ -112,6 +112,35 @@ class WaveformGestureTest {
         compose.runOnIdle {
             assertEquals(start, sought[0])
             assertTrue(sought[1] > take.end)
+        }
+    }
+
+    @Test fun overlappingTakeMarkersUseSeparateLanesAndHitTheirOwnSpots() {
+        val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
+        val book = ProjectSnapshot("overlap", "Overlapping takes")
+        val window = WaveWindow(0, DEFAULT_WINDOW)
+        val range = TakeRegion("range", window.frame(.25f), window.frame(.75f), "active", emptyList())
+        val point = TakeRegion("point", window.frame(.5f), window.frame(.5f), CUT_TAKE_VERSION, emptyList())
+        val markers = takeMarkers(listOf(range, point))
+        assertEquals(listOf(0, 1), markers.map { it.lane })
+        assertTrue(markers[0].ink != markers[1].ink)
+        val sought = mutableListOf<Long>()
+        compose.setContent {
+            Column {
+                Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, window, window.end,
+                    0, null, emptyList(), false, null, { sought += it }, {}, null, takeMarkers = markers)
+            }
+        }
+        compose.onNodeWithContentDescription("Waveform,", substring = true).performTouchInput {
+            val nearPoint = centerX + 4.dp.toPx()
+            down(Offset(nearPoint, height - 34.dp.toPx()))
+            up()
+            down(Offset(nearPoint, height - 2.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(point.start, sought[0])
+            assertTrue(sought[1] > point.start && sought[1] < range.end)
         }
     }
 

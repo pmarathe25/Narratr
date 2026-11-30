@@ -251,10 +251,10 @@ internal data class PlaybackStatus(
 )
 
 internal sealed interface TakePreview {
-    val regionId: String
+    val regionId: String?
 
-    data class LeadIn(override val regionId: String) : TakePreview
-    data class Version(override val regionId: String, val versionId: String) : TakePreview
+    data class LeadIn(override val regionId: String?) : TakePreview
+    data class Version(override val regionId: String?, val versionId: String) : TakePreview
     data class Join(override val regionId: String, val versionId: String, val first: Boolean) : TakePreview
 }
 internal data class ExportStatus(

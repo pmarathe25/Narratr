@@ -115,7 +115,7 @@ class RetakeRecoveryTest {
             compose.onAllNodes(hasContentDescription("Cut selected audio")).assertCountEquals(1)
             compose.onNodeWithContentDescription("Cut selected audio").assertIsDisplayed().assertIsEnabled().performClick()
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
-            val takes = compose.onNodeWithText("Takes")
+            val takes = compose.onNodeWithText("Takes (2)")
             val restore = compose.onNodeWithContentDescription("Use Original")
             takes.performScrollTo()
             restore.assertDoesNotExist()
@@ -134,6 +134,14 @@ class RetakeRecoveryTest {
             assertEquals(listOf(take.id), snapshot().timeline.spans.map { it.takeId }.distinct())
             useVersion("No audio")
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
+            compose.onNodeWithContentDescription("Delete No audio").performScrollTo().performClick()
+            compose.onNodeWithText("Delete and restore original").assertIsDisplayed().performClick()
+            compose.waitUntil(15_000) { snapshot().takeRegions().isEmpty() }
+            assertEquals(frames, snapshot().durationFrames)
+            compose.onNodeWithText("Takes (1)").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithContentDescription("Play Original").performScrollTo().assertIsEnabled()
+            compose.onNodeWithContentDescription("Record another take").assertIsEnabled()
+            compose.onNodeWithContentDescription("Delete No audio").assertDoesNotExist()
             assertEquals(listOf(take), snapshot().takes)
             assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
         } finally {
@@ -185,7 +193,7 @@ class RetakeRecoveryTest {
             val preview = compose.onNodeWithContentDescription("Play Take 2")
             val another = compose.onNodeWithContentDescription("Record another take")
             val leadIn = compose.onNodeWithContentDescription("Play lead-in")
-            val takes = compose.onNodeWithText("Takes")
+            val takes = compose.onNodeWithText("Takes (2)")
             val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
             try {
                 compose.waitUntil(30_000) { runCatching { wave.fetchSemanticsNode() }.isSuccess }
@@ -198,7 +206,7 @@ class RetakeRecoveryTest {
             val (_, _, initialOverlay) = transportBounds("Play", "Record at end", "Floating recording controls")
             val waveBefore = wave.fetchSemanticsNode().boundsInRoot
             assertEquals(waveBefore.right, initialOverlay.right, 1f)
-            val takesBefore = takes.fetchSemanticsNode().boundsInRoot
+            val takesBefore = compose.onNodeWithText("Takes (1)").fetchSemanticsNode().boundsInRoot
             wave.performTouchInput {
                 down(Offset(width * .375f, height - 4.dp.toPx()))
                 up()

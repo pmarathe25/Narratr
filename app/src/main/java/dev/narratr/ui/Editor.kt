@@ -90,7 +90,6 @@ import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.data.SourcePosition
-import dev.narratr.data.TakeRegion
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.intervals
 import dev.narratr.data.effectRack
@@ -147,9 +146,11 @@ internal fun Editor(
     }.value
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
-    val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements, book.timeline.deletedRetakes) {
+    val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements,
+        book.timeline.deletedRetakes, book.timeline.deletedCutGroups) {
         book.takeRegions()
     }
+    val markers = remember(regions) { takeMarkers(regions) }
     var tool by rememberSaveable { mutableStateOf<Tool?>(null) }
     var sectionToEdit by remember { mutableStateOf<Section?>(null) }
     var scopeToDelete by remember { mutableStateOf<EffectScope?>(null) }
@@ -166,9 +167,9 @@ internal fun Editor(
     val inspecting = live != null && !following
     val position = (if (live != null && following) total else playing?.frame ?: cursor ?: timeline.listeningFrame)
         .coerceIn(0L, total)
-    val takesAtPlayhead = remember(regions, position, total, live) {
+    val takesAtPlayhead = remember(markers, position, total, live) {
         if (live != null) emptyList()
-        else regions.filter { region ->
+        else markers.filter { (region) ->
             position in region.start until region.end ||
                 (position == region.end && (region.start == region.end || position == total))
         }
@@ -208,6 +209,12 @@ internal fun Editor(
     val passageRange = remember(selectedPassage, layout) { selectedPassage?.let(layout::selectionFor) }
     val selectedRange = (draftRange ?: passageRange).takeIf { tab == ScopeTab.Selection }
     val effectsRange = selectedRange ?: targetRange
+    val originalTakeRange = if (takesAtPlayhead.isEmpty()) {
+        val gapStart = regions.asSequence().filter { it.end <= position }.maxOfOrNull { it.end } ?: 0L
+        val gapEnd = regions.firstOrNull { it.start > position }?.start ?: bookDuration
+        val scope = effectsRange.takeIf { position in it.start..it.end } ?: Selection(0L, bookDuration)
+        Selection(maxOf(gapStart, scope.start), minOf(gapEnd, scope.end))
+    } else effectsRange
     fun clearSelection() {
         draftRange = null
         if (selectedPassage !in markerNumbers) selectedPassage = null
@@ -415,13 +422,13 @@ internal fun Editor(
         }
     }
 
-    fun toggleLeadIn(region: TakeRegion) {
-        val preview = TakePreview.LeadIn(region.id)
+    fun toggleLeadIn(regionId: String?, takeStart: Long) {
+        val preview = TakePreview.LeadIn(regionId)
         if (model.listening.value?.takeIf { it.projectId == id }?.takePreview == preview) model.stopPlayback()
         else {
             cursor = position
-            val from = (region.start - 3L * SAMPLE_RATE).coerceAtLeast(0)
-            model.play(book, from, region.start, cleaned = true, preview = true, takePreview = preview)
+            val from = (takeStart - 3L * SAMPLE_RATE).coerceAtLeast(0)
+            model.play(book, from, takeStart, cleaned = true, preview = true, takePreview = preview)
         }
     }
 
@@ -587,15 +594,17 @@ internal fun Editor(
                                     openSavedSelection(scope, range, reveal = true)
                                 }
                             },
-                            takeRegions = if (live == null) regions else emptyList(),
-                            currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.id })
+                            takeMarkers = if (live == null) markers else emptyList(),
+                            currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.region.id })
                         if (live == null) {
-                            TakesPanel(book, regions.isNotEmpty(), takesAtPlayhead, newestVersion, selectedRange,
+                            TakesPanel(book, takesAtPlayhead, originalTakeRange, newestVersion, selectedRange,
                                 cache, model, canEdit && !registeringTake,
                                 onUse = ::useTake, onLeadIn = ::toggleLeadIn,
-                                onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
+                                onRecord = ::recordVersion,
                                 onAttach = { recordedVersion = it },
-                                onDelete = { versionId -> updateEffect { model.repository.deleteRetake(id, versionId) } })
+                                onDelete = { versionId, regionId ->
+                                    updateEffect { model.repository.deleteRetake(id, versionId, regionId) }
+                                })
                         }
                         if (inspecting) TextButton(onClick = { following = true; cursor = null }) { Text("Back to live", color = MeterInk) }
                     }

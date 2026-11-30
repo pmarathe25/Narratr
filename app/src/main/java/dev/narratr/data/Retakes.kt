@@ -52,32 +52,41 @@ private fun TakeGroup.locate(state: TimelineState, layout: TimelineLayout): Take
     return null
 }
 
+private fun TimelineState.isTakeDeleted(groupId: String, versionId: String): Boolean =
+    versionId in deletedRetakes || (versionId == CUT_TAKE_VERSION && groupId in deletedCutGroups)
+
 fun ProjectSnapshot.takeRegions(): List<TakeRegion> {
     if (takeGroups.isEmpty()) return emptyList()
     val layout = TimelineLayout(timeline.spans)
     return takeGroups.filter { it.versions.size > 1 }.mapNotNull { group ->
-        val versions = group.versions.filterNot { it.id in timeline.deletedRetakes }
+        val versions = group.versions.filterNot { timeline.isTakeDeleted(group.id, it.id) }
         if (versions.size < 2) return@mapNotNull null
-        group.locate(timeline, layout)?.takeUnless { it.versionId in timeline.deletedRetakes }
+        group.locate(timeline, layout)?.takeUnless { timeline.isTakeDeleted(group.id, it.versionId) }
             ?.let { TakeRegion(group.id, it.start, it.end, it.versionId, versions) }
     }.sortedWith(compareBy({ it.start }, { timeline.takePlacements[it.id]?.pointOrder ?: 0 }))
 }
 
-internal fun ProjectSnapshot.removeRetake(takeId: String): ProjectSnapshot {
-    if (takeId in timeline.deletedRetakes) return this
-    require(takes.any { it.id == takeId && it.kind == TakeKind.RETAKE && it.finished }) {
+internal fun ProjectSnapshot.removeRetake(takeId: String, regionId: String? = null): ProjectSnapshot {
+    val group = takeGroups.firstOrNull { group ->
+        (regionId == null || group.id == regionId) && group.versions.any { it.id == takeId }
+    }
+    if (takeId == CUT_TAKE_VERSION) {
+        require(regionId != null && group != null) { "Choose the take region to edit" }
+    } else require(takes.any { it.id == takeId && it.kind == TakeKind.RETAKE && it.finished }) {
         "Only finished takes can be deleted"
     }
-    val activeGroup = takeGroups.firstOrNull { group -> group.versions.any { it.id == takeId } }
-        ?.takeIf { it.locate(timeline, TimelineLayout(timeline.spans))?.versionId == takeId }
+    require(regionId == null || group != null) { "This take is no longer in the region" }
+    if (takeId in timeline.deletedRetakes || (group != null && timeline.isTakeDeleted(group.id, takeId))) return this
+    val activeGroup = group?.takeIf { it.locate(timeline, TimelineLayout(timeline.spans))?.versionId == takeId }
     val updated = activeGroup?.let { previewTake(it.id, ORIGINAL_TAKE_VERSION).book.timeline } ?: timeline
-    return withEdit(updated.copy(deletedRetakes = updated.deletedRetakes + takeId))
+    return withEdit(if (takeId == CUT_TAKE_VERSION) updated.copy(deletedCutGroups = updated.deletedCutGroups + requireNotNull(regionId))
+        else updated.copy(deletedRetakes = updated.deletedRetakes + takeId))
 }
 
 internal fun ProjectSnapshot.withTakeGroups(groups: List<TakeGroup>, pending: Map<String, String>, state: TimelineState = timeline): ProjectSnapshot {
     val ids = groups.mapTo(mutableSetOf()) { it.id }
-    fun retain(t: TimelineState) = if (t.takePlacements.keys.all { it in ids }) t
-        else t.copy(takePlacements = t.takePlacements.filterKeys { it in ids })
+    fun retain(t: TimelineState) = t.copy(takePlacements = t.takePlacements.filterKeys { it in ids },
+        deletedCutGroups = t.deletedCutGroups.intersect(ids))
     return if (takeGroups.all { it.id in ids }) copy(takeGroups = groups, pendingRetakes = pending, timeline = state)
         else copy(takeGroups = groups, pendingRetakes = pending, timeline = retain(state), undo = undo.map(::retain), redo = redo.map(::retain))
 }
@@ -123,7 +132,8 @@ internal fun ProjectSnapshot.cutTake(start: Long, end: Long, newGroupId: String)
             group.copy(versions = group.versions + TakeVersion(CUT_TAKE_VERSION, emptyList(), levelMatched = true)) else group
     }
     val stored = prepared.copy(takeGroups = groups, pendingRetakes = prepared.pendingRetakes - newGroupId)
-    return stored.withEdit(stored.previewTake(groupId, CUT_TAKE_VERSION).book.timeline)
+    val available = stored.copy(timeline = stored.timeline.copy(deletedCutGroups = stored.timeline.deletedCutGroups - groupId))
+    return stored.withEdit(available.previewTake(groupId, CUT_TAKE_VERSION).book.timeline)
 }
 
 internal fun ProjectSnapshot.keepVersion(takeId: String, groupId: String, gainDb: Double, fadeFrames: Long,
@@ -150,7 +160,7 @@ internal fun TakeVersion.withEdgeFades(frames: Long): TakeVersion {
 }
 
 internal fun ProjectSnapshot.changeTakeFade(regionId: String, versionId: String, frames: Long): ProjectSnapshot {
-    require(versionId != ORIGINAL_TAKE_VERSION && versionId !in timeline.deletedRetakes && frames >= 0)
+    require(versionId != ORIGINAL_TAKE_VERSION && !timeline.isTakeDeleted(regionId, versionId) && frames >= 0)
     val group = takeGroups.first { it.id == regionId }
     require(group.versions.any { it.id == versionId && it.spans.isNotEmpty() })
     val groups = takeGroups.map { item ->
@@ -172,14 +182,14 @@ fun ProjectSnapshot.previewTake(regionId: String, versionId: String): TakePrevie
 }
 
 internal fun ProjectSnapshot.assembleTake(regionId: String, versionId: String, refresh: Boolean): TakePreview {
-    require(versionId !in timeline.deletedRetakes) { "This take was deleted" }
+    require(!timeline.isTakeDeleted(regionId, versionId)) { "This take was deleted" }
     val preview = swapTake(regionId, versionId, refresh)
-    if (preview.book.timeline.deletedRetakes.isEmpty() || preview.book === this) return preview
+    if (preview.book === this || (timeline.deletedRetakes.isEmpty() && timeline.deletedCutGroups.isEmpty())) return preview
     var book = preview.book
     // Switching an outer passage can restore a saved placement of a nested take.
     while (true) {
         val deleted = book.timeline.takePlacements.entries
-            .firstOrNull { it.value.versionId in book.timeline.deletedRetakes } ?: break
+            .firstOrNull { (id, placement) -> book.timeline.isTakeDeleted(id, placement.versionId) } ?: break
         book = book.swapTake(deleted.key, ORIGINAL_TAKE_VERSION, refresh = false).book
     }
     if (book === preview.book) return preview

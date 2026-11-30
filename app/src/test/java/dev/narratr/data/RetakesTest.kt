@@ -127,7 +127,27 @@ class RetakesTest {
         val deleted = stored.previewTake("group", blank.id).book.removeRetake(blank.id)
         assertEquals(original.spans, deleted.timeline.spans)
         assertEquals(listOf(ORIGINAL_TAKE_VERSION, CUT_TAKE_VERSION), deleted.takeRegions().single().versions.map { it.id })
-        validateSnapshot(deleted)
+        val originalOnly = deleted.removeRetake(CUT_TAKE_VERSION, "group")
+        assertEquals(deleted.timeline.spans, originalOnly.timeline.spans)
+        assertTrue(originalOnly.takeRegions().isEmpty())
+        validateSnapshot(originalOnly)
+    }
+
+    @Test fun deletingOneCutAtASharedPointLeavesTheOtherAndCanBeUndoneOrCutAgain() {
+        val skipped = book.cut(0, 200, "left").cut(0, 200, "right")
+        val deleted = skipped.removeRetake(CUT_TAKE_VERSION, "left")
+        val reopened = Json.decodeFromString<ProjectSnapshot>(Json.encodeToString(deleted))
+        validateSnapshot(reopened)
+        assertEquals(original.spans.take(1), reopened.timeline.spans)
+        assertEquals("right", reopened.takeRegions().single().id)
+        assertTrue(runCatching { reopened.previewTake("left", CUT_TAKE_VERSION) }.isFailure)
+        assertEquals(reopened, reopened.removeRetake(CUT_TAKE_VERSION, "left"))
+        assertEquals(skipped.timeline, reopened.undo.last())
+
+        val recut = reopened.cut(0, 200, "recut")
+        assertEquals(0L, recut.durationFrames)
+        assertEquals(listOf("left", "right"), recut.takeRegions().map { it.id })
+        assertEquals(reopened.timeline, recut.undo.last())
     }
 
     @Test fun passageEffectsMapAcrossASkipOntoAnotherRecordingAndReturnToTheirOriginalSource() {

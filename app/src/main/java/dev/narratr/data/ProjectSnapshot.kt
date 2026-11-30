@@ -138,6 +138,7 @@ data class TimelineState(
     val takePlacements: Map<String, TakePlacement> = emptyMap(),
     // The recordings and version definitions remain available to undo and to other passages that use their audio.
     val deletedRetakes: Set<String> = emptySet(),
+    val deletedCutGroups: Set<String> = emptySet(),
 ) {
     init {
         require(normalizationLufs == null || normalizationLufs in -24.0..-14.0) { "Invalid normalization target" }

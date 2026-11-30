@@ -57,6 +57,7 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
@@ -71,7 +72,6 @@ import dev.narratr.data.TimelineLayout
 import dev.narratr.data.TimelineJoin
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.SourceTake
-import dev.narratr.data.TakeRegion
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
 import kotlinx.coroutines.CancellationException
@@ -87,6 +87,36 @@ import kotlin.math.sqrt
 private const val PEAK_COUNT = 840
 private const val EXACT_PEAK_WINDOW = 90L * SAMPLE_RATE
 private val TakeMarkerMinWidth = 2.dp
+private val TakeLaneSpacing = 20.dp
+private val TakeLaneInset = 2.dp
+private val TakePointStem = 12.dp
+
+private fun Density.takeMarkerFrame(
+    markers: List<TakeMarker>, window: WaveWindow, width: Float, tapX: Float, bottom: Float, frame: Long,
+): Long? {
+    fun x(at: Long) = ((at - window.start).toDouble() / window.length * width).toFloat()
+    fun aboveLane(lane: Int) = bottom - (TakeLaneInset + TakeLaneSpacing * lane).toPx()
+    val direct = markers.asSequence().filter { (region, lane) ->
+        val above = aboveLane(lane)
+        val left = x(maxOf(region.start, window.start))
+        if (region.start == region.end) {
+            abs(tapX - left) <= 8.dp.toPx() && above in -3.dp.toPx()..(TakePointStem + 6.dp).toPx()
+        } else {
+            above in -3.dp.toPx()..6.dp.toPx() &&
+                tapX >= left && tapX < maxOf(x(region.end), left + TakeMarkerMinWidth.toPx())
+        }
+    }.minByOrNull { (region) -> if (frame in region.start..region.end) 0 else 1 }?.region
+    if (direct != null) return if (direct.start == direct.end) direct.start else frame.coerceIn(direct.start, direct.end - 1)
+
+    // Keep a larger touch target for pins when the tap missed the marker drawn on every lane.
+    val target = minOf(48.dp.toPx(), width)
+    return markers.asSequence().filter { (region, lane) ->
+        val edge = (x(region.start) - target / 2f).coerceIn(0f, width - target)
+        region.start == region.end && tapX in edge..(edge + target) && aboveLane(lane) in -10.dp.toPx()..46.dp.toPx()
+    }.minByOrNull { (region, lane) ->
+        abs(tapX - x(region.start)) + abs(aboveLane(lane) - TakePointStem.toPx())
+    }?.region?.start
+}
 
 internal class WaveformCache(private val renderer: AudioRenderer) {
     private val windows = object : LinkedHashMap<WindowKey, FloatArray>(16, 0.75f, true) {
@@ -174,7 +204,7 @@ internal fun Waveform(
     onSelect: ((Selection) -> Unit)?,
     onSelectionFinished: (Selection) -> Unit = {},
     onSavedSelection: (Int) -> Unit = {},
-    takeRegions: List<TakeRegion> = emptyList(),
+    takeMarkers: List<TakeMarker> = emptyList(),
     currentTakeIds: Set<String> = emptySet(),
 ) {
     val (start, length) = window
@@ -217,9 +247,10 @@ internal fun Waveform(
     val currentSelection = rememberUpdatedState(selection)
     val currentWindow by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
-    val visibleRegions = remember(takeRegions, window) { takeRegions.filter { it.isVisibleIn(window) } }
-    val takeStarts = remember(visibleRegions, start) { visibleRegions.map { maxOf(it.start, start) }.distinct() }
-    val hitRegions by rememberUpdatedState(visibleRegions)
+    val visibleMarkers = remember(takeMarkers, window) { takeMarkers.filter { it.region.isVisibleIn(window) } }
+    val takeStarts = remember(visibleMarkers, start) { visibleMarkers.map { maxOf(it.region.start, start) }.distinct() }
+    val hitMarkers by rememberUpdatedState(visibleMarkers)
+    val extraLanes = remember(takeMarkers) { ((takeMarkers.maxOfOrNull { it.lane } ?: 0) - 3).coerceAtLeast(0) }
     val seek by rememberUpdatedState(onSeek)
     val transform by rememberUpdatedState(onWindow)
     val layout = remember(book.timeline.spans) { TimelineLayout(book.timeline.spans) }
@@ -231,9 +262,10 @@ internal fun Waveform(
         book.timeline.selectionEffectBands(layout)
     }
     val visibleBands = remember(bands, window) { bands.filter { it.start < window.end && it.end > window.start } }
-    val emptyEdit = total == 0L && capture == null && visibleRegions.isNotEmpty()
+    val emptyEdit = total == 0L && capture == null && visibleMarkers.isNotEmpty()
     TimeRuler(window, total, selection, onSelect, onSelectionFinished, onSavedSelection, visibleBands, emptyEdit)
-    Box(Modifier.fillMaxWidth().height(124.dp).clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
+    Box(Modifier.fillMaxWidth().height(124.dp + TakeLaneSpacing * extraLanes)
+        .clip(RoundedCornerShape(5.dp)).background(MeterInk.copy(alpha = .045f))) {
         Box(
             Modifier.fillMaxSize()
                 .semantics {
@@ -266,7 +298,7 @@ internal fun Waveform(
                 .pointerInput(book.id, capture?.takeId) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        if (duration == 0L && hitRegions.isEmpty()) return@awaitEachGesture
+                        if (duration == 0L && hitMarkers.isEmpty()) return@awaitEachGesture
                         val initial = currentWindow
                         var view = initial
                         var dragging = false
@@ -306,27 +338,9 @@ internal fun Waveform(
                                         }
                                     } else {
                                         val frame = initial.frame(finger.position.x / width).coerceAtMost(duration)
-                                        val bottom = size.height - down.position.y
-                                        val points = if (bottom <= 48.dp.toPx()) {
-                                            val target = minOf(48.dp.toPx(), width)
-                                            hitRegions.filter { it.start == it.end }.mapNotNull { region ->
-                                                val at = ((region.start - initial.start).toDouble() / initial.length * width).toFloat()
-                                                val edge = (at - target / 2f).coerceIn(0f, width - target)
-                                                if (finger.position.x in edge..(edge + target)) region to abs(finger.position.x - at) else null
-                                            }
-                                        } else emptyList()
-                                        val point = points.minByOrNull { it.second }?.first
-                                        if (point != null) seek(point.start)
-                                        else if (duration != 0L) {
-                                            val marker = if (bottom <= 8.dp.toPx() && hitRegions.none { frame in it.start until it.end }) {
-                                                hitRegions.asSequence().filter { region ->
-                                                    if (region.start == region.end) return@filter false
-                                                    val left = ((maxOf(region.start, initial.start) - initial.start).toDouble() / initial.length * width).toFloat()
-                                                    finger.position.x in left..(left + TakeMarkerMinWidth.toPx())
-                                                }.minByOrNull { abs(it.start - frame) }
-                                            } else null
-                                            seek(marker?.let { frame.coerceIn(it.start, it.end - 1) } ?: frame)
-                                        }
+                                        val hit = takeMarkerFrame(hitMarkers, initial, width, finger.position.x, size.height - down.position.y, frame)
+                                        if (hit != null) seek(hit)
+                                        else if (duration != 0L) seek(frame)
                                     }
                                     finger.consume()
                                 }
@@ -426,15 +440,16 @@ internal fun Waveform(
                             drawLine(MeterInk, Offset(at, 0f), Offset(at, size.height), 1.5.dp.toPx())
                             drawCircle(MeterInk, 4.dp.toPx(), Offset(at, 3.dp.toPx()))
                         }
-                        for (region in visibleRegions) {
+                        for (marker in visibleMarkers) {
+                            val (region, lane) = marker
                             val left = x(region.start).coerceAtLeast(0f)
                             val right = x(region.end).coerceAtMost(size.width)
-                            val ink = if (region.id in currentTakeIds) TakeInk else TakeInk.copy(alpha = .8f)
-                            val base = size.height - 2.dp.toPx()
+                            val ink = if (region.id in currentTakeIds) marker.ink else marker.ink.copy(alpha = .8f)
+                            val base = size.height - (TakeLaneInset + TakeLaneSpacing * lane).toPx()
                             if (region.start == region.end) {
                                 val at = left.coerceIn(0f, size.width)
                                 val center = at.coerceIn(minOf(radius, size.width / 2), maxOf(size.width - radius, size.width / 2))
-                                val head = base - 12.dp.toPx()
+                                val head = base - TakePointStem.toPx()
                                 drawLine(ink, Offset(at, base), Offset(at, head), 2.dp.toPx())
                                 drawLine(ink, Offset(at, head), Offset(center, head), 2.dp.toPx())
                                 translate(center, head) { drawPath(pointHead, ink) }
