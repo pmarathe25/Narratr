@@ -322,7 +322,9 @@ class StudioWorkflowTest {
             runBlocking { model.repository.setListeningPosition(book.id, 5 * second) }
             compose.setContent { NarratrApp(model) }
             openGlobalDrive()
-            compose.onNodeWithText(book.title).performClick()
+            val project = compose.onNodeWithText(book.title)
+            compose.waitUntil(15_000) { runCatching { project.assertIsDisplayed() }.isSuccess }
+            project.performClick()
             val mark = compose.onNodeWithContentDescription("Mark new section")
             compose.waitUntil(15_000) { runCatching { mark.fetchSemanticsNode() }.isSuccess }
             mark.performClick()
@@ -370,9 +372,10 @@ class StudioWorkflowTest {
             openGlobalDrive()
             list.performScrollToIndex(0)
             compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
-            show("Selection")
+            list.performScrollToIndex(1)
             first.assertIsSelected()
             compose.onNodeWithContentDescription("Delete saved selection $firstRange").performScrollTo().performClick()
+            compose.onNodeWithText("Delete selection?").assertIsDisplayed()
             compose.onNodeWithText("Delete").performClick()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 1 } }
             val afterRemovingSelection = snapshot()
@@ -380,7 +383,9 @@ class StudioWorkflowTest {
             assertEquals(book.takes, afterRemovingSelection.takes)
             first.assertDoesNotExist()
             compose.onNodeWithText("Section").performScrollTo().performClick()
+            list.performScrollToIndex(1)
             compose.onNodeWithContentDescription("Delete Section 2").performScrollTo().performClick()
+            compose.onNodeWithText("Delete section?").assertIsDisplayed()
             compose.onNodeWithText("Delete").performClick()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.sections?.size == 1 } }
             compose.onNodeWithText("Export").performClick()
