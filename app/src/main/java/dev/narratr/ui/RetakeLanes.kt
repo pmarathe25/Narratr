@@ -8,7 +8,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -81,8 +80,10 @@ internal fun TakesPanel(
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
+    overlayEnabled: Boolean,
     onUse: (String, String) -> Unit,
     onLeadIn: (TakeRegion) -> Unit,
+    onOverlay: () -> Unit,
     onRecord: (TakeRegion) -> Unit,
     onAttach: (String) -> Unit,
     onDelete: (String) -> Unit,
@@ -123,22 +124,25 @@ internal fun TakesPanel(
     }
     regions.forEach { region ->
         key(region.id) {
-            PassageActions(book.id, region, model, enabled, onLeadIn, onRecord)
+            PassageActions(book.id, region, model, enabled, overlayEnabled,
+                onLeadIn = { onLeadIn(region) }, onRecord = { onRecord(region) }, onOverlay = onOverlay)
             RegionVersions(book, region, newestVersion, cache, model, enabled, onUse, onDelete)
         }
     }
     SavedTakeShelf(book, unassigned, selection, model, enabled, onAttach, onDelete)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun PassageActions(
     projectId: String,
     region: TakeRegion,
     model: StudioModel,
     enabled: Boolean,
-    onLeadIn: (TakeRegion) -> Unit,
-    onRecord: (TakeRegion) -> Unit,
+    overlayEnabled: Boolean,
+    onLeadIn: () -> Unit,
+    onRecord: () -> Unit,
+    onOverlay: () -> Unit,
 ) {
     val listening = model.listening.collectAsStateWithLifecycle()
     val playingLeadIn by remember(projectId, region.id, listening) {
@@ -146,21 +150,29 @@ private fun PassageActions(
             listening.value?.let { it.projectId == projectId && it.takePreview == TakePreview.LeadIn(region.id) } == true
         }
     }
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
-        itemVerticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         val time = if (region.start == region.end) "${region.pointLabel()} · ${region.timeLabel()}" else region.timeLabel()
-        Text(time, Modifier.padding(end = 4.dp), color = MeterMuted, style = MaterialTheme.typography.labelMedium)
-        if (region.start > 0) {
-            IconButton(enabled = enabled || playingLeadIn, onClick = { onLeadIn(region) }) {
-                Glyph(if (playingLeadIn) R.drawable.overlay_finish else R.drawable.ic_play_lead_in,
-                    if (playingLeadIn) "Stop lead-in" else "Play lead-in", tint = if (enabled) TakeInk else MeterMuted)
+        Text(time, color = MeterMuted, style = MaterialTheme.typography.labelMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            if (region.start > 0) {
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                    tooltip = { PlainTooltip { Text(if (playingLeadIn) "Stop lead-in playback" else "Play audio before the take") } },
+                    state = rememberTooltipState(),
+                ) {
+                    TransportIcon(
+                        if (playingLeadIn) R.drawable.overlay_finish else R.drawable.ic_play_lead_in,
+                        if (playingLeadIn) "Stop lead-in" else "Play lead-in",
+                        enabled = enabled || playingLeadIn, onClick = onLeadIn,
+                    )
+                }
             }
-        }
-        TextButton(enabled = enabled, onClick = { onRecord(region) },
-            modifier = Modifier.semantics { contentDescription = "Record another take" }) {
-            Box(Modifier.size(9.dp).background(if (enabled) MeterLive else MeterMuted, CircleShape))
-            Spacer(Modifier.width(6.dp))
-            Text("New take", color = if (enabled) TakeInk else MeterMuted)
+            RecordingControls(
+                label = "New take", recordDescription = "Record another take", passage = true,
+                overlayEnabled = overlayEnabled, enabled = enabled, onRecord = onRecord, onOverlay = onOverlay,
+                overlayDescription = "Shared floating recording controls",
+            )
         }
     }
 }

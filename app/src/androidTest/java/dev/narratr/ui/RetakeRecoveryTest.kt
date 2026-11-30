@@ -16,6 +16,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -207,6 +208,12 @@ class RetakeRecoveryTest {
             another.assertDoesNotExist()
             takes.performScrollTo().performClick()
             val overlay = compose.onNodeWithContentDescription("Floating recording controls")
+            val takeOverlay = compose.onNodeWithContentDescription("Shared floating recording controls")
+            val (_, takeRecordBounds, takeOverlayBounds) =
+                transportBounds("Play lead-in", "Record another take", "Shared floating recording controls")
+            assertEquals(takeRecordBounds.top, takeOverlayBounds.top, 1f)
+            assertEquals(with(compose.density) { 1.dp.roundToPx().toFloat() },
+                takeOverlayBounds.left - takeRecordBounds.right, 1f)
             val leadInPlayback = runBlocking {
                 withTimeout(15_000) {
                     val started = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
@@ -288,7 +295,12 @@ class RetakeRecoveryTest {
             transportBounds("Play selection", "Record take", "Floating recording controls", "Delete selected audio")
             wave.performTouchInput { down(Offset(width * .8f, centerY)); up() }
             wave.performTouchInput { down(Offset(width * .375f, centerY)); up() }
+            takeOverlay.assertIsOff()
             overlay.performClick().assertIsOn()
+            takeOverlay.assertIsOn().performScrollTo().performClick().assertIsOff()
+            overlay.assertIsOff()
+            takeOverlay.performClick().assertIsOn()
+            overlay.assertIsOn()
             assertTrue(!RecordingService.state.value.isActive)
             another.performScrollTo().assertIsDisplayed().performClick()
             runBlocking {
