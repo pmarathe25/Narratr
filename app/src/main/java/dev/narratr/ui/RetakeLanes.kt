@@ -81,7 +81,6 @@ internal fun TakesPanel(
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
-    overlayEnabled: Boolean,
     onUse: (String, String) -> Unit,
     onLeadIn: (TakeRegion) -> Unit,
     onRecord: (TakeRegion) -> Unit,
@@ -124,7 +123,7 @@ internal fun TakesPanel(
     }
     regions.forEach { region ->
         key(region.id) {
-            PassageActions(book.id, region, model, enabled, overlayEnabled,
+            PassageActions(book.id, region, model, enabled,
                 onLeadIn = { onLeadIn(region) }, onRecord = { onRecord(region) })
             RegionVersions(book, region, newestVersion, cache, model, enabled, onUse, onDelete)
         }
@@ -139,7 +138,6 @@ private fun PassageActions(
     region: TakeRegion,
     model: StudioModel,
     enabled: Boolean,
-    overlayEnabled: Boolean,
     onLeadIn: () -> Unit,
     onRecord: () -> Unit,
 ) {
@@ -168,11 +166,7 @@ private fun PassageActions(
                 }
             }
             RecordTransportButton(RecordTarget.Passage, enabled, onRecord,
-                Modifier.clip(CircleShape).background(PanelRaised),
-                status = if (overlayEnabled) "Floating controls on" else "Floating controls off")
-            if (overlayEnabled) {
-                Glyph(R.drawable.ic_floating_controls, tint = MeterInk, modifier = Modifier.padding(start = 5.dp).size(18.dp))
-            }
+                Modifier.clip(CircleShape).background(PanelRaised))
         }
     }
 }

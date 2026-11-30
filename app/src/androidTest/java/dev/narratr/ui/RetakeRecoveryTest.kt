@@ -14,7 +14,6 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.assertIsEnabled
@@ -24,7 +23,6 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
@@ -32,7 +30,6 @@ import androidx.compose.ui.test.printToString
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
@@ -195,8 +192,9 @@ class RetakeRecoveryTest {
             preview.assertDoesNotExist()
             leadIn.assertDoesNotExist()
             another.assertDoesNotExist()
-            transportBounds("Play", "Record at end", "Floating recording controls")
+            val (_, _, initialOverlay) = transportBounds("Play", "Record at end", "Floating recording controls")
             val waveBefore = wave.fetchSemanticsNode().boundsInRoot
+            assertEquals(waveBefore.right, initialOverlay.right, 1f)
             val takesBefore = takes.fetchSemanticsNode().boundsInRoot
             wave.performTouchInput {
                 down(Offset(width * .375f, height - 4.dp.toPx()))
@@ -215,8 +213,6 @@ class RetakeRecoveryTest {
                 .assertCountEquals(1)
             transportBounds("Play lead-in", "Record another take")
             compose.onNodeWithText("New take").assertDoesNotExist()
-            another.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Floating controls off"))
-            compose.onNodeWithText("Floating controls off").assertDoesNotExist()
             val leadInPlayback = runBlocking {
                 withTimeout(15_000) {
                     val started = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
@@ -287,12 +283,11 @@ class RetakeRecoveryTest {
             val selectedButtons = transportBounds(
                 "Play selection", "Record take for selection", "Floating recording controls",
             )
-            val selectedRecord = selectedButtons[1]
-            assertEquals(selectedRecord.top, selectedButtons[2].top, 1f)
-            val singleRowWidth = selectedButtons.sumOf { it.width.toDouble() } +
-                with(compose.density) { 3.dp.roundToPx() + 1.dp.roundToPx() }
-            val waveformWidth = wave.fetchSemanticsNode().boundsInRoot.width
-            assertEquals(waveformWidth >= singleRowWidth, selectedButtons.first().top == selectedRecord.top)
+            val (selectedPlay, selectedRecord, selectedOverlay) = selectedButtons
+            assertEquals(selectedPlay.top, selectedRecord.top, 1f)
+            assertEquals(selectedRecord.top, selectedOverlay.top, 1f)
+            assertEquals(initialOverlay.right, selectedOverlay.right, 1f)
+            assertTrue(selectedOverlay.left - selectedRecord.right > with(compose.density) { 3.dp.toPx() })
             val deleteAudio = compose.onNodeWithContentDescription("Delete selected audio").assertIsDisplayed()
             val undo = compose.onNodeWithContentDescription("Undo").assertIsDisplayed()
             assertEquals(undo.fetchSemanticsNode().boundsInRoot.top, deleteAudio.fetchSemanticsNode().boundsInRoot.top, 1f)
@@ -306,7 +301,6 @@ class RetakeRecoveryTest {
             wave.performTouchInput { down(Offset(width * .375f, centerY)); up() }
             overlay.assertIsOff()
             overlay.performClick().assertIsOn()
-            another.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Floating controls on"))
             assertTrue(!RecordingService.state.value.isActive)
             another.performScrollTo().assertIsDisplayed().performClick()
             runBlocking {

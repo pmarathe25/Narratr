@@ -38,11 +38,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -74,7 +74,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -596,7 +595,7 @@ internal fun Editor(
                             currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.id })
                         if (live == null) {
                             TakesPanel(book, regions.isNotEmpty(), takesAtPlayhead, newestVersion, selectedRange,
-                                cache, model, canEdit && !registeringTake, overlayEnabled,
+                                cache, model, canEdit && !registeringTake,
                                 onUse = ::useTake, onLeadIn = ::toggleLeadIn,
                                 onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
                                 onAttach = { recordedVersion = it },
@@ -789,7 +788,7 @@ private val TransportButtonSize = 48.dp
 private val TransportIconSize = 22.dp
 private val TransportRecordDotSize = 12.dp
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RecorderTransport(
     live: CaptureState?,
@@ -808,8 +807,7 @@ private fun RecorderTransport(
     val bar = Modifier.fillMaxWidth()
     if (live == null) {
         val hasSelection = selection != null
-        FlowRow(bar, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
-            itemVerticalAlignment = Alignment.CenterVertically) {
+        Row(bar, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
             if (hasAudio) {
                 FilledIconButton(onClick = onPlay, enabled = canPlay,
                     modifier = Modifier.size(TransportButtonSize),
@@ -820,41 +818,30 @@ private fun RecorderTransport(
                     }
                 }
             }
-            RecordingControls(
-                target = if (hasSelection) RecordTarget.Selection else RecordTarget.End,
-                overlayEnabled = overlayEnabled, enabled = canEdit,
-                onRecord = onRecord, onOverlay = onOverlay,
+            RecordTransportButton(
+                if (hasSelection) RecordTarget.Selection else RecordTarget.End, canEdit, onRecord,
+                Modifier.clip(CircleShape).background(PanelRaised)
+                    .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent),
             )
-        }
-    } else LiveTransport(live, inspecting, bar, onOverlay)
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun RecordingControls(
-    target: RecordTarget,
-    overlayEnabled: Boolean,
-    enabled: Boolean,
-    onRecord: () -> Unit,
-    onOverlay: () -> Unit,
-) {
-    Row(Modifier.clip(CircleShape).background(PanelRaised), verticalAlignment = Alignment.CenterVertically) {
-        RecordTransportButton(target, enabled, onRecord,
-            Modifier.background(if (target == RecordTarget.Selection && enabled) Accent.copy(alpha = .15f) else Color.Transparent))
-        Box(Modifier.width(1.dp).height(18.dp).background(Paper.copy(alpha = .2f)))
-        TooltipBox(
-            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-            tooltip = { PlainTooltip { Text("Floating controls for all recordings") } },
-            state = rememberTooltipState(),
-        ) {
-            IconToggleButton(checked = overlayEnabled, onCheckedChange = { onOverlay() }, enabled = enabled,
-                modifier = Modifier.size(TransportButtonSize), colors = IconButtonDefaults.iconToggleButtonColors(
-                    contentColor = Paper, checkedContainerColor = Accent, checkedContentColor = Panel,
-                    disabledContentColor = Muted)) {
-                Glyph(R.drawable.ic_floating_controls, "Floating recording controls", modifier = Modifier.size(TransportIconSize))
+            Spacer(Modifier.weight(1f))
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                tooltip = { PlainTooltip { Text("Floating controls for all recordings") } },
+                state = rememberTooltipState(),
+            ) {
+                FilledTonalIconToggleButton(
+                    checked = overlayEnabled, onCheckedChange = { onOverlay() }, enabled = canEdit,
+                    modifier = Modifier.size(TransportButtonSize),
+                    colors = IconButtonDefaults.filledTonalIconToggleButtonColors(
+                        containerColor = PanelRaised, contentColor = Paper,
+                        checkedContainerColor = Accent, checkedContentColor = Panel,
+                    ),
+                ) {
+                    Glyph(R.drawable.ic_floating_controls, "Floating recording controls", modifier = Modifier.size(TransportIconSize))
+                }
             }
         }
-    }
+    } else LiveTransport(live, inspecting, bar, onOverlay)
 }
 
 internal enum class RecordTarget(val label: String) {
@@ -870,18 +857,14 @@ internal fun RecordTransportButton(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    status: String? = null,
 ) {
     TooltipBox(
         positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-        tooltip = { PlainTooltip { Text(if (status == null) target.label else "${target.label}\n$status") } },
+        tooltip = { PlainTooltip { Text(target.label) } },
         state = rememberTooltipState(),
     ) {
         Box(modifier.size(TransportButtonSize).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics {
-                contentDescription = target.label
-                if (status != null) stateDescription = status
-            }, contentAlignment = Alignment.Center) {
+            .semantics { contentDescription = target.label }, contentAlignment = Alignment.Center) {
             val dot = if (enabled) RecordingRed else Paper.copy(alpha = .38f)
             val ink = if (enabled) Paper else Muted
             if (target == RecordTarget.Passage) {
