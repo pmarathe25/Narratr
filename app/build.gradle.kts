@@ -15,8 +15,8 @@ android {
         applicationId = "dev.narratr"
         minSdk = 29
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.7.9"
+        versionCode = 18
+        versionName = "1.7.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {
