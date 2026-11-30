@@ -10,15 +10,29 @@ import dev.narratr.data.TakeKind
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.random.Random
 
 class HexagonWaveformTest {
+    @Test fun packagesAHexagonSharedObjectInTheApp() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val header = ByteArray(20)
+        context.assets.open("hexagon/libnarratr_waveform_skel.so").use {
+            DataInputStream(it).readFully(header)
+        }
+        assertArrayEquals(byteArrayOf(0x7f, 0x45, 0x4c, 0x46, 1, 1), header.copyOf(6))
+        val elf = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(3, elf.getShort(16).toInt()) // ET_DYN
+        assertEquals(164, elf.getShort(18).toInt()) // EM_HEXAGON
+    }
+
     @Test fun comparesWaveformOutputsAndTimingsOnSnapdragon() {
         val arguments = InstrumentationRegistry.getArguments()
         assumeTrue(arguments.getString("requireHexagon") == "true")

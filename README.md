@@ -13,20 +13,27 @@ Open the project in Android Studio or use the Gradle wrapper with JDK 17, Androi
 
 Run the JVM tests with `./gradlew testDebugUnitTest`. With a device or emulator connected, run `./gradlew connectedDebugAndroidTest`.
 
-### Hexagon DSP release candidate
+### Automatic Hexagon acceleration
 
-An ARM64 Snapdragon phone can use the Hexagon compute DSP for waveform overviews longer than 90 seconds. The firmware needs to expose `libcdsprpc.so` to Android apps and allow an unsigned FastRPC compute session. A background check compares the DSP’s results and batch times with ARM64 NEON. Narratr selects the DSP for full batches when the results match exactly and the median is at least 10% faster without a slower worst run. Pending checks, short batches and failed calls use the CPU.
+Standard builds include the Hexagon waveform module. On ARM64, Narratr checks for Qualcomm’s compute DSP in the background when loading a waveform overview longer than 90 seconds. A compatible device exposes `libcdsprpc.so` to Android apps and allows an unsigned FastRPC compute session. Narratr selects the DSP for full batches when the results match ARM64 NEON exactly and the median batch time is at least 10% lower without a slower worst trial. Pending checks, short batches and failed calls use the CPU.
 
-Use a Clang toolchain with the Hexagon target, its resource headers, and LLD to build the candidate. The module targets Hexagon v68. The regular release uses CPU waveform processing while physical-device qualification is pending.
+Run the device test on a Snapdragon phone to check CPU and DSP results and measure an edited 120-second overview across two PCM chunks.
 
 ```sh
-./gradlew -PhexagonClang=/path/to/hexagon-capable/clang :app:installDebug :app:installDebugAndroidTest
+./gradlew :app:installDebug :app:installDebugAndroidTest
 adb shell am instrument -w -e class dev.narratr.audio.HexagonWaveformTest \
   -e requireHexagon true -e requireSpeedup true dev.narratr.test/androidx.test.runner.AndroidJUnitRunner
 adb logcat -d -s NarratrHexagonTest
 ```
 
-The device test checks each supported batch size against a scalar reference, then measures an edited 120-second overview across two PCM chunks. For ISA emulation, run `scripts/test-hexagon-waveform.sh /path/to/clang /path/to/qemu-hexagon`. [Qualcomm Hexagon toolchain](https://github.com/qualcomm/toolchain_for_hexagon) · [Qualcomm FastRPC](https://github.com/qualcomm/fastrpc)
+The bundled module targets Hexagon v68 and was built with Clang and LLD 19.1.7. Ordinary Android builds use the bundled module. After changing the DSP kernel, regenerate it with a Clang toolchain that includes the Hexagon target, its resource headers, and LLD.
+
+```sh
+scripts/test-hexagon-waveform.sh /path/to/clang /path/to/qemu-hexagon
+./gradlew -PhexagonClang=/path/to/clang :app:updateBundledHexagonModule
+```
+
+[Qualcomm Hexagon toolchain](https://github.com/qualcomm/toolchain_for_hexagon) · [Qualcomm FastRPC](https://github.com/qualcomm/fastrpc)
 
 ## Record and edit
 
