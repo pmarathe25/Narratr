@@ -8,7 +8,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -28,7 +27,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.R
@@ -56,7 +54,7 @@ private fun TakeRegion.versionNames(): Map<String, String> {
     return versions.associate { version ->
         val name = when (version.id) {
             ORIGINAL_TAKE_VERSION -> "Original"
-            CUT_TAKE_VERSION -> "Cut"
+            CUT_TAKE_VERSION -> "No audio"
             else -> {
                 number++
                 when {
@@ -70,78 +68,32 @@ private fun TakeRegion.versionNames(): Map<String, String> {
     }
 }
 
-private fun TakeRegion.pointLabel(): String = if (activeId == CUT_TAKE_VERSION) "Cut" else "Empty take"
+private fun TakeRegion.pointLabel(): String = if (activeId == CUT_TAKE_VERSION) "Deleted audio" else "Empty take"
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TakeLanes(
     book: ProjectSnapshot,
     regions: List<TakeRegion>,
-    window: WaveWindow,
-    playhead: Long,
-    expandedId: String?,
+    selection: Selection?,
     newestVersion: String?,
-    pointPicker: Long?,
-    closePointPicker: () -> Unit,
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
-    onToggle: (String) -> Unit,
-    onNavigate: (TakeRegion) -> Unit,
     onRecord: (TakeRegion) -> Unit,
     onUse: (Long) -> Unit,
 ) {
-    if (regions.isEmpty()) return
-    val visible = remember(regions, window) { regions.filter { it.isVisibleIn(window) } }
-    val current = visible.find { it.id == expandedId } ?: visible.firstOrNull { it.start == it.end && it.start == playhead }
-        ?: visible.lastOrNull { playhead in it.start until it.end }
-        ?: visible.firstOrNull()
-    var browse by rememberSaveable { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (current != null) {
-            val expanded = current.id == expandedId
-            val action = if (expanded) "Collapse" else "Expand"
-            Row(Modifier.weight(1f).clickable(role = Role.Button) { onToggle(current.id) }
-                .semantics { contentDescription = "$action takes at ${clock(current.start, true)}" }.heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Default.ArrowDropDown, null, Modifier.size(18.dp).rotate(if (expanded) 0f else -90f), tint = TakeInk)
-                Text("${current.versions.size} takes", color = TakeInk, style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.weight(1f))
-                Text(if (current.start == current.end) "${current.pointLabel()} · ${current.timeLabel()}" else current.timeLabel(), color = MeterMuted,
-                    style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (current == null || regions.size > 1) {
-            TextButton(onClick = { browse = true }, modifier = Modifier.semantics { contentDescription = "Browse take passages" }) {
-                Text(if (regions.size == 1) "1 passage" else "${regions.size} passages", color = TakeInk)
-            }
-        }
-    }
-    if (current != null && expandedId == current.id) {
-        key(current.id) { RegionVersions(book, current, newestVersion, cache, model, enabled, onRecord, onUse) }
-    }
-    if (!browse && pointPicker == null) return
-    val choices = if (pointPicker == null) regions else regions.filter { it.start == pointPicker && it.end == pointPicker }
-    fun dismissPicker() { browse = false; closePointPicker() }
-    ModalBottomSheet(onDismissRequest = ::dismissPicker, containerColor = Panel,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Text("Take passages", Modifier.padding(horizontal = 20.dp, vertical = 6.dp), style = MaterialTheme.typography.headlineSmall)
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 380.dp).padding(horizontal = 12.dp),
-            state = rememberLazyListState(initialFirstVisibleItemIndex = choices.indexOf(current).coerceAtLeast(0))) {
-            itemsIndexed(choices, key = { _, it -> it.id }) { index, candidate ->
-                Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { dismissPicker(); onNavigate(candidate) }
-                    .heightIn(min = 52.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        if (candidate.start == candidate.end) {
-                            Text("${candidate.pointLabel()} · ${candidate.timeLabel()}", style = MaterialTheme.typography.bodyMedium)
-                            val original = candidate.versions.first { it.id == ORIGINAL_TAKE_VERSION }.spans.sumOf { it.frameCount }
-                            Text("Passage ${index + 1} · Original ${clock(original, true)}", color = Muted,
-                                style = MaterialTheme.typography.labelSmall)
-                        } else Text(candidate.timeLabel(), style = MaterialTheme.typography.bodyMedium)
-                    }
-                    Text("${candidate.versions.size} takes", color = Accent, style = MaterialTheme.typography.labelLarge)
-                }
-            }
+    var audition by remember { mutableStateOf<Pair<String, String>?>(null) }
+    regions.forEach { region ->
+        key(region.id) {
+            val label = if (region.start == region.end) region.pointLabel() else "Takes"
+            Text("$label · ${region.timeLabel()}", Modifier.padding(vertical = 6.dp), color = TakeInk,
+                style = MaterialTheme.typography.labelLarge)
+            RegionVersions(book, region, newestVersion, cache, model, enabled,
+                audition = audition?.takeIf { it.first == region.id }?.second,
+                onAudition = { version ->
+                    if (version != null) audition = region.id to version
+                    else if (audition?.first == region.id) audition = null
+                }, onRecord = onRecord.takeUnless { selection == Selection(region.start, region.end) }, onUse = onUse)
         }
     }
 }
@@ -154,16 +106,23 @@ private fun RegionVersions(
     cache: WaveformCache,
     model: StudioModel,
     enabled: Boolean,
-    onRecord: (TakeRegion) -> Unit,
+    audition: String?,
+    onAudition: (String?) -> Unit,
+    onRecord: ((TakeRegion) -> Unit)?,
     onUse: (Long) -> Unit,
 ) {
     val names = remember(region.versions) { region.versionNames() }
     val joinVersions = remember(region.versions) { region.versions.filter { it.id != ORIGINAL_TAKE_VERSION && it.spans.isNotEmpty() } }
     val listening by model.listening.collectAsStateWithLifecycle()
-    var audition by remember { mutableStateOf<String?>(null) }
+    val currentAudition by rememberUpdatedState(audition)
     var selecting by remember { mutableStateOf(false) }
     DisposableEffect(region.id) {
-        onDispose { if (audition != null && model.listening.value?.preview == true) model.stopPlayback() }
+        onDispose {
+            if (currentAudition != null) {
+                if (model.listening.value?.preview == true) model.stopPlayback()
+                onAudition(null)
+            }
+        }
     }
     val lane: @Composable (Int, TakeVersion) -> Unit = { index, version ->
         val original = version.id == ORIGINAL_TAKE_VERSION
@@ -188,12 +147,12 @@ private fun RegionVersions(
         }
         Row(Modifier.fillMaxWidth().padding(end = 7.dp), verticalAlignment = Alignment.CenterVertically) {
             val auditionAction = if (audible) Modifier.clickable(enabled = ready, role = Role.Button) {
-                if (playing) { model.stopPlayback(); audition = null }
+                if (playing) { model.stopPlayback(); onAudition(null) }
                 else {
-                    audition = version.id
+                    onAudition(version.id)
                     model.play(proposal.book, proposal.start, proposal.end, cleaned = true, preview = true)
                 }
-            }.semantics { contentDescription = if (playing) "Stop preview $label" else "Preview $label" }
+            }.semantics { contentDescription = if (playing) "Stop $label" else "Play $label" }
             else Modifier.semantics(mergeDescendants = true) {}
             Row(Modifier.weight(1f).then(auditionAction).semantics { if (active) stateDescription = "Active" }
                 .heightIn(min = 55.dp).padding(horizontal = 9.dp),
@@ -252,10 +211,10 @@ private fun RegionVersions(
     var options by remember { mutableStateOf(false) }
     var editingVersion by rememberSaveable { mutableStateOf<String?>(null) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(enabled = enabled && !selecting, onClick = { onRecord(region) }) {
-            Box(Modifier.size(8.dp).background(MeterLive, CircleShape))
-            Spacer(Modifier.width(7.dp))
-            Text("Record another", color = MeterLive)
+        if (onRecord != null) IconButton(enabled = enabled && !selecting, onClick = { onRecord(region) },
+            modifier = Modifier.semantics { contentDescription = "Record another take" }) {
+            val ink = if (enabled && !selecting) MeterLive else MeterMuted
+            RecordTransportGlyph(selected = true, dot = ink, brackets = ink)
         }
         Spacer(Modifier.weight(1f))
         if (region.start > 0 || joinVersions.isNotEmpty()) Box {
@@ -266,7 +225,7 @@ private fun RegionVersions(
                 if (region.start > 0) DropdownMenuItem(text = { Text("Play lead-in") }, onClick = {
                     options = false
                     model.play(book, (region.start - 3L * SAMPLE_RATE).coerceAtLeast(0), region.start, true, true)
-                    audition = region.activeId
+                    onAudition(region.activeId)
                 })
                 if (joinVersions.isNotEmpty()) DropdownMenuItem(text = { Text("Join settings") }, onClick = {
                     options = false
@@ -327,7 +286,7 @@ private fun TakeJoinSettings(
                     val frames = milliseconds.roundToInt() * SAMPLE_RATE / 1000L
                     model.action { model.repository.setTakeFade(book.id, region.id, versionId, frames) }
                 })
-            if (listening?.preview == true) TextButton(onClick = model::stopPlayback) { Text("Stop preview") }
+            if (listening?.preview == true) TextButton(onClick = model::stopPlayback) { Text("Stop") }
             else Row {
                 if (proposal.start > 0) TextButton(onClick = { previewJoin(proposal.start) }) { Text("First join") }
                 if (proposal.end < proposal.book.durationFrames) TextButton(onClick = { previewJoin(proposal.end) }) { Text("Last join") }
@@ -372,7 +331,7 @@ private suspend fun matchedGain(model: StudioModel, book: ProjectSnapshot, range
 
 @Composable
 internal fun SavedTakeShelf(book: ProjectSnapshot, selection: Selection?,
-                           model: StudioModel, enabled: Boolean, onSelectPassage: () -> Unit, onAttach: (String) -> Unit) {
+                           model: StudioModel, enabled: Boolean, onAttach: (String) -> Unit) {
     val context = LocalContext.current
     val drafts = remember(book.takes, book.takeGroups, book.timeline.spans, book.undo, book.redo) {
         val placed = book.revisions.flatMap { it.spans.asSequence() }.map { it.takeId }.toMutableSet()
@@ -395,8 +354,8 @@ internal fun SavedTakeShelf(book: ProjectSnapshot, selection: Selection?,
         Text("Saved takes", color = TakeInk)
     }
     if (open) {
-        if (selection == null) TextButton(enabled = enabled, onClick = onSelectPassage) {
-            Text("Select a passage", color = MeterInk)
+        if (selection == null) {
+            Text("Drag the time bar to select a passage", color = MeterInk, style = MaterialTheme.typography.labelMedium)
         }
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 160.dp)) {
             itemsIndexed(unassigned, key = { _, pair -> pair.first.id }) { index, (take, _) ->

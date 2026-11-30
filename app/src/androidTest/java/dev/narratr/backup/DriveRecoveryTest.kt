@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
@@ -15,6 +16,7 @@ import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.PcmChunk
+import dev.narratr.data.ProjectDatabase
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.TakeKind
 import kotlinx.coroutines.runBlocking
@@ -140,20 +142,20 @@ class DriveRecoveryTest {
             for ((email, expectedAccount) in listOf(null to null, "other@example.test" to null, null to fake.accountId)) {
                 fake.email = email
                 try {
-                    store.choose(null, "token", FakeDrive.ACCOUNT, expectedAccount = expectedAccount, accountWasUnpinned = true)
-                    throw AssertionError("An unverified account must not be used to create a folder")
+                    store.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT, expectedAccount = expectedAccount, accountWasUnpinned = true)
+                    throw AssertionError("An unverified account must not be used to open a folder")
                 } catch (expected: DriveBackupDataException) {
                     assertNull(store.selection())
-                    assertEquals(0, fake.folderCreations)
+                    assertEquals(0, fake.folderLookups)
                 }
             }
             fake.email = FakeDrive.ACCOUNT
-            val folder = store.choose(null, "token", FakeDrive.ACCOUNT,
+            val folder = store.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT,
                 expectedAccount = fake.accountId, accountWasUnpinned = true)
             fake.email = null
             assertEquals(folder, store.choose(folder.id, "token", FakeDrive.ACCOUNT,
                 reconnect = folder, accountWasUnpinned = true))
-            assertEquals(1, fake.folderCreations)
+            assertEquals(2, fake.folderLookups)
         } finally {
             target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
         }
@@ -206,61 +208,6 @@ class DriveRecoveryTest {
             fake.accountId = original.account
             assertEquals(original, open().choose(saved.id, "token", FakeDrive.ACCOUNT, reconnect = saved))
         } finally {
-            target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
-        }
-    }
-
-    @Test
-    fun defaultFolderSurvivesLostCreateResponseAndWorksWithoutThePicker() = runBlocking<Unit> {
-        val target = InstrumentationRegistry.getInstrumentation().targetContext
-        val key = "drive-test-${UUID.randomUUID()}"
-        val context = object : ContextWrapper(target) {
-            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
-                super.getSharedPreferences(if (name == "drive-backup") key else name, mode)
-        }
-        val fake = FakeDrive()
-        val accounts = mutableListOf<String>()
-        fun open() = DriveBackupStore(context, fake::connection) { accounts += it; "token" }
-        val repository = ProjectRepository.open(target)
-        val book = repository.createProject("My Drive backup")
-        var restoredBook: String? = null
-        try {
-            try {
-                open().choose(null, "token", null)
-                throw AssertionError("Google must identify the account before a default folder is created")
-            } catch (expected: DriveAccountNameRequired) {
-                assertEquals(fake.accountId, expected.accountId)
-                assertEquals(0, fake.folderCreations)
-            }
-            fake.email = FakeDrive.ACCOUNT
-            fake.loseFolderCreateResponse = true
-            try {
-                open().choose(null, "token", null)
-                throw AssertionError("Simulated connection loss")
-            } catch (expected: IOException) {
-                assertNull(open().selection())
-            }
-            val folder = open().choose(null, "token", null)
-            assertEquals("Narratr Backups", folder.name)
-            assertEquals(FakeDrive.ACCOUNT, folder.email)
-            assertEquals(1, fake.folderCreations)
-            open().publish(folder, book.id, null) { _, _ -> }
-            val backup = open().list(folder).single()
-            val restoredId = open().restore(folder, backup.id)
-            restoredBook = restoredId
-            assertEquals("My Drive backup (restored)", repository.getProject(restoredId)?.title)
-            assertTrue(accounts.isNotEmpty() && accounts.all { it == FakeDrive.ACCOUNT })
-            context.getSharedPreferences("drive-backup", Context.MODE_PRIVATE).edit().clear().commit()
-            assertEquals(folder, open().choose(null, "token", null))
-            assertEquals(1, fake.folderCreations)
-            fake.trash(folder.id)
-            val replacement = open().choose(null, "token", null)
-            assertNotEquals(folder.id, replacement.id)
-            assertTrue(open().isDefault(replacement))
-            assertEquals(2, fake.folderCreations)
-        } finally {
-            restoredBook?.let { repository.deleteProject(it) }
-            repository.deleteProject(book.id)
             target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
         }
     }
@@ -385,20 +332,38 @@ class DriveRecoveryTest {
         // preserve the later file's session and the first block Drive already accepted.
         fake.omitFirstAudioInNextListing = true
         restartedStore.publish(folder, original.id, network = null) { _, _ -> }
-        val backups = restartedStore.list(folder)
-        assertEquals(2, backups.size)
-        assertTrue(backups.any { it.id == oldBackup.id })
-        val newBackup = backups.single { it.id != oldBackup.id }
+        val newBackup = restartedStore.list(folder).single()
+        assertEquals(oldBackup.id, newBackup.id)
         assertEquals(listOf(0L, FakeDrive.BLOCK.toLong()), fake.largeFileUploadOffsets)
         assertEquals(1, fake.largeFileSessionCount)
 
         target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
         val freshStore = DriveBackupStore(context, fake::connection) { "token" }
         val reselected = freshStore.choose(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
+        val source = checkNotNull(repository.getProject(original.id))
+        val database = Room.inMemoryDatabaseBuilder(target, ProjectDatabase::class.java).build()
+        try {
+            val freshLibrary = ProjectRepository(target, database)
+            freshStore.recoverMissing(reselected, network = null, repository = freshLibrary)
+            val recovered = checkNotNull(freshLibrary.getProject(original.id))
+            assertEquals(source.title, recovered.title)
+            assertEquals(source.timeline, recovered.timeline)
+            assertEquals(source.undo, recovered.undo)
+            assertArrayEquals(secondBytes, File(context.filesDir, recovered.takes[1].chunks.single().relativePath).readBytes())
+
+            val edited = freshLibrary.renameSection(recovered.id, recovered.timeline.sections.last().id, "Local edit")
+            freshStore.recoverMissing(reselected, network = null, repository = freshLibrary)
+            assertEquals(listOf(edited), freshLibrary.listProjects())
+            freshLibrary.deleteProject(recovered.id)
+            freshStore.recoverMissing(reselected, network = null, repository = freshLibrary)
+            assertTrue(freshLibrary.listProjects().isEmpty())
+            assertEquals(oldBackup.id, freshStore.list(reselected).single().id)
+        } finally {
+            database.close()
+        }
         val restoredId = freshStore.restore(reselected, newBackup.id)
         assertNotEquals(original.id, restoredId)
         val restored = checkNotNull(repository.getProject(restoredId))
-        val source = checkNotNull(repository.getProject(original.id))
         assertEquals("${source.title} (restored)", restored.title)
         assertEquals(source.timeline, restored.timeline)
         assertEquals(source.undo, restored.undo)
@@ -424,10 +389,7 @@ class DriveRecoveryTest {
         assertTrue(File(directory, "cancelled.pcm").delete())
         repository.setCleanup(original.id, CleanupSettings(rumbleHz = 100.0, noiseReduction = 0.35))
         freshStore.publish(reselected, original.id, network = null) { _, _ -> }
-        val afterDiscard = freshStore.list(reselected)
-        assertEquals(3, afterDiscard.size)
-        assertTrue(afterDiscard.any { it.id == oldBackup.id })
-        assertTrue(afterDiscard.any { it.id == newBackup.id })
+        assertEquals(oldBackup.id, freshStore.list(reselected).single().id)
         target.getSharedPreferences(preferencesKey, Context.MODE_PRIVATE).edit().clear().commit()
     }
 
@@ -437,8 +399,7 @@ class DriveRecoveryTest {
         private var nextId = 1
         var accountId = "account"
         var email: String? = null
-        var folderCreations = 0
-        var loseFolderCreateResponse = false
+        var folderLookups = 0
         var listRequests = 0
         var expireNextListing = false
         var interruptNextAudioBlock = false
@@ -462,6 +423,7 @@ class DriveRecoveryTest {
             override fun connect() = Unit
             override fun disconnect() = Unit
             override fun usingProxy() = false
+            override fun setRequestMethod(method: String) { this.method = method }
             override fun getOutputStream() = body
             override fun getInputStream() = response.bytes.inputStream()
             override fun getResponseCode() = response.code
@@ -472,21 +434,10 @@ class DriveRecoveryTest {
             val uri = Uri.parse(url.toString())
             if (uri.path == "/drive/v3/about") return json(JSONObject().put("user", JSONObject().put("permissionId", accountId).put("emailAddress", email)))
             if (uri.path == "/drive/v3/files/generateIds") return json(JSONObject().put("ids", JSONArray().put("file-${nextId++}")))
-            if (uri.path == "/drive/v3/files/$FOLDER") return json(JSONObject().put("id", FOLDER)
-                .put("name", "Fixture backups").put("mimeType", DRIVE_FOLDER_MIME)
-                .put("capabilities", JSONObject().put("canAddChildren", true)))
-            if (uri.path == "/drive/v3/files" && method == "POST") {
-                val metadata = JSONObject(body.decodeToString())
-                val id = metadata.getString("id")
-                if (files.containsKey(id)) return Response(409)
-                metadata.put("capabilities", JSONObject().put("canAddChildren", true))
-                files[id] = Published(metadata, byteArrayOf())
-                folderCreations++
-                if (loseFolderCreateResponse) {
-                    loseFolderCreateResponse = false
-                    throw IOException("Connection lost after creating folder")
-                }
-                return json(metadata)
+            if (uri.path == "/drive/v3/files/$FOLDER") {
+                folderLookups++
+                return json(JSONObject().put("id", FOLDER).put("name", "Fixture backups").put("mimeType", DRIVE_FOLDER_MIME)
+                    .put("capabilities", JSONObject().put("canAddChildren", true)))
             }
             if (uri.path == "/drive/v3/files") {
                 if (expireNextListing) {
@@ -506,18 +457,24 @@ class DriveRecoveryTest {
                 } else matches
                 return json(JSONObject().put("files", JSONArray(listed.map { it.metadata })))
             }
-            if (uri.path == "/upload/drive/v3/files" && method == "POST") {
+            if (uri.path == "/upload/drive/v3/files" && method == "POST" ||
+                uri.path?.startsWith("/upload/drive/v3/files/") == true && method == "PATCH"
+            ) {
                 val metadata = JSONObject(body.decodeToString())
-                val id = metadata.getString("id")
-                if (files.containsKey(id)) return Response(409)
-                val session = "session-$id"
+                val id = if (method == "PATCH") requireNotNull(uri.lastPathSegment) else metadata.getString("id")
+                val old = files[id]?.metadata
+                if (method == "PATCH") {
+                    if (old == null) return Response(404)
+                    metadata.put("id", id).put("parents", old.getJSONArray("parents"))
+                } else if (old != null) return Response(409)
+                val session = "session-${nextId++}"
                 sessions[session] = Upload(metadata, ByteArrayOutputStream())
                 return Response(200, headers = mapOf("Location" to "https://www.googleapis.com/upload/drive/v3/files?upload_id=$session"))
             }
             if (uri.path == "/upload/drive/v3/files" && method == "PUT") {
                 val session = sessions[uri.getQueryParameter("upload_id")] ?: return Response(404)
                 val id = session.metadata.getString("id")
-                files[id]?.let { return json(it.metadata) }
+                session.completed?.let { return json(it) }
                 if (range?.startsWith("bytes */") == true) return partial(session)
                 val parts = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(range.orEmpty())!!.groupValues
                 val offset = parts[1].toLong()
@@ -542,6 +499,7 @@ class DriveRecoveryTest {
                     .put("sha256Checksum", sha256().digest(bytes).hexDigest())
                     .put("modifiedTime", "2026-11-27T18:00:00.000Z")
                 files[id] = Published(metadata, bytes)
+                session.completed = metadata
                 return json(metadata)
             }
             val found = files[uri.lastPathSegment] ?: return Response(404)
@@ -555,7 +513,9 @@ class DriveRecoveryTest {
         })
 
         private fun json(body: JSONObject): Response = Response(200, body.toString().encodeToByteArray())
-        private class Upload(val metadata: JSONObject, val bytes: ByteArrayOutputStream)
+        private class Upload(val metadata: JSONObject, val bytes: ByteArrayOutputStream) {
+            var completed: JSONObject? = null
+        }
         private class Published(val metadata: JSONObject, val bytes: ByteArray)
         private class Response(val code: Int, val bytes: ByteArray = byteArrayOf(), val headers: Map<String, String> = emptyMap())
 

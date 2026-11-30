@@ -18,7 +18,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -26,7 +25,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.data.ProjectSnapshot
-import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourcePosition
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.TimelineSpan
@@ -97,35 +95,6 @@ internal fun TimeDialog(title: String, position: Long, duration: Long, onDismiss
 }
 
 @Composable
-internal fun RangeDialog(selection: Selection?, position: Long, duration: Long, onDismiss: () -> Unit, onConfirm: (Selection) -> Unit) {
-    val beginning = rememberSaveable { selection?.start ?: position.coerceAtMost((duration - SAMPLE_RATE).coerceAtLeast(0)) }
-    val ending = rememberSaveable { selection?.end ?: (beginning + SAMPLE_RATE).coerceAtMost(duration) }
-    val initialStart = clock(beginning, true)
-    val initialEnd = clock(ending, true)
-    var start by rememberSaveable { mutableStateOf(initialStart) }
-    var end by rememberSaveable { mutableStateOf(initialEnd) }
-    val startFrame = if (start == initialStart) beginning else parseClock(start)
-    val endFrame = if (end == initialEnd) ending else parseClock(end)
-    val range = if (startFrame != null && endFrame != null && startFrame < endFrame && endFrame <= duration) {
-        Selection(startFrame, endFrame)
-    } else null
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Set waveform range") },
-        text = {
-            DialogColumn {
-                TimestampField(start, { start = it }, "Start time", duration)
-                TimestampField(end, { end = it }, "End time", duration)
-                if (range != null) Text(elapsed(range.length), color = Accent)
-            }
-        },
-        confirmButton = { TextButton(onClick = { range?.let(onConfirm) }, enabled = range != null) { Text("Set range") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
 private fun TimestampField(value: String, onChange: (String) -> Unit, label: String, duration: Long) {
     val frame = parseClock(value)
     val invalid = value.isNotBlank() && (frame == null || frame > duration)
@@ -140,50 +109,11 @@ private fun TimestampField(value: String, onChange: (String) -> Unit, label: Str
     )
 }
 
-@Composable
-internal fun SectionEntryDialog(position: Long, duration: Long, onDismiss: () -> Unit, onConfirm: (String, Long) -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var atPlayhead by rememberSaveable { mutableLongStateOf(position) }
-    var timestamp by rememberSaveable { mutableStateOf(clock(atPlayhead, true)) }
-    var useExactPlayhead by rememberSaveable { mutableStateOf(true) }
-    val frame = if (useExactPlayhead) atPlayhead else parseClock(timestamp)?.takeIf { it in 0..duration }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("New section") },
-        text = {
-            DialogColumn {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Section title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TimestampField(timestamp, { timestamp = it; useExactPlayhead = false }, "Start time", duration)
-                TextButton(onClick = {
-                    atPlayhead = position
-                    timestamp = clock(position, true)
-                    useExactPlayhead = true
-                }) { Text("Use playhead") }
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = title.isNotBlank() && frame != null, onClick = { frame?.let { onConfirm(title.trim(), it) } }) {
-                Text("Add section")
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun EffectPreviewButtons(
+internal fun EffectPlaybackButtons(
     model: StudioModel,
     adjustment: Any,
-    adjustedLabel: String,
-    available: Boolean = true,
     onPlay: (adjusted: Boolean) -> Unit,
 ) {
     val listening by model.listening.collectAsStateWithLifecycle()
@@ -201,21 +131,23 @@ internal fun EffectPreviewButtons(
         }
     }
 
-    LaunchedEffect(adjustment, available) {
+    LaunchedEffect(adjustment) {
         if (adjusted && playing && adjustment != lastPlayedAdjustment) {
             // Rendering uses an immutable timeline. Replay the excerpt after the slider settles.
             delay(250)
             if (adjusted && model.listening.value?.preview == true && adjustment != lastPlayedAdjustment) {
                 lastPlayedAdjustment = adjustment
-                if (available) onPlay(true) else model.stopPlayback()
+                onPlay(true)
             }
         }
     }
     if (listening?.preparing == true) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(onClick = { toggle(false) }) { Text(if (playing && !adjusted) "Stop" else "Bypassed") }
-        OutlinedButton(enabled = available, onClick = { toggle(true) }) {
-            Text(if (playing && adjusted) "Stop preview" else adjustedLabel)
+        OutlinedButton(onClick = { toggle(true) }) {
+            Text(if (playing && adjusted) "Stop" else "Play with effect")
+        }
+        OutlinedButton(onClick = { toggle(false) }) {
+            Text(if (playing && !adjusted) "Stop" else "Play without effect")
         }
     }
 }

@@ -8,9 +8,11 @@ import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -28,51 +30,66 @@ import java.util.concurrent.TimeUnit
 object DriveBackup {
     fun enqueueAutomatic(context: Context, projectId: String) {
         try {
-            enqueue(context.applicationContext, projectId, automatic = true)
+            enqueue(context.applicationContext, projectId)
         } catch (failure: RuntimeException) {
             // A scheduler failure must not turn a committed local edit into a failed operation.
             Log.w("DriveBackup", "Could not schedule an automatic backup", failure)
         }
     }
 
-    internal fun enqueueManual(context: Context, projectId: String) = enqueue(context, projectId, automatic = false)
+    internal fun backupWorkName(projectId: String, folder: DriveFolder): String =
+        "drive-auto-${folder.account}-${folder.id}-$projectId"
 
-    internal fun workName(projectId: String, folder: DriveFolder, automatic: Boolean): String {
-        val kind = if (automatic) "auto" else "manual"
-        return "drive-$kind-${folder.account}-${folder.id}-$projectId"
+    internal fun recoveryWorkName(folder: DriveFolder): String = "drive-recover-${folder.account}-${folder.id}"
+
+    fun scheduleRecovery(context: Context, folderChanged: Boolean = false) {
+        try {
+            val folder = DriveBackupStore(context).selection() ?: return
+            val input = workDataOf(RECOVER_LIBRARY to true, AUTOMATIC to true, FOLDER_ID to folder.id, ACCOUNT_ID to folder.account)
+            val workManager = WorkManager.getInstance(context)
+            val onDemand = OneTimeWorkRequestBuilder<DriveBackupWorker>()
+                .setInputData(input).setConstraints(wifiConstraints())
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS).build()
+            workManager.enqueueUniqueWork(recoveryWorkName(folder),
+                if (folderChanged) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, onDemand)
+            val recurring = PeriodicWorkRequestBuilder<DriveBackupWorker>(15, TimeUnit.MINUTES)
+                .setInputData(input).setConstraints(wifiConstraints()).setInitialDelay(15, TimeUnit.MINUTES).build()
+            workManager.enqueueUniquePeriodicWork("drive-recover-periodic", ExistingPeriodicWorkPolicy.UPDATE, recurring)
+        } catch (failure: RuntimeException) {
+            Log.w("DriveBackup", "Could not schedule automatic recovery", failure)
+        }
     }
 
-    private fun enqueue(context: Context, projectId: String, automatic: Boolean) {
+    private fun enqueue(context: Context, projectId: String) {
         val folder = DriveBackupStore(context).selection() ?: return
-        val network = Constraints.Builder().apply {
-            if (automatic) {
-                setRequiredNetworkRequest(
-                    NetworkRequest.Builder()
-                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                        .build(),
-                    NetworkType.UNMETERED,
-                )
-            } else {
-                setRequiredNetworkType(NetworkType.CONNECTED)
-            }
-        }.build()
         val work = OneTimeWorkRequestBuilder<DriveBackupWorker>()
-            .setInputData(workDataOf(PROJECT_ID to projectId, AUTOMATIC to automatic, FOLDER_ID to folder.id, ACCOUNT_ID to folder.account))
-            .setConstraints(network)
+            .setInputData(workDataOf(PROJECT_ID to projectId, AUTOMATIC to true, FOLDER_ID to folder.id, ACCOUNT_ID to folder.account))
+            .setConstraints(wifiConstraints())
             .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
-            .apply { if (automatic) setInitialDelay(10, TimeUnit.SECONDS) }
+            .setInitialDelay(10, TimeUnit.SECONDS)
             .build()
-        val policy = if (automatic) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
-        WorkManager.getInstance(context).enqueueUniqueWork(workName(projectId, folder, automatic), policy, work)
+        WorkManager.getInstance(context).enqueueUniqueWork(backupWorkName(projectId, folder), ExistingWorkPolicy.REPLACE, work)
     }
+
+    private fun wifiConstraints(): Constraints = Constraints.Builder().setRequiredNetworkRequest(
+        NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build(),
+        NetworkType.UNMETERED,
+    ).build()
 }
 
 class DriveBackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val projectId = inputData.getString(PROJECT_ID) ?: return@withContext Result.failure()
+        val projectId = inputData.getString(PROJECT_ID)
+        val recover = inputData.getBoolean(RECOVER_LIBRARY, false)
+        val mutex = when {
+            recover -> recoveryLock
+            projectId != null -> projectLocks.getOrPut(projectId) { Mutex() }
+            else -> return@withContext Result.failure()
+        }
         val automatic = inputData.getBoolean(AUTOMATIC, false)
-        val mutex = projectLocks.getOrPut(projectId) { Mutex() }
         mutex.withLock {
             val store = DriveBackupStore(applicationContext)
             val folder = store.selection() ?: return@withLock Result.success()
@@ -92,7 +109,8 @@ class DriveBackupWorker(context: Context, parameters: WorkerParameters) : Corout
                 network
             }
             try {
-                store.publish(folder, projectId, selectedNetwork) { complete, total ->
+                if (recover) store.recoverMissing(folder, selectedNetwork)
+                else store.publish(folder, requireNotNull(projectId), selectedNetwork) { complete, total ->
                     setProgress(workDataOf(COMPLETE to complete, TOTAL to total))
                 }
                 Result.success(workDataOf(FINISHED_AT to System.currentTimeMillis()))
@@ -118,21 +136,26 @@ class DriveBackupWorker(context: Context, parameters: WorkerParameters) : Corout
     }
 
     private fun failure(error: Exception): Result = Result.failure(
-        workDataOf(ERROR to driveErrorMessage(error), FINISHED_AT to System.currentTimeMillis()),
+        workDataOf(ERROR to driveErrorMessage(error), FINISHED_AT to System.currentTimeMillis(),
+            RECONNECT to (error is DriveAuthorizationRequired || error is ApiException &&
+                error.statusCode == CommonStatusCodes.INTERNAL_ERROR)),
     )
 
     private companion object {
         val projectLocks = ConcurrentHashMap<String, Mutex>()
+        val recoveryLock = Mutex()
     }
 }
 
 internal const val PROJECT_ID = "projectId"
+private const val RECOVER_LIBRARY = "recoverLibrary"
 internal const val FOLDER_ID = "folderId"
 internal const val ACCOUNT_ID = "accountId"
 internal const val AUTOMATIC = "automatic"
 internal const val COMPLETE = "complete"
 internal const val TOTAL = "total"
 internal const val ERROR = "error"
+internal const val RECONNECT = "reconnect"
 internal const val FINISHED_AT = "finishedAt"
 
 internal fun driveErrorMessage(error: Exception): String = when (error) {

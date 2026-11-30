@@ -63,6 +63,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.R
 import dev.narratr.backup.DriveBackupDialog
+import dev.narratr.backup.BackupFilesDialog
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.TakeKind
 import dev.narratr.export.ExportDestination
@@ -97,6 +98,7 @@ internal fun NarratrApp(model: StudioModel) {
     val capture by RecordingService.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var driveOpen by rememberSaveable(selected) { mutableStateOf(false) }
+    var backupFilesOpen by rememberSaveable(selected) { mutableStateOf(false) }
     var settingsOpen by rememberSaveable(selected) { mutableStateOf(false) }
     var newProject by rememberSaveable(selected) { mutableStateOf(false) }
     var exportProjectId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -146,7 +148,8 @@ internal fun NarratrApp(model: StudioModel) {
                     remember(id) { model.repository.observeProject(id) }.collectAsStateWithLifecycle(initialValue = null).value
                 }
                 when {
-                    settingsOpen -> GlobalSettings(model, onDrive = { driveOpen = true }) { settingsOpen = false }
+                    settingsOpen -> GlobalSettings(model, onDrive = { driveOpen = true },
+                        onBackupFiles = { backupFilesOpen = true }) { settingsOpen = false }
                     id == null -> screenState.SaveableStateProvider("library") {
                         val books by model.library.collectAsStateWithLifecycle(initialValue = null)
                         val exporting by model.exporting.collectAsStateWithLifecycle()
@@ -184,11 +187,14 @@ internal fun NarratrApp(model: StudioModel) {
         }
     }
     if (driveOpen) {
-        DriveBackupDialog(
+        DriveBackupDialog(projectId = selected, onDismiss = { driveOpen = false })
+    }
+    if (backupFilesOpen) {
+        BackupFilesDialog(
             projectId = selected,
-            onDismiss = { driveOpen = false },
+            onDismiss = { backupFilesOpen = false },
             onRestored = { id ->
-                driveOpen = false
+                backupFilesOpen = false
                 model.open(id)
             },
         )
@@ -196,7 +202,7 @@ internal fun NarratrApp(model: StudioModel) {
 }
 
 @Composable
-private fun GlobalSettings(model: StudioModel, onDrive: () -> Unit, onDismiss: () -> Unit) {
+private fun GlobalSettings(model: StudioModel, onDrive: () -> Unit, onBackupFiles: () -> Unit, onDismiss: () -> Unit) {
     val enabled by model.promptForRoomTone.collectAsStateWithLifecycle()
     BackHandler(onBack = onDismiss)
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().background(Background)) {
@@ -229,6 +235,7 @@ private fun GlobalSettings(model: StudioModel, onDrive: () -> Unit, onDismiss: (
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Muted)
                 }
             }
+            TextButton(onClick = onBackupFiles) { Text("Backup files") }
         }
     }
 }

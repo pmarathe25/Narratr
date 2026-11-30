@@ -9,9 +9,7 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.horizontalDrag
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,6 +41,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.customActions
@@ -56,6 +55,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
@@ -162,9 +162,7 @@ internal fun Waveform(
     onSelect: ((Selection) -> Unit)?,
     onSelectionFinished: (Selection) -> Unit = {},
     takeRegions: List<TakeRegion> = emptyList(),
-    expandedRegion: String? = null,
-    onTakeRegion: (String) -> Unit = {},
-    onChooseTakePoint: (Long) -> Unit = {},
+    currentTakeIds: Set<String> = emptySet(),
 ) {
     val (start, length) = window
     val end = window.end
@@ -207,10 +205,8 @@ internal fun Waveform(
     val currentWindow by rememberUpdatedState(window)
     val duration by rememberUpdatedState(total)
     val visibleRegions = remember(takeRegions, window) { takeRegions.filter { it.isVisibleIn(window) } }
-    val pointFrames = remember(visibleRegions) { visibleRegions.filter { it.start == it.end }.groupBy { it.start } }
+    val takeStarts = remember(visibleRegions, start) { visibleRegions.map { maxOf(it.start, start) }.distinct() }
     val hitRegions by rememberUpdatedState(visibleRegions)
-    val choosePoint by rememberUpdatedState(onChooseTakePoint)
-    val openRegion by rememberUpdatedState(onTakeRegion)
     val seek by rememberUpdatedState(onSeek)
     val transform by rememberUpdatedState(onWindow)
     val layout = remember(book.timeline.spans) { TimelineLayout(book.timeline.spans) }
@@ -246,9 +242,9 @@ internal fun Waveform(
                         actions += CustomAccessibilityAction("Zoom in") { zoom(2f) }
                         actions += CustomAccessibilityAction("Zoom out") { zoom(.5f) }
                     }
-                    pointFrames.minByOrNull { abs(it.key - playhead) }?.let { (frame, points) ->
-                        actions += CustomAccessibilityAction("Open takes at ${clock(frame, true)}") {
-                            if (points.size == 1) openRegion(points.first().id) else choosePoint(frame)
+                    takeStarts.sortedBy { abs(it - playhead) }.take(3).forEach { frame ->
+                        actions += CustomAccessibilityAction("Go to takes at ${clock(frame, true)}") {
+                            seek(frame)
                             true
                         }
                     }
@@ -307,15 +303,8 @@ internal fun Waveform(
                                             }
                                         } else emptyList()
                                         val point = points.minByOrNull { it.second }?.first
-                                        val bracket = if (point == null && bottom <= 24.dp.toPx())
-                                            hitRegions.filter { frame in it.start until it.end }.minByOrNull { it.end - it.start }
-                                        else null
-                                        when {
-                                            point != null && points.count { it.first.start == point.start } > 1 -> choosePoint(point.start)
-                                            point != null -> openRegion(point.id)
-                                            bracket != null -> openRegion(bracket.id)
-                                            duration != 0L -> seek(frame)
-                                        }
+                                        if (point != null) seek(point.start)
+                                        else if (duration != 0L) seek(frame)
                                     }
                                     finger.consume()
                                 }
@@ -418,7 +407,7 @@ internal fun Waveform(
                         for (region in visibleRegions) {
                             val left = x(region.start).coerceAtLeast(0f)
                             val right = x(region.end).coerceAtMost(size.width)
-                            val ink = if (region.id == expandedRegion) TakeInk else TakeInk.copy(alpha = .8f)
+                            val ink = if (region.id in currentTakeIds) TakeInk else TakeInk.copy(alpha = .8f)
                             val base = size.height - 2.dp.toPx()
                             if (region.start == region.end) {
                                 val at = left.coerceIn(0f, size.width)
@@ -507,7 +496,7 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                     when (it) {
                         BandStyle.Plain -> "saved range"
                         BandStyle.Enabled -> "effects enabled"
-                        BandStyle.Bypassed -> "effects bypassed"
+                        BandStyle.Bypassed -> "effects off"
                         BandStyle.Overridden -> "effects overridden"
                     }
                 }
@@ -566,18 +555,90 @@ private fun TimeRuler(window: WaveWindow, total: Long, selection: Selection?, on
                 }
             }
         }) {
-        Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).height(if (lanes.isEmpty()) 48.dp else 32.dp).padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            val ticks = if (emptyEdit) listOf(0L) else listOf(window.start, window.frame(.5f), window.end)
-            for (frame in ticks) {
-                if (frame == window.frame(.5f) && hiddenCount > 0) {
-                    Text("+$hiddenCount ›", Modifier.clip(RoundedCornerShape(6.dp)).background(MeterFace)
-                        .clickable(role = Role.Button, onClickLabel = "Show more selection lanes") {
-                            page = (page + 1) % ((lanes.size + 2) / 3)
-                        }.semantics { contentDescription = if (hiddenCount == 1) "Show 1 more selection" else "Show $hiddenCount more selections" }.padding(horizontal = 8.dp, vertical = 4.dp),
-                        color = MeterInk, style = MaterialTheme.typography.labelMedium)
-                } else Text(clock(frame, precise = window.length < 4L * SAMPLE_RATE),
-                    color = MeterInk, style = MaterialTheme.typography.labelSmall)
+        RulerLabels(window, selection, emptyEdit, hiddenCount,
+            Modifier.fillMaxWidth().align(Alignment.TopCenter).height(if (lanes.isEmpty()) 48.dp else 32.dp),
+            onPage = { page = (page + 1) % ((lanes.size + 2) / 3) })
+    }
+}
+
+@Composable
+private fun RulerLabels(window: WaveWindow, selection: Selection?, emptyEdit: Boolean, hiddenCount: Int,
+                        modifier: Modifier, onPage: () -> Unit) {
+    val middle = window.frame(.5f)
+    val ticks = if (emptyEdit) listOf(0L) else listOf(window.start, middle, window.end)
+    val frameLabels = ticks.filter { hiddenCount == 0 || it != middle }
+    val endpoints = selection?.let { listOf("Selection start" to it.start, "Selection end" to it.end) }.orEmpty()
+    val precise = window.length < 4L * SAMPLE_RATE
+    Layout(modifier = modifier, content = {
+        for ((label, frame) in endpoints) {
+            val time = clock(frame, precise = true)
+            val shortTime = time.removeSuffix(".000")
+            val text = when {
+                frame < window.start -> "‹ $shortTime"
+                frame > window.end -> "$shortTime ›"
+                else -> shortTime
+            }
+            Text(text,
+                Modifier.clip(RoundedCornerShape(4.dp)).background(MeterInk)
+                    .semantics { contentDescription = "$label $time" }.padding(horizontal = 4.dp, vertical = 2.dp),
+                color = MeterFace, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (hiddenCount > 0) {
+            Text("+$hiddenCount ›", Modifier.clip(RoundedCornerShape(6.dp)).background(MeterFace)
+                .clickable(role = Role.Button, onClickLabel = "Show more selection lanes", onClick = onPage)
+                .semantics { contentDescription = if (hiddenCount == 1) "Show 1 more selection" else "Show $hiddenCount more selections" }
+                .padding(horizontal = 8.dp, vertical = 4.dp), color = MeterInk, style = MaterialTheme.typography.labelMedium,
+                maxLines = 1)
+        }
+        for (frame in frameLabels) Text(clock(frame, precise), color = MeterInk,
+            style = MaterialTheme.typography.labelSmall, maxLines = 1)
+    }) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val padding = minOf(4.dp.roundToPx(), width / 2)
+        val gap = minOf(4.dp.roundToPx(), (width - padding * 2) / 4)
+        val availableWidth = width - padding * 2
+        val loose = constraints.copy(minWidth = 0, minHeight = 0, maxWidth = availableWidth)
+        fun x(frame: Long): Int {
+            val offset = frame.coerceIn(window.start, window.end) - window.start
+            return (offset.toDouble() / window.length * width).roundToLong().toInt()
+        }
+        val pager = if (hiddenCount > 0) measurables[endpoints.size].measure(loose.copy(maxWidth = availableWidth / 3)) else null
+        // Reserve room at the end for effect-lane paging while the selection times are shown.
+        val edgeRight = width - padding - (pager?.let { it.width + gap } ?: 0)
+        val edgeSpace = (edgeRight - padding).coerceAtLeast(0)
+        val edges = measurables.take(endpoints.size).map {
+            it.measure(loose.copy(maxWidth = ((edgeSpace - gap) / 2).coerceAtLeast(0)))
+        }
+        val positions = edges.mapIndexed { index, chip ->
+            (x(endpoints[index].second) - chip.width / 2).coerceIn(padding, (edgeRight - chip.width).coerceAtLeast(padding))
+        }.toMutableList()
+        if (edges.size == 2 && positions[1] < positions[0] + edges[0].width + gap) {
+            // Keep a short range's labels apart and center the pair over the selection.
+            val pairWidth = edges[0].width + gap + edges[1].width
+            val center = (x(endpoints[0].second) + x(endpoints[1].second)) / 2
+            positions[0] = (center - pairWidth / 2).coerceIn(padding, (edgeRight - pairWidth).coerceAtLeast(padding))
+            positions[1] = positions[0] + edges[0].width + gap
+        }
+        val labels = measurables.takeLast(frameLabels.size).map { it.measure(loose) }
+        layout(width, height) {
+            val occupied = mutableListOf<IntRange>()
+            for ((index, chip) in edges.withIndex()) {
+                chip.place(positions[index], (height - chip.height) / 2)
+                occupied += positions[index] until (positions[index] + chip.width)
+            }
+            if (pager != null) {
+                val left = if (edges.isEmpty()) (width - pager.width) / 2 else width - padding - pager.width
+                pager.place(left, (height - pager.height) / 2)
+                occupied += left until (left + pager.width)
+            }
+            for ((index, label) in labels.withIndex()) {
+                val left = (x(frameLabels[index]) - label.width / 2).coerceIn(padding, width - padding - label.width)
+                if (occupied.none { left < it.last + 1 + gap && left + label.width + gap > it.first }) {
+                    label.place(left, (height - label.height) / 2)
+                    occupied += left until (left + label.width)
+                }
             }
         }
     }

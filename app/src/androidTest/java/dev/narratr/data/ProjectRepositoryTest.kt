@@ -166,7 +166,8 @@ class ProjectRepositoryTest {
             database.version = 1
         }
         val database = Room.databaseBuilder(context, ProjectDatabase::class.java, name)
-            .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION, PROJECT_DELETION_MIGRATION)
+            .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION, PROJECT_DELETION_MIGRATION,
+                DELETED_PROJECTS_MIGRATION)
             .build()
         try {
             val dao = database.projects()
@@ -174,6 +175,7 @@ class ProjectRepositoryTest {
             assertEquals(42L, row.updatedAt)
             assertNull(row.title)
             assertTrue(dao.playheads(row.id).isEmpty())
+            assertTrue(!dao.canRecoverProject(row.id))
             withContext(Dispatchers.IO) {
                 dao.snapshotParts(row.id).use { cursor ->
                     assertEquals(1, cursor.count)

@@ -1,7 +1,6 @@
 package dev.narratr.backup
 
 import android.accounts.AccountManager
-import android.os.ParcelFileDescriptor
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -13,11 +12,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,7 +27,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,43 +39,34 @@ import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import dev.narratr.data.ProjectRepository
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.withContext
-import java.io.IOException
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
-private enum class DriveDestination { Default, Custom, Reconnect }
+private enum class DriveDestination { Folder, Reconnect }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (String) -> Unit) {
+fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val store = remember(context) { DriveBackupStore(context.applicationContext) }
     val authorization = remember(context) { DriveAuthorization(context) }
     val workManager = remember(context) { WorkManager.getInstance(context) }
     var folder by remember { mutableStateOf(store.selection()) }
-    val work = remember(projectId, folder, workManager) {
+    val backups = remember(projectId, folder, workManager) {
         val selected = folder
         if (projectId == null || selected == null) flowOf(emptyList())
-        else combine(
-            workManager.getWorkInfosForUniqueWorkFlow(DriveBackup.workName(projectId, selected, automatic = false)),
-            workManager.getWorkInfosForUniqueWorkFlow(DriveBackup.workName(projectId, selected, automatic = true)),
-        ) { manual, automatic -> manual + automatic }
+        else workManager.getWorkInfosForUniqueWorkFlow(DriveBackup.backupWorkName(projectId, selected))
     }
-    val workInfo by work.collectAsState(initial = emptyList())
+    val recovery = remember(folder, workManager) {
+        val selected = folder
+        if (selected == null) flowOf(emptyList())
+        else workManager.getWorkInfosForUniqueWorkFlow(DriveBackup.recoveryWorkName(selected))
+    }
+    val backupWork by backups.collectAsState(initial = emptyList())
+    val recoveryWork by recovery.collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
-    var backups by remember(folder) { mutableStateOf(emptyList<DriveBackupEntry>()) }
-    var refresh by remember { mutableStateOf(0) }
-    var loadingBackups by remember { mutableStateOf(false) }
-    var listError by remember(folder) { mutableStateOf<String?>(null) }
     var accountName by rememberSaveable { mutableStateOf(store.pickerAccount()) }
-    var destination by rememberSaveable { mutableStateOf(DriveDestination.Custom) }
+    var destination by rememberSaveable { mutableStateOf(DriveDestination.Folder) }
     var expectedAccount by rememberSaveable { mutableStateOf<String?>(null) }
     var pickedFolderId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestAccount by rememberSaveable { mutableStateOf(false) }
@@ -89,43 +74,24 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
     var selectGoogleAccount by rememberSaveable { mutableStateOf(false) }
     var awaitingResult by rememberSaveable { mutableStateOf(false) }
     var authorizing by remember { mutableStateOf(false) }
-    var needsAuthorization by remember(folder) { mutableStateOf(false) }
-    var restoringId by remember { mutableStateOf<String?>(null) }
-    var restoreJob by remember { mutableStateOf<Job?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    val running = workInfo.firstOrNull { it.state == WorkInfo.State.RUNNING }
-    val queued = workInfo.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }
-    val succeeded = workInfo.filter { it.state == WorkInfo.State.SUCCEEDED }.map { it.id }
-    val workError = if (running == null) {
-        workInfo.maxByOrNull { it.outputData.getLong(FINISHED_AT, 0) }?.outputData?.getString(ERROR)
-    } else null
-    val visibleError = error ?: listError ?: workError
-
-    LaunchedEffect(folder, refresh, succeeded) {
-        val selected = folder ?: return@LaunchedEffect
-        loadingBackups = true
-        try {
-            backups = store.list(selected)
-            needsAuthorization = false
-            listError = null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            needsAuthorization = failure is DriveAuthorizationRequired ||
-                (failure is ApiException && failure.statusCode == CommonStatusCodes.INTERNAL_ERROR)
-            listError = driveErrorMessage(failure)
-        } finally {
-            loadingBackups = false
-        }
-    }
+    val running = backupWork.firstOrNull { it.state == WorkInfo.State.RUNNING }
+    val recovering = recoveryWork.any { it.state == WorkInfo.State.RUNNING }
+    val recoveryResult = recoveryWork.maxByOrNull { it.outputData.getLong(FINISHED_AT, 0) }?.outputData
+    val backupResult = backupWork.maxByOrNull { it.outputData.getLong(FINISHED_AT, 0) }?.outputData
+    val recoveryError = recoveryResult?.getString(ERROR)?.takeUnless { recovering }
+    val backupError = backupResult?.getString(ERROR)?.takeUnless { running != null }
+    val visibleError = error ?: recoveryError ?: backupError
+    val needsAuthorization = folder != null &&
+        (recoveryError != null && recoveryResult?.getBoolean(RECONNECT, false) == true ||
+            backupError != null && backupResult?.getBoolean(RECONNECT, false) == true)
 
     suspend fun select(result: AuthorizationResult) {
         val token = result.accessToken ?: throw DriveAuthorizationRequired()
         val previous = if (destination == DriveDestination.Reconnect) requireNotNull(folder) else null
         val id = when (destination) {
-            DriveDestination.Default -> null
-            DriveDestination.Reconnect -> previous?.id
-            DriveDestination.Custom -> pickedFolderId ?: result.tokenResponseParams?.getString("picked_file_ids")
+            DriveDestination.Reconnect -> requireNotNull(previous).id
+            DriveDestination.Folder -> pickedFolderId ?: result.tokenResponseParams?.getString("picked_file_ids")
                 ?.trim()?.takeIf { it.isNotEmpty() && ',' !in it }
                 ?: throw DriveBackupDataException("Google Drive did not return a folder. Choose one folder and confirm.")
         }
@@ -144,9 +110,8 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
             return
         }
         accountName = folder?.email
-        needsAuthorization = false
         error = null
-        refresh++
+        DriveBackup.scheduleRecovery(context, folderChanged = true)
         ProjectRepository.open(context).listProjectIds().forEach { projectId ->
             DriveBackup.enqueueAutomatic(context, projectId)
         }
@@ -190,7 +155,7 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
             try {
                 val result = authorization.authorize(
                     name,
-                    pickFolder = destination == DriveDestination.Custom && pickedFolderId == null,
+                    pickFolder = destination == DriveDestination.Folder && pickedFolderId == null,
                     selectAccount = selectAccount,
                 )
                 val pending = result.pendingIntent
@@ -262,205 +227,55 @@ fun DriveBackupDialog(projectId: String?, onDismiss: () -> Unit, onRestored: (St
         }
     }
 
-    val summaries by remember(context) { ProjectRepository.open(context).observeProjectSummaries() }
-        .collectAsState(initial = emptyList())
-    var choosingProject by rememberSaveable { mutableStateOf(false) }
-    var savingProject by rememberSaveable { mutableStateOf<String?>(null) }
-    var documentStatus by remember { mutableStateOf<String?>(null) }
-    var documentJob by remember { mutableStateOf<Job?>(null) }
-    fun transfer(status: String, action: suspend () -> Unit) {
-        error = null
-        documentStatus = status
-        documentJob = scope.launch {
-            try {
-                action()
-            } catch (cancelled: CancellationException) {
-                documentStatus = null
-                throw cancelled
-            } catch (failure: Exception) {
-                documentStatus = null
-                error = failure.localizedMessage ?: "Couldn’t transfer the backup file."
-            } finally {
-                documentJob = null
-            }
-        }
-    }
-    val saveDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val id = savingProject
-        savingProject = null
-        if (uri != null && id != null) transfer("Saving…") {
-            withContext(Dispatchers.IO) {
-                val descriptor = context.contentResolver.openFileDescriptor(uri, "w")
-                    ?: throw IOException("The selected provider could not open the backup file.")
-                ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
-                    try {
-                        // Cloud providers can return a write-only pipe. Existing regular files need truncation.
-                        if (descriptor.statSize > 0) output.channel.truncate(0)
-                        ProjectBackupFile(context).save(id, output)
-                    } catch (failure: Exception) {
-                        runCatching { descriptor.closeWithError("Incomplete Narratr backup") }
-                        throw failure
-                    }
-                }
-            }
-            documentStatus = "Backup saved."
-        }
-    }
-    val openDocument = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) transfer("Restoring…") {
-            val id = withContext(Dispatchers.IO) {
-                val source = context.contentResolver.openInputStream(uri)
-                    ?: throw IOException("The selected provider could not open the backup file.")
-                source.use { ProjectBackupFile(context).restore(it) }
-            }
-            onRestored(id)
-        }
-    }
-    fun saveFile(id: String) {
-        choosingProject = false
-        savingProject = id
-        val name = summaries.find { it.id == id }?.title?.take(120)?.replace('/', '-') ?: "Audiobook"
-        saveDocument.launch("$name.narratr")
-    }
-    if (choosingProject) {
-        AlertDialog(onDismissRequest = { choosingProject = false }, title = { Text("Choose an audiobook") },
-            text = {
-                LazyColumn {
-                    items(summaries, key = { it.id }) { project ->
-                        TextButton(onClick = { saveFile(project.id) }) { Text(project.title) }
-                    }
-                }
-            }, confirmButton = { TextButton(onClick = { choosingProject = false }) { Text("Cancel") } })
-    }
+    LaunchedEffect(context) { DriveBackup.scheduleRecovery(context) }
     val picking = awaitingResult || authorizing || requestAccount || retryAuthorization
-    val dates = remember { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault()) }
-    val closeEnabled = !picking && restoringId == null && documentJob == null
-    Dialog(onDismissRequest = { if (closeEnabled) onDismiss() }) {
+    Dialog(onDismissRequest = { if (!picking) onDismiss() }) {
         Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
             Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Drive backups",
-                    style = MaterialTheme.typography.headlineSmall)
-                val selected = folder
-                LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (selected != null) {
-                                Text(selected.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                            val shownAccount = selected?.email ?: accountName
-                            if (shownAccount != null) {
-                                Text(shownAccount, style = MaterialTheme.typography.bodySmall)
-                            }
-                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (selected == null || !store.isDefault(selected) || visibleError != null) {
-                                    Button(onClick = { connect(DriveDestination.Default) }, enabled = closeEnabled) {
-                                        Text("Use Narratr Backups")
-                                    }
-                                }
-                                TextButton(onClick = { connect(DriveDestination.Custom) }, enabled = closeEnabled) {
-                                    Text(if (selected == null) "Choose Drive folder" else "Change folder")
-                                }
-                                if (selected != null && needsAuthorization) {
-                                    Button(onClick = { connect(DriveDestination.Reconnect) }, enabled = closeEnabled) { Text("Reconnect") }
-                                }
-                                if (shownAccount != null || visibleError != null) {
-                                    TextButton(onClick = { connect(DriveDestination.Default, switchAccount = true) }, enabled = closeEnabled) { Text("Switch account") }
-                                }
-                                if (projectId != null && selected != null) {
-                                    Button(enabled = closeEnabled && !needsAuthorization && running == null && !queued, onClick = {
-                                        error = null
-                                        try {
-                                            DriveBackup.enqueueManual(context, projectId)
-                                        } catch (failure: Exception) {
-                                            error = driveErrorMessage(failure)
-                                        }
-                                    }) { Text("Back up now") }
-                                }
-                            }
+                Text("Drive backups", style = MaterialTheme.typography.headlineSmall)
+                folder?.let { selected ->
+                    Text(selected.name, style = MaterialTheme.typography.titleMedium, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                }
+                val shownAccount = folder?.email ?: accountName
+                shownAccount?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
-                            if (picking || restoringId != null || loadingBackups) {
-                                LinearProgressIndicator(Modifier.fillMaxWidth())
-                            }
-                            val progress = running?.progress
-                            if (progress != null) {
-                                val total = progress.getInt(TOTAL, 0)
-                                val complete = progress.getInt(COMPLETE, 0)
-                                if (total > 0) {
-                                    LinearProgressIndicator(progress = { complete.toFloat() / total }, modifier = Modifier.fillMaxWidth())
-                                    Text("Backing up audio · $complete of $total files", style = MaterialTheme.typography.bodySmall)
-                                } else {
-                                    Text("Backing up to Drive…", style = MaterialTheme.typography.bodySmall)
-                                }
-                            } else if (queued) {
-                                Text("Backup queued", style = MaterialTheme.typography.bodySmall)
-                            }
-                            visibleError?.let {
-                                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-                            }
-                            HorizontalDivider()
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(onClick = {
-                                    val id = projectId ?: summaries.singleOrNull()?.id
-                                    if (id != null) saveFile(id) else choosingProject = true
-                                }, enabled = closeEnabled && summaries.isNotEmpty()) { Text("Save backup file") }
-                                TextButton(onClick = { openDocument.launch(arrayOf("*/*")) },
-                                    enabled = closeEnabled) { Text("Open backup file") }
-                            }
-                            documentStatus?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                            if (selected != null) {
-                                HorizontalDivider()
-                                Text("Restore a backup", style = MaterialTheme.typography.titleMedium)
-                                if (backups.isEmpty() && !loadingBackups && error == null && listError == null) {
-                                    Text("No completed backups in this folder.", style = MaterialTheme.typography.bodyMedium)
-                                }
-                            }
-                        }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (needsAuthorization) {
+                        Button(onClick = { connect(DriveDestination.Reconnect) }, enabled = !picking) { Text("Reconnect") }
                     }
-                    if (selected != null) {
-                        items(backups, key = { it.id }) { backup ->
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(backup.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Text(dates.format(backup.modifiedAt), style = MaterialTheme.typography.bodySmall)
-                                }
-                                TextButton(enabled = closeEnabled, onClick = {
-                                    error = null
-                                    restoringId = backup.id
-                                    restoreJob = scope.launch {
-                                        try {
-                                            onRestored(store.restore(selected, backup.id))
-                                        } catch (cancelled: CancellationException) {
-                                            throw cancelled
-                                        } catch (failure: Exception) {
-                                            error = driveErrorMessage(failure)
-                                        } finally {
-                                            restoringId = null
-                                            restoreJob = null
-                                        }
-                                    }
-                                }) { Text(if (restoringId == backup.id) "Restoring…" else "Restore") }
-                            }
+                    if (folder == null) {
+                        Button(onClick = { connect(DriveDestination.Folder) }, enabled = !picking) {
+                            Text("Choose Drive folder")
+                        }
+                    } else {
+                        TextButton(onClick = { connect(DriveDestination.Folder) }, enabled = !picking) { Text("Change folder") }
+                    }
+                    if (shownAccount != null || visibleError != null) {
+                        TextButton(onClick = { connect(DriveDestination.Folder, switchAccount = true) }, enabled = !picking) {
+                            Text("Switch account")
                         }
                     }
                 }
+                if (picking) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                } else if (recovering) {
+                    Text("Checking Drive for audiobooks…", style = MaterialTheme.typography.bodySmall)
+                } else if (running != null) {
+                    val total = running.progress.getInt(TOTAL, 0)
+                    val complete = running.progress.getInt(COMPLETE, 0)
+                    if (total > 0) {
+                        LinearProgressIndicator(progress = { complete.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+                    }
+                    Text("Backing up to Drive…", style = MaterialTheme.typography.bodySmall)
+                } else if (folder != null && visibleError == null) {
+                    Text("Automatic on Wi-Fi", style = MaterialTheme.typography.bodySmall)
+                }
+                visibleError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    if (selected != null) {
-                        TextButton(enabled = closeEnabled && !loadingBackups, onClick = {
-                            error = null
-                            listError = null
-                            refresh++
-                        }) {
-                            Text("Refresh")
-                        }
-                    }
-                    if (documentJob != null || restoringId != null) {
-                        TextButton(onClick = { (documentJob ?: restoreJob)?.cancel() }) { Text("Cancel") }
-                    } else {
-                        TextButton(onClick = onDismiss, enabled = closeEnabled) { Text("Close") }
-                    }
+                    TextButton(onClick = onDismiss, enabled = !picking) { Text("Close") }
                 }
             }
         }

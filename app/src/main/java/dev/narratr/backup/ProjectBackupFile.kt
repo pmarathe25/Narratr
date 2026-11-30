@@ -48,12 +48,14 @@ internal fun chunkSizes(project: ProjectSnapshot): Map<String, Long> {
 }
 
 
-internal suspend fun restoreBackupCopy(
+internal suspend fun restoreBackupAudio(
     context: Context,
     project: ProjectSnapshot,
     beforeCommit: suspend () -> Unit,
+    keepProjectId: Boolean = false,
+    repository: ProjectRepository = ProjectRepository.open(context),
     writeChunk: suspend (String, File) -> Unit,
-): String {
+): String? {
     val relativeDir = "takes/restored-${UUID.randomUUID()}"
     val directory = File(context.filesDir, relativeDir)
     if (!directory.mkdirs()) throw IOException("Could not create storage for the restored project.")
@@ -72,9 +74,10 @@ internal suspend fun restoreBackupCopy(
         beforeCommit()
         currentCoroutineContext().ensureActive()
         return withContext(NonCancellable) {
-            val restored = ProjectRepository.open(context).restoreProject(copy, title = "${copy.title} (restored)")
-            committed = true
-            restored.id
+            val id = if (keepProjectId) repository.recoverProjectIfMissing(copy)
+            else repository.restoreProject(copy, title = "${copy.title} (restored)").id
+            committed = id != null
+            id
         }
     } finally {
         if (!committed) directory.deleteRecursively()
@@ -133,7 +136,7 @@ internal class ProjectBackupFile(private val context: Context) {
             manifest.delete()
         }
         val sizes = chunkSizes(project)
-        restoreBackupCopy(context, project, beforeCommit = {
+        restoreBackupAudio(context, project, beforeCommit = {
             val actual = hash.digest()
             hashed.on(false)
             val expected = ByteArray(actual.size)
@@ -144,7 +147,7 @@ internal class ProjectBackupFile(private val context: Context) {
                 copyExactly(data, file, sizes.getValue(path), buffer)
                 file.fd.sync()
             }
-        }
+        } ?: error("A backup file must create a new project.")
     }
 
     private suspend fun copyExactly(input: InputStream, output: OutputStream, length: Long, buffer: ByteArray) {

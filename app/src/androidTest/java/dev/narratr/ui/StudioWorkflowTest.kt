@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performSemanticsAction
@@ -21,17 +22,20 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -114,7 +118,7 @@ class StudioWorkflowTest {
             compose.onNodeWithText("New audiobook").performClick()
             compose.onNode(hasSetTextAction()).performTextInput("Walkthrough")
             compose.onNodeWithText("Create").performClick()
-            val record = compose.onNodeWithText("Record")
+            val record = compose.onNodeWithContentDescription("Record at end")
             compose.waitUntil(15_000) { runCatching { record.fetchSemanticsNode() }.isSuccess }
             record.performClick()
             compose.onNodeWithText("Record background sample").performClick()
@@ -140,7 +144,7 @@ class StudioWorkflowTest {
             assertTrue(narration.frameCount > 0)
             assertEquals(narration.frameCount, saved.durationFrames)
 
-            compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Play").fetchSemanticsNode() }.isSuccess }
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithContentDescription("Play").fetchSemanticsNode() }.isSuccess }
             compose.onNodeWithText("Review take").assertDoesNotExist()
             val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
             list.performScrollToNode(hasContentDescription("Enable Noise reduction"))
@@ -177,7 +181,7 @@ class StudioWorkflowTest {
         }
     }
 
-    @Test fun jumpFromASectionClearsTheOldPassageAndShowsTheWaveform() {
+    @Test fun jumpingToSectionMovesThePlayheadWithoutScrollingTheView() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val model = StudioModel(app)
         val second = SAMPLE_RATE.toLong()
@@ -189,21 +193,43 @@ class StudioWorkflowTest {
             effectSelections = listOf(EffectScope(passage = listOf(SourceRange(take.id, 0, second)))),
         ))
         compose.setContent { Editor(book, CaptureState(), model, {}, {}, { _, _ -> }) }
+        val overlay = compose.onNode(hasContentDescription("Record with overlay") and hasAnyAncestor(hasScrollToIndexAction()))
+        val overlayBounds = overlay.fetchSemanticsNode().boundsInRoot
+        compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
+        compose.onNodeWithContentDescription("Delete selected audio").assertDoesNotExist()
         val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
         list.performScrollToNode(hasText("Selection"))
         compose.onNodeWithText("Selection").performClick()
-        compose.onNodeWithText("Play selection").assertExists()
-        list.performScrollToNode(hasContentDescription("Sections"))
-        compose.onNodeWithContentDescription("Sections").performClick()
+        list.performScrollToIndex(0)
+        compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
+        compose.onNodeWithContentDescription("Record take").assertIsEnabled()
+        compose.onNodeWithContentDescription("Delete selected audio").assertIsEnabled()
+        assertEquals(overlayBounds, overlay.assertIsEnabled().fetchSemanticsNode().boundsInRoot)
+        val heading = hasText("Chapter 0") and !hasClickAction()
+        list.performScrollToNode(heading)
+        compose.onNode(heading).assertIsDisplayed().performTouchInput { click() }
+        compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
+        compose.onNodeWithContentDescription("Section list").assertDoesNotExist()
+        list.performScrollToNode(hasText("Section"))
+        compose.onNodeWithText("Section").performScrollTo().performClick()
         compose.onNode(isDialog()).assertDoesNotExist()
         val inSections = hasAnyAncestor(hasContentDescription("Section list"))
         compose.onNodeWithContentDescription("Section list").performScrollToNode(hasText("Target chapter"))
-        compose.onNode(inSections and hasText("Target chapter")).performClick()
+        val destination = compose.onNode(inSections and hasText("Target chapter")).performScrollTo()
+        val rowBounds = destination.fetchSemanticsNode().boundsInRoot
+        destination.performClick().assertIsSelected()
+        assertEquals(rowBounds, destination.fetchSemanticsNode().boundsInRoot)
+        list.performScrollToNode(hasText("0:48.0"))
         compose.onNodeWithText("0:48.0").assertIsDisplayed()
-        compose.onNodeWithText("Play selection").assertDoesNotExist()
+        list.performScrollToNode(hasContentDescription("Waveform, 0:00 to 0:12"))
+        compose.onNodeWithContentDescription("Waveform, 0:00 to 0:12").assertIsDisplayed()
+        list.performScrollToIndex(0)
+        compose.onNodeWithContentDescription("Play selection").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
+        compose.onNodeWithContentDescription("Delete selected audio").assertDoesNotExist()
     }
 
-    @Test fun sectionTabUsesThePlayheadAndItsListSwitchesThePreview() {
+    @Test fun sectionTabUsesThePlayheadAndItsListSwitchesTheEffectPlaybackRange() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val model = StudioModel(app)
         val second = SAMPLE_RATE.toLong()
@@ -228,9 +254,7 @@ class StudioWorkflowTest {
         compose.onNode(inSections and hasContentDescription("Rename Opening")).performClick()
         compose.onNodeWithText("Rename section").assertIsDisplayed()
         compose.onNodeWithText("Cancel").performClick()
-        compose.onNode(inSections and hasText("Add section")).performClick()
-        compose.onNodeWithText("New section").assertIsDisplayed()
-        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Add section").assertDoesNotExist()
         compose.onNodeWithText("Add effect").performScrollTo().performClick()
         compose.onNodeWithText("Loudness").performClick()
         compose.onNode(hasText("Opening") and hasAnyAncestor(isDialog())).assertExists()
@@ -239,7 +263,8 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Add effect").performScrollTo().performClick()
         compose.onNodeWithText("Noise reduction").performClick()
         compose.onNodeWithText("Automatic").assertExists()
-        compose.onNodeWithText("Preview").assertExists()
+        compose.onNodeWithText("Play with effect").assertExists()
+        compose.onNodeWithText("Play without effect").assertExists()
         compose.onNodeWithText("Cancel").performClick()
         compose.onNodeWithText("Export").performClick()
         compose.onNodeWithText("One MP3 per section").assertExists()
@@ -259,16 +284,23 @@ class StudioWorkflowTest {
             compose.onNodeWithContentDescription("Settings").performClick()
             compose.onNodeWithText("Drive backups").performClick()
             compose.onNodeWithText("Choose Drive folder").assertIsEnabled()
+            compose.onNodeWithText("Use Narratr Backups").assertDoesNotExist()
+            compose.onNodeWithText("Back up now").assertDoesNotExist()
+            compose.onNodeWithText("Open backup file").assertDoesNotExist()
             compose.onNodeWithText("Close").performClick()
             compose.onNodeWithContentDescription("Back").performClick()
         }
         fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
-        fun newRange() {
+        fun dragRange(from: Float, to: Float) {
             val before = snapshot()
-            show("New selection")
-            compose.onNodeWithText("New selection").performScrollTo().performClick()
-            compose.onNode(hasText("Set range") and hasAnyAncestor(isDialog())).performClick()
-            compose.onNodeWithText("Play selection").assertExists()
+            val ruler = hasContentDescription("Timeline ruler")
+            list.performScrollToNode(ruler)
+            compose.onNode(ruler).performTouchInput {
+                down(Offset(width * from, centerY))
+                moveTo(Offset(width * to, centerY))
+                up()
+            }
+            compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
             val current = snapshot()
             assertEquals(before.timeline.selectionMarkers, current.timeline.selectionMarkers)
             assertEquals(before.undo.size, current.undo.size)
@@ -297,17 +329,20 @@ class StudioWorkflowTest {
 
             show("Selection")
             compose.onNodeWithText("Selection").performScrollTo().performClick()
-            newRange()
-            compose.onNodeWithText("Play selection").performClick()
+            compose.onNodeWithText("New selection").assertDoesNotExist()
+            dragRange(.5f, .67f)
+            list.performScrollToIndex(0)
+            compose.onNodeWithContentDescription("Play selection").assertIsDisplayed().performClick()
             show("Add effect")
             compose.onNodeWithText("Add effect").performScrollTo().performClick()
             compose.onNodeWithText("Loudness").performClick()
-            compose.onNodeWithText("Preview").performScrollTo().performClick()
+            compose.onNodeWithText("Play with effect").performScrollTo().performClick()
             compose.onNodeWithText("Cancel").performClick()
             assertTrue(snapshot().timeline.effectSelections.isEmpty())
             compose.onNodeWithContentDescription("Selection list").assertDoesNotExist()
             bypassNormalization()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 1 } }
+            val firstSelection = snapshot().timeline.effectSelections.single().passage.single()
             show("Section")
             compose.onNodeWithText("Section").performScrollTo().performClick()
             val inSections = hasAnyAncestor(hasContentDescription("Section list"))
@@ -315,15 +350,18 @@ class StudioWorkflowTest {
             compose.onNode(inSections and hasText("Introduction")).performClick()
             show("Selection")
             compose.onNodeWithText("Selection").performScrollTo().performClick()
-            newRange()
+            dragRange(.04f, .17f)
             bypassNormalization()
             compose.waitUntil(10_000) { runBlocking { model.repository.getProject(book.id)?.timeline?.effectSelections?.size == 2 } }
-            val firstRange = "${clock(5 * second, true)}–${clock(6 * second, true)}"
+            val firstRange = "${clock(firstSelection.from, true)}–${clock(firstSelection.until, true)}"
             val first = compose.onNode(hasAnyAncestor(hasContentDescription("Selection list")) and hasText(firstRange))
-            first.performScrollTo().performClick()
-            first.assertIsSelected()
+            first.performScrollTo()
+            val selectionBounds = first.fetchSemanticsNode().boundsInRoot
+            first.performClick().assertIsSelected()
+            assertEquals(selectionBounds, first.fetchSemanticsNode().boundsInRoot)
             openGlobalDrive()
-            compose.waitUntil(15_000) { runCatching { compose.onNodeWithText("Play selection").fetchSemanticsNode() }.isSuccess }
+            list.performScrollToIndex(0)
+            compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
             show("Selection")
             first.assertIsSelected()
             compose.onNodeWithContentDescription("Delete selection $firstRange").performScrollTo().performClick()
@@ -383,15 +421,15 @@ class StudioWorkflowTest {
         toggle.assertIsOff()
         compose.onNodeWithText("From section").assertDoesNotExist()
         adjust.performClick()
-        compose.onNodeWithText("Remove effect").performClick()
+        compose.onNodeWithText("Use section or book settings").performClick()
         toggle.assertIsOn()
         compose.onNodeWithText("From section").assertExists()
         toggle.performClick().assertIsOff()
         toggle.performClick().assertIsOn()
         compose.onNodeWithText("From section").assertExists()
         compose.runOnIdle { scope.value = chapter }
-        val local = book.value.timeline.effects!!.single { it.scope == chapter }
-        compose.runOnIdle { book.value = book.value.copy(timeline = book.value.timeline.changeEffect(local.copy(value = 80.0))) }
+        adjust.performClick()
+        compose.onNodeWithText("Use book settings").performClick()
         compose.onNodeWithText("From book").assertExists()
     }
 

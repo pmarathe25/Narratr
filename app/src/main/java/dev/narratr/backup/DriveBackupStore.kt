@@ -12,8 +12,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -36,7 +34,7 @@ import java.time.Instant
 @Serializable
 internal data class DriveFolder(val id: String, val name: String, val account: String, val email: String?)
 
-internal data class DriveBackupEntry(val id: String, val name: String, val modifiedAt: Instant)
+internal data class DriveBackupEntry(val id: String, val name: String, val modifiedAt: Instant, val projectId: String)
 
 @OptIn(ExperimentalSerializationApi::class)
 internal class DriveBackupStore(
@@ -51,14 +49,12 @@ internal class DriveBackupStore(
 
     fun pickerAccount(): String? = selection()?.email ?: preferences.getString("pickerAccount", null)
 
-    fun isDefault(folder: DriveFolder): Boolean = preferences.getString("defaultFolder.${folder.account}", null) == folder.id
-
     fun rememberPickerAccount(accountName: String) {
         preferences.edit().putString("pickerAccount", accountName).apply()
     }
 
     suspend fun choose(
-        id: String?,
+        id: String,
         token: String,
         accountName: String?,
         reconnect: DriveFolder? = null,
@@ -83,7 +79,7 @@ internal class DriveBackupStore(
             verifyFolder(reconnect)
             check(id == reconnect.id)
         }
-        val selected = if (id == null) defaultFolder(drive, account.id) else drive.metadata(id)
+        val selected = drive.metadata(id)
         if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed || !selected.canAddChildren) {
             throw DriveBackupDataException("Choose a Drive folder you can add files to.")
         }
@@ -94,44 +90,49 @@ internal class DriveBackupStore(
         folder
     }
 
-    private suspend fun defaultFolder(drive: DriveClient, accountId: String): DriveFile = folderLock.withLock {
-        fun matches(file: DriveFile) = file.properties[DEFAULT_FOLDER_OWNER] == accountId &&
-            file.mimeType == DRIVE_FOLDER_MIME && !file.trashed && file.canAddChildren
-
-        val knownKey = "defaultFolder.$accountId"
-        val pendingKey = "pendingDefaultFolder.$accountId"
-        val known = preferences.getString(knownKey, null)
-        known?.let { drive.metadata(it) }?.takeIf(::matches)?.let { return@withLock it }
-        val pending = preferences.getString(pendingKey, null)
-        val existing = pending?.let { drive.metadata(it) }?.takeIf(::matches)
-            ?: drive.files(null, DEFAULT_FOLDER_OWNER to accountId).toList().filter(::matches).minByOrNull { it.id }
-        val verified = existing ?: run {
-            val id = pending ?: drive.generateId().also {
-                if (!preferences.edit().putString(pendingKey, it).commit()) throw IOException("Could not save the new folder ID.")
-            }
-            drive.createBackupFolder(id, accountId)
-            drive.metadata(id)?.takeIf(::matches) ?: throw DriveBackupDataException("Drive could not verify the new folder.")
-        }
-        if (!preferences.edit().putString(knownKey, verified.id).remove(pendingKey).commit()) {
-            throw IOException("Could not save the default folder ID.")
-        }
-        verified
-    }
-
     suspend fun list(folder: DriveFolder): List<DriveBackupEntry> = withContext(Dispatchers.IO) {
         val drive = connect(folder)
+        backupsIn(drive, folder)
+    }
+
+    private suspend fun backupsIn(drive: DriveClient, folder: DriveFolder): List<DriveBackupEntry> {
         val selected = drive.metadata(folder.id)
         if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed) {
             throw DriveBackupDataException("Drive could not open this folder. Choose the backup folder again.")
         }
-        drive.files(folder.id, KIND to SNAPSHOT).mapNotNull { file ->
+        return drive.files(folder.id, KIND to SNAPSHOT).mapNotNull { file ->
             val modified = runCatching { Instant.parse(file.modifiedTime) }.getOrNull() ?: return@mapNotNull null
-            DriveBackupEntry(file.id, file.name.removeSuffix(SNAPSHOT_SUFFIX), modified)
-        }.toList().sortedByDescending { it.modifiedAt }
+            val projectId = file.properties[PROJECT]?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            DriveBackupEntry(file.id, file.name.removeSuffix(SNAPSHOT_SUFFIX), modified, projectId)
+        }.toList().sortedWith(compareByDescending<DriveBackupEntry> { it.modifiedAt }.thenBy { it.id })
+    }
+
+    suspend fun recoverMissing(folder: DriveFolder, network: Network?, repository: ProjectRepository = ProjectRepository.open(context)) = withContext(Dispatchers.IO) {
+        val drive = connect(folder, network)
+        var unreadableBackup: DriveBackupDataException? = null
+        for (backup in backupsIn(drive, folder).distinctBy { it.projectId }) {
+            if (!repository.canRecoverProject(backup.projectId)) continue
+            verifyFolder(folder)
+            try {
+                restore(drive, folder, backup.id, backup.projectId, repository)
+            } catch (error: DriveBackupDataException) {
+                unreadableBackup = error
+            } catch (error: DriveHttpException) {
+                if (error.status != 404) throw error
+                unreadableBackup = DriveBackupDataException("A backup file is missing.", error)
+            }
+        }
+        unreadableBackup?.let { throw it }
     }
 
     suspend fun restore(folder: DriveFolder, id: String): String = withContext(Dispatchers.IO) {
-        val drive = connect(folder)
+        checkNotNull(restore(connect(folder), folder, id))
+    }
+
+    private suspend fun restore(
+        drive: DriveClient, folder: DriveFolder, id: String, projectId: String? = null,
+        repository: ProjectRepository = ProjectRepository.open(context),
+    ): String? {
         val file = drive.metadata(id)
         if (file == null || file.trashed || folder.id !in file.parents || file.properties[KIND] != SNAPSHOT) {
             throw DriveBackupDataException("This backup is no longer in the selected folder.")
@@ -149,12 +150,16 @@ internal class DriveBackupStore(
                 throw DriveBackupDataException("This backup manifest contains an invalid duration.", error)
             }
             bounded.verifyComplete()
-            if (file.sha256 != null && hash.digest().hexDigest() != file.sha256) {
+            val checksum = hash.digest().hexDigest()
+            if (listOfNotNull(file.sha256, file.properties[CHECKSUM]).any { it != checksum }) {
                 throw DriveBackupDataException("The backup manifest could not be verified.")
             }
             decoded
         }
         if (manifest.version != FORMAT_VERSION) throw DriveBackupDataException("This backup needs a newer version of Narratr.")
+        if (projectId != null && manifest.project.id != projectId) {
+            throw DriveBackupDataException("This backup does not match the audiobook listed in Drive.")
+        }
         try {
             validateSnapshot(manifest.project)
         } catch (error: IllegalArgumentException) {
@@ -183,7 +188,8 @@ internal class DriveBackupStore(
         }
 
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        restoreBackupCopy(context, manifest.project, beforeCommit = { verifyFolder(folder) }) { path, target ->
+        return restoreBackupAudio(context, manifest.project, beforeCommit = { verifyFolder(folder) },
+            keepProjectId = projectId != null, repository = repository) { path, target ->
             val audio = manifest.audio.getValue(path)
             val hash = sha256()
             var total = 0L
@@ -229,7 +235,12 @@ internal class DriveBackupStore(
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         snapshot@ while (true) {
             val key = journal.savePlan(project)
-            if (drive.files(folder.id, KIND to SNAPSHOT, PROJECT to projectId, KEY to key).firstOrNull() == null) {
+            val currentBackup = drive.files(folder.id, KIND to SNAPSHOT, PROJECT to projectId).toList()
+                .minWithOrNull(compareByDescending<DriveFile> { runCatching { Instant.parse(it.modifiedTime) }.getOrNull() }
+                    .thenBy { it.id })
+            val savedHash = currentBackup?.properties?.get(CHECKSUM)
+            if (currentBackup?.properties?.get(KEY) != key ||
+                (savedHash != null && currentBackup.sha256 != null && currentBackup.sha256 != savedHash)) {
                 val chunks = chunkSizes(project)
                 val pathsByKey by lazy(LazyThreadSafetyMode.NONE) {
                     chunks.entries.associate { (path, bytes) -> digest("$path:$bytes".encodeToByteArray()) to path }
@@ -283,9 +294,10 @@ internal class DriveBackupStore(
                     throw DriveBackupDataException("This project has too much edit history for a single Drive backup.")
                 }
                 val name = project.title.take(150).ifBlank { "Untitled audiobook" } + SNAPSHOT_SUFFIX
-                // The manifest is the sole publication marker. Uploads in progress never appear in the restore list.
+                // Drive replaces the manifest only when its upload completes. Until then the previous backup is usable.
+                val checksum = hash.digest().hexDigest()
                 upload(drive, journal, folder, localManifest, name, "application/json",
-                    mapOf(KIND to SNAPSHOT, PROJECT to projectId, KEY to key), hash.digest().hexDigest())
+                    mapOf(KIND to SNAPSHOT, PROJECT to projectId, KEY to key, CHECKSUM to checksum), checksum, currentBackup?.id)
             }
             journal.clear()
             if (project == current) return
@@ -321,11 +333,12 @@ internal class DriveBackupStore(
         mime: String,
         properties: Map<String, String>,
         checksum: String,
+        existingId: String? = null,
     ): DriveFile {
         val key = properties.getValue(KEY)
         val bytes = file.length()
-        var attempt = journal.ticket(key)
-            ?: UploadTicket(key, drive.generateId(), null).also(journal::saveTicket)
+        var attempt = journal.ticket(key)?.takeIf { existingId == null || it.id == existingId }
+            ?: UploadTicket(key, existingId ?: drive.generateId(), null).also(journal::saveTicket)
         repeat(2) {
             verifyFolder(folder)
             val session = attempt.session
@@ -335,7 +348,7 @@ internal class DriveBackupStore(
                     else -> progress
                 }
             } else {
-                val started = drive.startUpload(folder.id, attempt.id, name, mime, bytes, properties)
+                val started = drive.startUpload(folder.id, attempt.id, name, mime, bytes, properties, update = existingId != null)
                 if (started == null) {
                     val existing = drive.metadata(attempt.id) ?: throw IOException("Drive is still finalizing the upload.")
                     DriveClient.UploadProgress.Complete(existing)
@@ -439,7 +452,6 @@ internal class DriveBackupStore(
     }
 
     private companion object {
-        val folderLock = Mutex()
         const val FORMAT_VERSION = 1
         const val SNAPSHOT_SUFFIX = ".narratr.json"
         const val KIND = "narratrKind"

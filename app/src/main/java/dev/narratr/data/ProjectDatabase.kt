@@ -61,6 +61,9 @@ internal data class ProjectPlayhead(
 @Entity(tableName = "pending_audio_deletions")
 internal data class PendingAudioDeletion(@PrimaryKey val path: String)
 
+@Entity(tableName = "deleted_projects")
+internal data class DeletedProject(@PrimaryKey val id: String)
+
 @Dao
 internal interface ProjectDao {
     @Query("SELECT * FROM projects ORDER BY updatedAt DESC, id")
@@ -93,6 +96,12 @@ internal interface ProjectDao {
     @Query("DELETE FROM projects WHERE id = :id")
     suspend fun deleteProject(id: String)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun recordDeletedProject(project: DeletedProject)
+
+    @Query("SELECT NOT EXISTS(SELECT id FROM projects WHERE id = :id UNION ALL SELECT id FROM deleted_projects WHERE id = :id)")
+    suspend fun canRecoverProject(id: String): Boolean
+
     @Upsert
     suspend fun putProject(project: ProjectRow)
 
@@ -116,8 +125,8 @@ internal interface ProjectDao {
 }
 
 @Database(
-    entities = [ProjectRow::class, ProjectSnapshotPart::class, ProjectPlayhead::class, PendingAudioDeletion::class],
-    version = 4,
+    entities = [ProjectRow::class, ProjectSnapshotPart::class, ProjectPlayhead::class, PendingAudioDeletion::class, DeletedProject::class],
+    version = 5,
     exportSchema = false,
 )
 internal abstract class ProjectDatabase : RoomDatabase() {
@@ -147,5 +156,11 @@ internal val PROJECT_PLAYHEADS_MIGRATION = object : Migration(2, 3) {
 internal val PROJECT_DELETION_MIGRATION = object : Migration(3, 4) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("CREATE TABLE pending_audio_deletions (path TEXT NOT NULL PRIMARY KEY)")
+    }
+}
+
+internal val DELETED_PROJECTS_MIGRATION = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE deleted_projects (id TEXT NOT NULL PRIMARY KEY)")
     }
 }

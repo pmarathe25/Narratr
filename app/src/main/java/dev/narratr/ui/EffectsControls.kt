@@ -191,7 +191,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     value = value.toFloat().coerceIn(control.min, control.max),
                     onValueChange = { value = ((it.toDouble() / control.step).roundToInt() * control.step.toDouble() * 100).roundToInt() / 100.0 },
                     valueRange = control.min..control.max, modifier = Modifier.semantics { contentDescription = control.label })
-                if (range.length > 0) EffectPreviewButtons(model, effect, "Preview") { adjusted ->
+                if (range.length > 0) EffectPlaybackButtons(model, effect) { adjusted ->
                     val edit = book.timeline.changeEffect(effect.copy(enabled = adjusted))
                     val before = TimelineLayout(book.timeline.spans)
                     val after = TimelineLayout(edit.spans)
@@ -200,9 +200,17 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     model.play(book.copy(timeline = edit), from, to, cleaned = true, preview = true)
                 }
                 if (existing != null) TextButton(onClick = { close(); onChange(existing, true) }) {
-                    Glyph(R.drawable.ic_delete_project, tint = RecordingRed, modifier = Modifier.size(16.dp))
+                    val resetLabel = when {
+                        scope.passage.isNotEmpty() -> "Use section or book settings"
+                        scope.sectionId != null -> "Use book settings"
+                        else -> "Remove effect"
+                    }
+                    val bookScope = scope == EffectScope()
+                    val ink = if (bookScope) RecordingRed else Accent
+                    Glyph(if (bookScope) R.drawable.ic_delete_project else R.drawable.ic_undo,
+                        tint = ink, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Remove effect", color = RecordingRed)
+                    Text(resetLabel, color = ink)
                 }
             }
         }, confirmButton = { TextButton(onClick = {

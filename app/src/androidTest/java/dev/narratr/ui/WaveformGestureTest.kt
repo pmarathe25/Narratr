@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -44,13 +45,11 @@ import org.junit.Test
 class WaveformGestureTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun pointTakesAtTimelineEdgesOpenWithoutStealingOtherSeeks() {
+    @Test fun pointTakesAtTimelineEdgesSeekToTheirExactFrame() {
         val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
         val book = ProjectSnapshot("points", "Point takes")
         var duration by mutableLongStateOf(0L)
         var coincident by mutableStateOf(false)
-        val opened = mutableListOf<String>()
-        val picked = mutableListOf<Long>()
         val sought = mutableListOf<Long>()
         compose.setContent {
             val point = TakeRegion(if (duration == 0L) "empty" else "end", duration, duration, CUT_TAKE_VERSION, emptyList())
@@ -58,7 +57,7 @@ class WaveformGestureTest {
             Column {
                 Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, maxOf(duration, DEFAULT_WINDOW)),
                     duration, 0L, null, emptyList(), false, null, { sought += it }, {}, null,
-                    takeRegions = points, onTakeRegion = { opened += it }, onChooseTakePoint = { picked += it })
+                    takeRegions = points)
             }
         }
         compose.onNodeWithContentDescription("Waveform").performTouchInput {
@@ -66,8 +65,7 @@ class WaveformGestureTest {
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf("empty"), opened)
-            assertTrue(sought.isEmpty())
+            assertEquals(listOf(0L), sought)
             duration = DEFAULT_WINDOW
         }
         val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
@@ -78,8 +76,7 @@ class WaveformGestureTest {
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf("empty", "end"), opened)
-            assertEquals(listOf(DEFAULT_WINDOW / 4), sought)
+            assertEquals(listOf(0L, DEFAULT_WINDOW, DEFAULT_WINDOW / 4), sought)
             coincident = true
         }
         wave.performTouchInput {
@@ -87,8 +84,7 @@ class WaveformGestureTest {
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf(DEFAULT_WINDOW), picked)
-            assertEquals(listOf("empty", "end"), opened)
+            assertEquals(listOf(0L, DEFAULT_WINDOW, DEFAULT_WINDOW / 4, DEFAULT_WINDOW), sought)
         }
     }
 
@@ -124,6 +120,7 @@ class WaveformGestureTest {
             }
         }
         val ruler = compose.onNodeWithContentDescription("Timeline ruler")
+        val rulerHeight = ruler.fetchSemanticsNode().size.height
         for ((from, to) in listOf(.25f to .75f, .75f to .25f)) {
             compose.runOnIdle { selected = null }
             ruler.performTouchInput {
@@ -132,6 +129,9 @@ class WaveformGestureTest {
                 up()
             }
             compose.runOnIdle { assertEquals(Selection(window.frame(.25f), window.frame(.75f)), selected) }
+            compose.onNodeWithContentDescription("Selection start 0:04.000").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Selection end 0:08.000").assertIsDisplayed()
+            assertEquals(rulerHeight, ruler.fetchSemanticsNode().size.height)
         }
         ruler.performTouchInput {
             down(Offset(width * .75f + 1f, centerY))
@@ -148,7 +148,14 @@ class WaveformGestureTest {
             assertEquals(Selection(window.frame(.125f), window.frame(.875f)), selected)
             assertEquals(4, finished.size)
             assertEquals(selected, finished.last())
+            selected = Selection(5L * SAMPLE_RATE, 5L * SAMPLE_RATE + SAMPLE_RATE / 100)
         }
+        val start = compose.onNodeWithContentDescription("Selection start 0:05.000").fetchSemanticsNode().boundsInRoot
+        val end = compose.onNodeWithContentDescription("Selection end 0:05.010").fetchSemanticsNode().boundsInRoot
+        assertTrue(start.right < end.left)
+        compose.runOnIdle { selected = Selection(SAMPLE_RATE.toLong(), 4L * SAMPLE_RATE) }
+        compose.onNodeWithText("‹ 0:01").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Selection end 0:04.000").assertIsDisplayed()
     }
 
     @Test fun overlappingSelectionBandsKeepTheirNumbersAndAllLanesAreReachable() {
@@ -169,11 +176,11 @@ class WaveformGestureTest {
         }
         val ruler = compose.onNodeWithContentDescription("Timeline ruler")
         fun expect(text: String) = ruler.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text))
-        expect("Selection 1, effects enabled. Selection 2, effects bypassed. Selection 3, saved range")
+        expect("Selection 1, effects enabled. Selection 2, effects off. Selection 3, saved range")
         compose.onNodeWithContentDescription("Show 1 more selection").performClick()
         expect("Selection 4, saved range")
         compose.onNodeWithContentDescription("Show 3 more selections").performClick()
-        expect("Selection 1, effects enabled. Selection 2, effects bypassed. Selection 3, saved range")
+        expect("Selection 1, effects enabled. Selection 2, effects off. Selection 3, saved range")
     }
 
     @Test fun pinchStaysAnchoredAndOneFingerDragOnlyPans() {

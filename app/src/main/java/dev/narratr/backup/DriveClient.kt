@@ -29,8 +29,6 @@ internal data class DriveFile(
     val trashed: Boolean,
 )
 
-internal const val DEFAULT_FOLDER_OWNER = "narratrDefaultFor"
-
 internal data class DriveAccount(val id: String, val email: String?)
 
 internal class DriveHttpException(val status: Int, private val response: String) : IOException(
@@ -90,14 +88,6 @@ internal class DriveClient(
         url(DRIVE, "files/generateIds", "count" to "1", "space" to "drive"),
     ).getJSONArray("ids").getString(0)
 
-    suspend fun createBackupFolder(id: String, accountId: String) {
-        val metadata = JSONObject().put("id", id).put("name", "Narratr Backups").put("mimeType", DRIVE_FOLDER_MIME)
-            .put("appProperties", JSONObject().put(DEFAULT_FOLDER_OWNER, accountId))
-        request(url(DRIVE, "files", "fields" to "id"), method = "POST",
-            headers = mapOf("Content-Type" to "application/json; charset=UTF-8"),
-            payload = metadata.toString().encodeToByteArray(), accepted = setOf(200, 201, 409)) { _, _ -> }
-    }
-
     // A reserved ID makes retries idempotent if Drive commits a file before we see the response.
     suspend fun startUpload(
         folder: String,
@@ -106,17 +96,21 @@ internal class DriveClient(
         mime: String,
         bytes: Long,
         properties: Map<String, String>,
+        update: Boolean,
     ): String? {
         val metadata = JSONObject().apply {
-            put("id", fileId)
+            if (!update) {
+                put("id", fileId)
+                put("parents", JSONArray().put(folder))
+            }
             put("name", name)
             put("mimeType", mime)
-            put("parents", JSONArray().put(folder))
             put("appProperties", JSONObject(properties))
         }.toString().encodeToByteArray()
         return request(
-            url(UPLOAD, "files", "uploadType" to "resumable", "fields" to FILE_FIELDS, "supportsAllDrives" to "true"),
-            method = "POST",
+            url(UPLOAD, if (update) "files/${Uri.encode(fileId)}" else "files", "uploadType" to "resumable",
+                "fields" to FILE_FIELDS, "supportsAllDrives" to "true"),
+            method = if (update) "PATCH" else "POST",
             headers = mapOf("Content-Type" to "application/json; charset=UTF-8",
                 "X-Upload-Content-Type" to mime, "X-Upload-Content-Length" to bytes.toString()),
             payload = metadata,

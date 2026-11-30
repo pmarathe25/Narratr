@@ -1,11 +1,11 @@
 package dev.narratr.ui
 
+import android.Manifest
 import android.app.Application
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -13,9 +13,11 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import dev.narratr.data.ORIGINAL_TAKE_VERSION
 import dev.narratr.data.takeRegions
 import dev.narratr.data.PcmChunk
@@ -27,9 +29,14 @@ import dev.narratr.data.TakeKind
 import dev.narratr.data.TimelineEditor
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
+import dev.narratr.recording.CaptureCommand
+import dev.narratr.recording.CaptureMode
+import dev.narratr.recording.RecordingService
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
@@ -60,7 +67,7 @@ class RetakeRecoveryTest {
         }
     }
 
-    @Test fun cuttingTheWholeBookLeavesAVisibleTakePickerAndCanBeReversedAfterReopening() {
+    @Test fun deletingAllSelectedAudioLeavesInlineTakesAndCanBeReversedAfterReopening() {
         val model = StudioModel(app)
         val frames = 2L * SAMPLE_RATE
         val audio = File(app.filesDir, "edge-${UUID.randomUUID()}.pcm")
@@ -72,33 +79,32 @@ class RetakeRecoveryTest {
             model.open(book.id)
             compose.setContent { NarratrApp(model) }
             val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
-            compose.waitUntil(15_000) { runCatching { compose.onNodeWithContentDescription("Mark new section").fetchSemanticsNode() }.isSuccess }
+            val ruler = compose.onNodeWithContentDescription("Timeline ruler")
+            compose.waitUntil(30_000) { runCatching { ruler.fetchSemanticsNode() }.isSuccess }
             list.performScrollToNode(hasContentDescription("Timeline ruler"))
-            compose.onNodeWithContentDescription("Timeline ruler").performTouchInput {
+            ruler.performTouchInput {
                 down(Offset(0f, centerY))
                 moveTo(Offset(width.toFloat(), centerY))
                 up()
             }
-            compose.onNodeWithText("Play selection").assertExists()
+            compose.onNodeWithContentDescription("Play selection").assertIsEnabled()
             assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
             assertEquals(book.undo.size, snapshot().undo.size)
-            list.performScrollToNode(hasText("Cut"))
-            compose.onNodeWithText("Cut").performScrollTo().performClick()
+            list.performScrollToIndex(0)
+            compose.onNodeWithContentDescription("Delete selected audio").assertIsDisplayed().assertIsEnabled().performClick()
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
             val restore = compose.onNodeWithContentDescription("Use Original")
             compose.waitUntil(15_000) { runCatching { restore.fetchSemanticsNode() }.isSuccess }
             compose.onNodeWithContentDescription("Audiobooks").performClick()
             compose.onNodeWithText(book.title).performClick()
-            val point = compose.onNodeWithContentDescription("Expand takes at 0:00.000")
-            compose.waitUntil(15_000) { runCatching { point.fetchSemanticsNode() }.isSuccess }
-            point.performScrollTo().performClick()
-            compose.onNodeWithContentDescription("Preview Cut").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Preview Original").assertIsEnabled()
+            compose.waitUntil(15_000) { runCatching { restore.fetchSemanticsNode() }.isSuccess }
+            compose.onNodeWithContentDescription("Play No audio").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Play Original").assertIsEnabled()
             useVersion("Original")
             compose.waitUntil(15_000) { snapshot().durationFrames == frames }
             assertEquals(ORIGINAL_TAKE_VERSION, snapshot().takeRegions().single().activeId)
             assertEquals(listOf(take.id), snapshot().timeline.spans.map { it.takeId }.distinct())
-            useVersion("Cut")
+            useVersion("No audio")
             compose.waitUntil(15_000) { snapshot().durationFrames == 0L }
             assertEquals(listOf(take), snapshot().takes)
             assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
@@ -110,6 +116,7 @@ class RetakeRecoveryTest {
 
     @Test fun interruptedTakeCanBeAuditionedAndSwappedWithOriginalWithoutLosingEither() {
         val model = StudioModel(app)
+        val prompt = model.promptForRoomTone.value
         val audio = File(app.filesDir, "retake-review-${UUID.randomUUID()}.pcm")
         val replacementAudio = File(app.filesDir, "replacement-review-${UUID.randomUUID()}.pcm")
         val frames = 4L * SAMPLE_RATE
@@ -130,11 +137,19 @@ class RetakeRecoveryTest {
             compose.setContent { NarratrApp(model) }
             fun snapshot() = runBlocking { requireNotNull(model.repository.getProject(book.id)) }
             fun activeVersion() = snapshot().takeRegions().singleOrNull()?.activeId
-            val expand = compose.onNodeWithContentDescription("Expand takes at ${clock(range.start, true)}")
-            compose.waitUntil(20_000) { runCatching { expand.fetchSemanticsNode() }.isSuccess }
-            expand.performScrollTo().performClick()
+            val preview = compose.onNodeWithContentDescription("Play Take 2")
+            val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
+            compose.waitUntil(20_000) { runCatching { wave.fetchSemanticsNode() }.isSuccess }
+            preview.assertDoesNotExist()
+            wave.performTouchInput {
+                down(Offset(width * .375f, height - 4.dp.toPx()))
+                up()
+            }
+            compose.onNodeWithText("0:01.5").assertExists()
+            compose.onNodeWithContentDescription("Browse take passages").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Record at end").assertIsEnabled()
+            compose.onNodeWithContentDescription("Record another take").assertIsEnabled()
             compose.onNodeWithText("Interrupted").assertExists()
-            val preview = compose.onNodeWithContentDescription("Preview Take 2")
             compose.waitUntil(15_000) { runCatching { preview.assertIsEnabled() }.isSuccess }
             preview.performScrollTo().performClick()
             assertEquals(ORIGINAL_TAKE_VERSION, activeVersion())
@@ -151,8 +166,32 @@ class RetakeRecoveryTest {
             compose.waitUntil(15_000) { activeVersion() == ORIGINAL_TAKE_VERSION }
             assertEquals(frames, snapshot().durationFrames)
             assertEquals(listOf(original.id), snapshot().timeline.spans.map { it.takeId }.distinct())
-            assertEquals(setOf(ORIGINAL_TAKE_VERSION, retake.id), snapshot().takeRegions().single().versions.map { it.id }.toSet())
+            val region = snapshot().takeRegions().single()
+            assertEquals(setOf(ORIGINAL_TAKE_VERSION, retake.id), region.versions.map { it.id }.toSet())
+
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.RECORD_AUDIO)
+            model.setPromptForRoomTone(false)
+            val list = compose.onNode(hasScrollToIndexAction() and !hasAnyAncestor(hasScrollToIndexAction()))
+            list.performScrollToNode(hasContentDescription("Timeline ruler"))
+            compose.onNodeWithContentDescription("Timeline ruler").performTouchInput {
+                down(Offset(width * .25f, centerY))
+                moveTo(Offset(width * .50f, centerY))
+                up()
+            }
+            compose.onNodeWithContentDescription("Record another take").assertDoesNotExist()
+            list.performScrollToIndex(0)
+            compose.onNodeWithContentDescription("Record take").assertIsDisplayed().assertIsEnabled().performClick()
+            val live = runBlocking {
+                withTimeout(25_000) { RecordingService.state.first { it.projectId == book.id && it.mode == CaptureMode.Retake && it.isActive } }
+            }
+            assertEquals(region.id, snapshot().pendingRetakes[live.takeId])
         } finally {
+            val live = RecordingService.state.value
+            if (live.projectId == book.id && live.isActive) {
+                RecordingService.command(app, CaptureCommand.Cancel, live.takeId)
+                compose.waitUntil(20_000) { !RecordingService.state.value.isActive }
+            }
+            model.setPromptForRoomTone(prompt)
             runBlocking { model.repository.deleteProject(book.id) }
             clearRetakeRanges(app, book.id)
             audio.delete()

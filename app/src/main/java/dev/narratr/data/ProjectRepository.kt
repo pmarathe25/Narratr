@@ -73,6 +73,7 @@ class ProjectRepository internal constructor(
             ),
         )
         cache(project, database.withTransaction { write(project) })
+        DriveBackup.enqueueAutomatic(context, project.id)
         return project
     }
 
@@ -84,6 +85,7 @@ class ProjectRepository internal constructor(
             val files = project.takes.flatMap { take -> take.chunks.map { it.relativePath } }
                 .filter { projectAudioPath.matches(it) }.map(::PendingAudioDeletion)
             dao.queueAudioDeletions(files)
+            dao.recordDeletedProject(DeletedProject(id))
             dao.deleteProject(id)
         }
         cleanupDeletedAudio()
@@ -115,12 +117,30 @@ class ProjectRepository internal constructor(
     }
 
     suspend fun restoreProject(snapshot: ProjectSnapshot, title: String = snapshot.title): ProjectSnapshot {
+        val restored = prepareRestoredProject(snapshot, newId(), title)
+        cache(restored, database.withTransaction { write(restored) })
+        DriveBackup.enqueueAutomatic(context, restored.id)
+        return restored
+    }
+
+    internal suspend fun canRecoverProject(id: String): Boolean = dao.canRecoverProject(id)
+
+    internal suspend fun recoverProjectIfMissing(snapshot: ProjectSnapshot): String? {
+        val restored = prepareRestoredProject(snapshot, snapshot.id, snapshot.title)
+        val updatedAt = database.withTransaction {
+            if (!dao.canRecoverProject(restored.id)) return@withTransaction null
+            write(restored)
+        } ?: return null
+        cache(restored, updatedAt)
+        return restored.id
+    }
+
+    private fun prepareRestoredProject(snapshot: ProjectSnapshot, id: String, title: String): ProjectSnapshot {
         validateSnapshot(snapshot)
-        var restored = snapshot.recoverTakeGroups().restoreEffectInheritance().copy(id = newId(), title = label(title))
+        var restored = snapshot.recoverTakeGroups().restoreEffectInheritance().copy(id = id, title = label(title))
         for (take in restored.takes.filterNot { it.finished }) {
             restored = restored.finish(take.id, interrupted = true)
         }
-        cache(restored, database.withTransaction { write(restored) })
         return restored
     }
 
@@ -539,7 +559,8 @@ class ProjectRepository internal constructor(
             instance ?: run {
                 val application = context.applicationContext
                 val database = Room.databaseBuilder(application, ProjectDatabase::class.java, "narratr.db")
-                    .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION, PROJECT_DELETION_MIGRATION)
+                    .addMigrations(PROJECT_SUMMARIES_MIGRATION, PROJECT_PLAYHEADS_MIGRATION, PROJECT_DELETION_MIGRATION,
+                        DELETED_PROJECTS_MIGRATION)
                     .build()
                 ProjectRepository(application, database).also { instance = it }
             }

@@ -3,7 +3,6 @@ package dev.narratr.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +29,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -91,7 +91,7 @@ import dev.narratr.recording.RecordingService
 import kotlinx.serialization.json.Json
 import java.util.UUID
 
-private enum class Tool { GoTo, Range, NewRange, Section, Overlay }
+private enum class Tool { GoTo, Overlay }
 
 private enum class EditorPage { Studio, Export }
 
@@ -102,7 +102,6 @@ private val PassageSaver = Saver<EffectScope?, String>(
     restore = { Json.decodeFromString(EffectScope.serializer(), it) },
 )
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Editor(
     book: ProjectSnapshot,
@@ -130,15 +129,9 @@ internal fun Editor(
     val active by model.listening.collectAsStateWithLifecycle()
     val exporting by model.exporting.collectAsStateWithLifecycle()
     val playing = active?.takeIf { it.projectId == id && !it.preview }
-    var takePointPicker by rememberSaveable(id) { mutableStateOf<Long?>(null) }
-    var expandedRegion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements) { book.takeRegions() }
-    fun toggleRegion(regionId: String) {
-        model.stopPlayback()
-        expandedRegion = if (expandedRegion == regionId) null else regionId
-    }
     var tool by rememberSaveable { mutableStateOf<Tool?>(null) }
     var sectionToEdit by remember { mutableStateOf<Section?>(null) }
     var scopeToDelete by remember { mutableStateOf<EffectScope?>(null) }
@@ -155,6 +148,13 @@ internal fun Editor(
     val inspecting = live != null && !following
     val position = (if (live != null && following) total else playing?.frame ?: cursor ?: timeline.listeningFrame)
         .coerceIn(0L, total)
+    val takesAtPlayhead = remember(regions, position, total, live) {
+        if (live != null) emptyList()
+        else regions.filter { region ->
+            position in region.start until region.end ||
+                (position == region.end && (region.start == region.end || position == total))
+        }
+    }
     val width = if (live != null) recordingZoom else if (total == 0L) DEFAULT_WINDOW else minOf(zoom, total)
     var left by rememberSaveable { mutableLongStateOf((position - width / 2).coerceAtLeast(0)) }
     val start = if (live != null && following) (total - width * 4 / 5).coerceAtLeast(0)
@@ -282,7 +282,6 @@ internal fun Editor(
     LaunchedEffect(regions, recordedVersion, live?.takeId) {
         val recorded = recordedVersion ?: return@LaunchedEffect
         if (live == null) regions.firstOrNull { region -> region.versions.any { it.id == recorded } }?.let {
-            expandedRegion = it.id
             newestVersion = recorded
             recordedVersion = null
             seek(it.start, true)
@@ -311,8 +310,7 @@ internal fun Editor(
     }
     fun goToMarker(frame: Long) {
         clearSelection()
-        seek(frame, true)
-        editingScroll.requestScrollToItem(0)
+        seek(frame)
     }
     fun selectSectionTab() {
         if (playing != null) seek(position)
@@ -349,21 +347,35 @@ internal fun Editor(
         }
     }
 
+    fun deleteSelectedAudio(range: Selection) {
+        clearSelection()
+        val previousCuts = regions.filter { it.activeId == CUT_TAKE_VERSION }.mapTo(mutableSetOf()) { it.id }
+        updateEffect {
+            val edited = model.repository.removeRange(id, range.start, range.end)
+            val deletion = edited.takeRegions().firstOrNull { it.activeId == CUT_TAKE_VERSION && it.id !in previousCuts }
+            if (deletion == null) edited else {
+                newestVersion = CUT_TAKE_VERSION
+                editingScroll.requestScrollToItem(0)
+                model.repository.setListeningPosition(id, deletion.start)
+            }
+        }
+    }
+
+    fun playPause() {
+        if (playing != null) {
+            cursor = playing.frame
+            model.stopPlayback()
+        } else {
+            val range = selectedRange ?: targetRange
+            val from = position.takeIf { it in range.start until range.end } ?: range.start
+            followPlayback = true
+            model.play(book, from, range.end, true, false)
+        }
+    }
+
     val currentSection = sections.lastOrNull { it.frame <= position }
     val sectionControls: @Composable () -> Unit = {
-        val canAddSection = canEdit && total > 0
-        val header: (@Composable () -> Unit)? = if (canAddSection || sections.isEmpty()) {
-            {
-                FlowRow(Modifier.fillMaxWidth().background(Panel), itemVerticalAlignment = Alignment.CenterVertically) {
-                    if (sections.isEmpty()) Text("No sections yet", Modifier.padding(8.dp), color = Muted)
-                    if (canAddSection) TextButton(onClick = { tool = Tool.Section }) {
-                        Icon(Icons.Default.Add, null, Modifier.size(17.dp))
-                        Text("Add section")
-                    }
-                }
-            }
-        } else null
-        ScopeList("Section list", sections.size, sections.indexOfFirst { it.id == currentSection?.id }, header) { index ->
+        ScopeList("Section list", sections.size, sections.indexOfFirst { it.id == currentSection?.id }) { index ->
             val section = sections[index]
             ScopeRow(section.title, clock(section.frame), section.id == currentSection?.id,
                 markerNumber = section.markerNumber, onChoose = { goToMarker(section.frame) }) {
@@ -414,6 +426,10 @@ internal fun Editor(
             ExportPage(Modifier.weight(1f), book, enabled = canEdit, recording = capture.isActive,
                 sectionCount = availableSections.size, model = model, onRecord = { record(false) },
                 onExport = { sectionsOnly -> onExport(book, sectionsOnly) })
+            if (live != null) Surface(color = MeterFace, contentColor = MeterInk) {
+                LiveTransport(live, inspecting, Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                    onOverlay = { tool = Tool.Overlay })
+            }
         } else LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = editingScroll,
             contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 18.dp)) {
             item {
@@ -435,19 +451,12 @@ internal fun Editor(
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             if (!separateTake && (sections.isNotEmpty() || total > 0)) {
-                                Row(Modifier.weight(1f).clickable(
-                                    role = Role.Button, onClickLabel = "Show section list",
-                                    onClick = {
-                                        selectSectionTab()
-                                        editingScroll.requestScrollToItem(1)
-                                    },
-                                ).semantics { contentDescription = "Sections" }.heightIn(min = 48.dp),
+                                Row(Modifier.weight(1f).heightIn(min = 48.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Glyph(R.drawable.ic_section, tint = sectionInk(currentSection?.markerNumber ?: 1), modifier = Modifier.size(16.dp))
                                     Text(currentSection?.title ?: "Sections", Modifier.weight(1f, fill = false),
                                         color = MeterMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                         style = MaterialTheme.typography.labelLarge)
-                                    Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp), tint = MeterMuted)
                                 }
                             } else Spacer(Modifier.weight(1f))
                             if (live == null) {
@@ -466,6 +475,20 @@ internal fun Editor(
                                 }) { Icon(painterResource(R.drawable.ic_redo), "Redo", Modifier.size(19.dp)) }
                             }
                         }
+                        RecorderTransport(live, inspecting,
+                            hasAudio = total > 0, hasSelection = selectedRange != null, playing = playing != null,
+                            canEdit = canEdit && !registeringTake,
+                            canPlay = !capture.isActive && !editingEffect && effectsRange.length > 0,
+                            playLabel = when {
+                                selectedRange != null -> "Play selection"
+                                target != null -> "Play section"
+                                else -> "Play"
+                            },
+                            onPlay = ::playPause,
+                            onRecord = { if (selectedRange == null) record(false) else recordVersion(selectedRange) },
+                            onOverlay = { tool = Tool.Overlay },
+                            onDeleteSelection = { selectedRange?.let(::deleteSelectedAudio) },
+                        )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(clock(position, true).dropLast(2), Modifier.clickable(enabled = total > 0, onClickLabel = "Go to time") { tool = Tool.GoTo }
                                 .semantics { contentDescription = "Go to time" }.padding(vertical = 4.dp),
@@ -498,41 +521,12 @@ internal fun Editor(
                                 draftRange = range
                             }, onSelectionFinished = ::chooseRange,
                             takeRegions = if (live == null) regions else emptyList(),
-                            expandedRegion = expandedRegion, onTakeRegion = ::toggleRegion, onChooseTakePoint = { takePointPicker = it })
-                        if (live == null && selectedRange != null) FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            TextButton(onClick = { tool = Tool.Range }) { Text(scopeLabel, color = MeterInk) }
-                            val hasTakes = regions.any { it.start == selectedRange.start && it.end == selectedRange.end }
-                            if (!hasTakes) TextButton(enabled = canEdit && !registeringTake, onClick = { recordVersion(selectedRange) }) {
-                                Text("Record take", color = MeterLive)
-                            }
-                            TextButton(enabled = canEdit, onClick = {
-                                clearSelection()
-                                val previousCuts = regions.filter { it.activeId == CUT_TAKE_VERSION }.mapTo(mutableSetOf()) { it.id }
-                                updateEffect {
-                                    val edited = model.repository.removeRange(id, selectedRange.start, selectedRange.end)
-                                    val cut = edited.takeRegions().firstOrNull { it.activeId == CUT_TAKE_VERSION && it.id !in previousCuts }
-                                    if (cut == null) edited else {
-                                        expandedRegion = cut.id
-                                        newestVersion = CUT_TAKE_VERSION
-                                        editingScroll.requestScrollToItem(0)
-                                        model.repository.setListeningPosition(id, cut.start)
-                                    }
-                                }
-                            }) { Text("Cut", color = MeterMuted) }
-                        }
+                            currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.id })
                         if (live == null) {
-                            TakeLanes(book, regions, window, position, expandedRegion, newestVersion,
-                                takePointPicker, { takePointPicker = null }, cache, model, canEdit && !registeringTake,
-                                onToggle = ::toggleRegion, onNavigate = { region ->
-                                    expandedRegion = region.id
-                                    seek(region.start, true)
-                                }, onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
+                            TakeLanes(book, takesAtPlayhead, selectedRange, newestVersion, cache, model, canEdit && !registeringTake,
+                                onRecord = { region -> recordVersion(Selection(region.start, region.end), region.id) },
                                 onUse = { frame -> clearSelection(); seek(frame, true) })
-                            SavedTakeShelf(book, selectedRange, model, canEdit,
-                                onSelectPassage = { tool = Tool.NewRange },
-                                onAttach = { recordedVersion = it })
+                            SavedTakeShelf(book, selectedRange, model, canEdit, onAttach = { recordedVersion = it })
                         }
                         if (inspecting) TextButton(onClick = { following = true; cursor = null }) { Text("Back to live", color = MeterInk) }
                     }
@@ -566,27 +560,13 @@ internal fun Editor(
                             ScopeList("Selection list", savedPassages.size, savedPassages.indexOfFirst { it.first == selectedPassage }) { index ->
                                 val (scope, range) = savedPassages[index]
                                 ScopeRow(range.timeLabel(), null, scope == selectedPassage, markerNumber = markerNumbers.getValue(scope), effects = passageEffects[scope].orEmpty(), onChoose = {
-                                    seek(range.start, true)
+                                    seek(range.start)
                                     draftRange = null
                                     selectedPassage = scope
                                 }) {
                                     if (canEdit) IconButton(onClick = { scopeToDelete = scope }) {
                                         Glyph(R.drawable.ic_delete_project, "Delete selection ${range.timeLabel()}", tint = Muted, modifier = Modifier.size(17.dp))
                                     }
-                                }
-                            }
-                            FlowRow(verticalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
-                                if (selectedRange != null && effectScope !in markerNumbers) {
-                                    TextButton(enabled = canEdit, onClick = { tool = Tool.Range },
-                                        modifier = Modifier.semantics { contentDescription = "Edit current selection" }) {
-                                        Icon(Icons.Default.Edit, null, Modifier.size(15.dp))
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(selectedRange.timeLabel())
-                                    }
-                                }
-                                TextButton(enabled = canEdit, onClick = { tool = Tool.NewRange }) {
-                                    Icon(Icons.Default.Add, null, Modifier.size(17.dp))
-                                    Text("New selection")
                                 }
                             }
                         }
@@ -602,25 +582,6 @@ internal fun Editor(
             }
             status.fraction?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
         }
-        if (page == EditorPage.Studio || live != null) {
-            HorizontalDivider(color = FineLine)
-            RecorderTransport(live, inspecting, hasAudio = total > 0, playing = playing != null,
-                canRecord = canEdit, canPlay = !capture.isActive && !editingEffect && effectsRange.length > 0,
-                playLabel = when {
-                    selectedRange != null -> "Play selection"
-                    target != null -> "Play section"
-                    else -> "Play"
-                },
-                onPlay = {
-                    if (playing != null) { cursor = playing.frame; model.stopPlayback() }
-                    else {
-                        val range = selectedRange ?: targetRange
-                        val from = position.takeIf { it in range.start until range.end } ?: range.start
-                        followPlayback = true
-                        model.play(book, from, range.end, true, false)
-                    }
-                }, onRecord = { record(false) }, onOverlay = { tool = Tool.Overlay })
-        }
     }
 
     fun closeTool() {
@@ -633,16 +594,7 @@ internal fun Editor(
             seek(it, true)
             closeTool()
         }
-        Tool.Range, Tool.NewRange -> RangeDialog(selectedRange.takeIf { tool == Tool.Range }, position, total, ::closeTool) {
-            seek(it.start, true)
-            chooseRange(it)
-            closeTool()
-        }
         Tool.Overlay -> OverlayDialog(live?.mode == CaptureMode.Append, { record(true) }, ::closeTool, model::report)
-        Tool.Section -> SectionEntryDialog(position, total, ::closeTool) { title, frame ->
-            model.action { model.repository.addSection(id, title, frame) }
-            closeTool()
-        }
         null -> Unit
     }
 
@@ -718,25 +670,12 @@ private fun TimelineLayout.selectionFor(scope: EffectScope): Selection? {
 
 private fun Selection.timeLabel() = "${clock(start, true)}–${clock(end, true)}"
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ScopeList(label: String, count: Int, currentIndex: Int, header: (@Composable () -> Unit)? = null,
-                      row: @Composable (Int) -> Unit) {
-    if (count == 0 && header == null) return
-    val currentItem = currentIndex.takeIf { it >= 0 }?.let { it + if (header == null) 0 else 1 }
+private fun ScopeList(label: String, count: Int, currentIndex: Int, row: @Composable (Int) -> Unit) {
+    if (count == 0) return
     val state = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
-    LaunchedEffect(currentItem) {
-        if (currentItem != null) {
-            val visible = state.layoutInfo.visibleItemsInfo
-            val headerHeight = if (header == null) 0 else visible.firstOrNull { it.index == 0 }?.size ?: 0
-            if (visible.none { it.index == currentItem && it.offset >= headerHeight }) {
-                state.scrollToItem(currentItem, -headerHeight)
-            }
-        }
-    }
-    LazyColumn(Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = if (header == null) 156.dp else 204.dp)
+    LazyColumn(Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = 156.dp)
         .semantics { contentDescription = label }, state = state) {
-        if (header != null) stickyHeader { header() }
         items(count) { row(it) }
     }
 }
@@ -774,33 +713,69 @@ private fun ScopeRow(title: String, time: String?, current: Boolean, onChoose: (
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecorderTransport(
     live: CaptureState?,
     inspecting: Boolean,
     hasAudio: Boolean,
+    hasSelection: Boolean,
     playing: Boolean,
-    canRecord: Boolean,
+    canEdit: Boolean,
     canPlay: Boolean,
     playLabel: String,
     onPlay: () -> Unit,
     onRecord: () -> Unit,
     onOverlay: () -> Unit,
+    onDeleteSelection: () -> Unit,
 ) {
+    val bar = Modifier.fillMaxWidth()
+    if (live == null) {
+        Row(bar, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (hasAudio) {
+                Button(onClick = onPlay, enabled = canPlay, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Panel),
+                    contentPadding = PaddingValues(0.dp)) {
+                    SelectionTransportGlyph(hasSelection) {
+                        Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume,
+                            if (playing) "Pause" else playLabel, modifier = Modifier.size(17.dp))
+                    }
+                }
+            }
+            val recordLabel = if (hasSelection) "Record take" else "Record at end"
+            Row(Modifier.weight(1.6f).clip(CircleShape).background(PanelRaised), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).heightIn(min = 48.dp)
+                    .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent)
+                    .clickable(enabled = canEdit, role = Role.Button, onClick = onRecord)
+                    .semantics { contentDescription = recordLabel }, contentAlignment = Alignment.Center) {
+                    RecordTransportGlyph(hasSelection,
+                        dot = if (canEdit) RecordingRed else Paper.copy(alpha = .38f), brackets = if (canEdit) Paper else Muted)
+                }
+                Box(Modifier.width(1.dp).height(18.dp).background(Paper.copy(alpha = .2f)))
+                IconButton(onClick = onOverlay, enabled = canEdit, modifier = Modifier.size(48.dp)) {
+                    Icon(painterResource(R.drawable.ic_floating_controls), "Record with overlay",
+                        Modifier.size(18.dp), tint = if (canEdit) Paper else Muted)
+                }
+            }
+            if (hasSelection) TransportIcon(R.drawable.ic_delete_project, "Delete selected audio", canEdit, onDeleteSelection)
+            else if (hasAudio) Spacer(Modifier.size(48.dp))
+        }
+    } else LiveTransport(live, inspecting, bar, onOverlay)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LiveTransport(live: CaptureState, inspecting: Boolean, bar: Modifier, onOverlay: () -> Unit) {
     val context = LocalContext.current
-    val recordable = live?.phase == CapturePhase.Recording || live?.phase == CapturePhase.Paused
-    FlowRow(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 16.dp, vertical = 12.dp),
+    val recordable = live.phase == CapturePhase.Recording || live.phase == CapturePhase.Paused
+    FlowRow(bar,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (live?.mode == CaptureMode.Append) {
+        if (live.mode == CaptureMode.Append) {
             IconButton(onClick = onOverlay) {
                 Icon(painterResource(R.drawable.ic_floating_controls),
                     "Show overlay", Modifier.size(22.dp))
             }
-        }
-        if (live != null) {
-            if (live.mode == CaptureMode.Append) Button(
+            Button(
                 onClick = { RecordingService.command(context, CaptureCommand.NewSection) },
                 enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp),
@@ -809,46 +784,35 @@ private fun RecorderTransport(
                 Spacer(Modifier.width(6.dp))
                 Text(if (inspecting) "Mark live" else "Section")
             }
-            if (live.mode != CaptureMode.Append) TextButton(
-                onClick = { RecordingService.command(context, CaptureCommand.Cancel) }, enabled = recordable,
-            ) { Text("Discard") }
-            val paused = live.phase == CapturePhase.Paused
-            TransportIcon(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause,
-                if (paused) "Resume recording" else "Pause recording", recordable) { RecordingService.command(context, CaptureCommand.PauseResume) }
-            TextButton(onClick = { RecordingService.command(context, CaptureCommand.Finish) },
-                enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = RecordingRed)) {
-                Icon(painterResource(R.drawable.overlay_finish), null, Modifier.size(16.dp))
-                Spacer(Modifier.width(5.dp))
-                Text("Finish")
-            }
-        } else {
-            if (hasAudio) {
-                Button(onClick = onPlay, enabled = canPlay, modifier = Modifier.weight(1.1f).heightIn(min = 48.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Paper, contentColor = Panel),
-                    contentPadding = PaddingValues(horizontal = 10.dp)) {
-                    Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(7.dp))
-                    Text(if (playing) "Pause" else playLabel)
-                }
-            }
-            val surface = if (hasAudio) PanelRaised else Paper
-            val ink = if (hasAudio) Paper else Panel
-            Row(Modifier.weight(1.2f).clip(CircleShape).background(surface), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).clickable(enabled = canRecord, role = Role.Button, onClick = onRecord)
-                    .heightIn(min = 48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
-                    Box(Modifier.size(10.dp).background(if (hasAudio) RecordingRed else MeterLive, CircleShape))
-                    Text("Record", color = if (canRecord) ink else Muted,
-                        style = MaterialTheme.typography.labelLarge)
-                }
-                Box(Modifier.width(1.dp).height(18.dp).background(ink.copy(alpha = .2f)))
-                IconButton(onClick = onOverlay, enabled = canRecord) {
-                    Icon(painterResource(R.drawable.ic_floating_controls), "Record with overlay",
-                        Modifier.size(18.dp), tint = if (canRecord) ink else Muted)
-                }
-            }
+        } else TextButton(onClick = { RecordingService.command(context, CaptureCommand.Cancel) }, enabled = recordable,
+            colors = ButtonDefaults.textButtonColors(contentColor = MeterMuted)) {
+            Text("Discard")
         }
+        val paused = live.phase == CapturePhase.Paused
+        TransportIcon(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause,
+            if (paused) "Resume recording" else "Pause recording", recordable) { RecordingService.command(context, CaptureCommand.PauseResume) }
+        TextButton(onClick = { RecordingService.command(context, CaptureCommand.Finish) },
+            enabled = recordable, modifier = Modifier.heightIn(min = 48.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MeterLive)) {
+            Icon(painterResource(R.drawable.overlay_finish), null, Modifier.size(16.dp))
+            Spacer(Modifier.width(5.dp))
+            Text("Finish")
+        }
+    }
+}
+
+@Composable
+internal fun RecordTransportGlyph(selected: Boolean, dot: Color, brackets: Color) {
+    SelectionTransportGlyph(selected, brackets) {
+        Box(Modifier.size(12.dp).background(dot, CircleShape))
+    }
+}
+
+@Composable
+private fun SelectionTransportGlyph(selected: Boolean, tint: Color = LocalContentColor.current, glyph: @Composable () -> Unit) {
+    Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+        if (selected) Glyph(R.drawable.ic_selection_brackets, tint = tint, modifier = Modifier.fillMaxSize())
+        glyph()
     }
 }
 
