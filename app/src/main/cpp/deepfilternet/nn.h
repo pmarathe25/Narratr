@@ -33,14 +33,15 @@ namespace {
  */
 inline bool read_weights(const void *data, size_t size, std::vector<uint32_t> &sizes, std::vector<float> &values) {
   uint32_t count;
-  if (size < 4) return false;
+  if (!data || size < sizeof(count)) return false;
   memcpy(&count, data, 4);
-  size_t header = 4 + size_t(count) * 4;
-  if (size < header || (size - header) % 4) return false;
+  if (count == 0 || count > (size - sizeof(count)) / sizeof(count)) return false;
+  const size_t header = sizeof(count) + size_t(count) * sizeof(count);
+  if ((size - header) % sizeof(float)) return false;
   sizes.resize(count);
   memcpy(sizes.data(), static_cast<const char *>(data) + 4, count * 4);
   values.resize((size - header) / 4);
-  memcpy(values.data(), static_cast<const char *>(data) + header, size - header);
+  if (!values.empty()) memcpy(values.data(), static_cast<const char *>(data) + header, size - header);
   return true;
 }
 
@@ -48,30 +49,33 @@ inline bool read_weights(const void *data, size_t size, std::vector<uint32_t> &s
 struct Reader {
   const uint32_t *sizes;
   uint32_t count, next = 0;
-  const float *values, *end;
+  const float *values;
+  size_t remaining;
   bool ok = true;
 
   const float *take(size_t n) {
-    if (!ok || next >= count || sizes[next] != n || values + n > end) {
+    if (!ok || next >= count || sizes[next] != n || n > remaining) {
       ok = false;
       return nullptr;
     }
     next++;
     const float *w = values;
     values += n;
+    remaining -= n;
     return w;
   }
 
   /** n int8 values, stored as n bytes padded to whole floats. */
   const int8_t *take_i8(size_t n) {
     size_t words = (n + 3) / 4;
-    if (!ok || next >= count || sizes[next] != n || values + words > end) {
+    if (!ok || next >= count || sizes[next] != n || words > remaining) {
       ok = false;
       return nullptr;
     }
     next++;
     auto *w = reinterpret_cast<const int8_t *>(values);
     values += words;
+    remaining -= words;
     return w;
   }
 };

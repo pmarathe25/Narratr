@@ -19,6 +19,7 @@ import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TimelineSpan
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -225,9 +226,10 @@ private class RenderSession(
         settings.takeIf { cleaned && it.configured }
 
     private data class NoiseProfileKey(val takeId: String, val rumbleHz: Double)
+    private data class TakeNoiseProfile(val profile: NoiseProfile?, val calibrated: Boolean)
     private data class NoiseRenderKey(val takeId: String, val rumbleHz: Double, val amount: Float)
     private data class NoiseBlockKey(val render: NoiseRenderKey, val start: Long)
-    private val noiseProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
+    private val noiseProfiles = renderCache<NoiseProfileKey, TakeNoiseProfile>(24)
     private val roomProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
     private val noiseReducers = renderCache<NoiseRenderKey, SpectralNoiseReduction>(4)
     private val noiseBlocks = renderCache<NoiseBlockKey, FloatArray>(8)
@@ -435,7 +437,8 @@ private class RenderSession(
         val rumbleHz = settings?.rumbleHz ?: 0.0
         val automatic = settings?.automatic == true || settings?.speechIsolation == true
         val manual = settings?.noiseReduction?.toFloat() ?: 0f
-        val profile = if (automatic || manual > 0f) noiseProfile(take, rumbleHz) else null
+        val measured = if (automatic || manual > 0f) noiseProfile(take, rumbleHz) else null
+        val profile = measured?.profile
         val amount = if (automatic) profile?.automaticAmount() ?: 0f else manual
         val rumble = if (profile == null || amount == 0f) warmRumble(take, start, rumbleHz) else null
         fun readSteady(at: Long, samples: FloatArray, count: Int, filter: RumbleFilter? = rumble) {
@@ -443,7 +446,7 @@ private class RenderSession(
             else readFiltered(take, at, samples, 0, count, filter)
         }
 
-        val calibrated = take.roomToneTakeId != null && profile != null
+        val calibrated = measured?.calibrated == true
         val modelMix = when {
             settings?.speechIsolation == true -> speechIsolationMix(calibrated)
             settings?.automatic == true && context != null ->
@@ -467,7 +470,10 @@ private class RenderSession(
                     read
                 }) { samples, count ->
                     readSteady(position, steady, count)
-                    for (i in 0 until count) samples[i] = steady[i] + modelMix * (samples[i] - steady[i])
+                    for (i in 0 until count) {
+                        val isolated = samples[i]
+                        samples[i] = if (isolated.isFinite()) steady[i] + modelMix * (isolated - steady[i]) else steady[i]
+                    }
                     emit(samples, count)
                     position += count
                 }
@@ -508,19 +514,19 @@ private class RenderSession(
         }
     }
 
-    private fun noiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
+    private fun noiseProfile(take: SourceTake, rumbleHz: Double): TakeNoiseProfile {
         val key = NoiseProfileKey(take.id, rumbleHz)
-        if (key in noiseProfiles) return noiseProfiles[key]
-        val room = take.roomToneTakeId?.let { files[it] }?.takeIf { it.frameCount > 0L }
-        val profile = if (room == null) inferNoiseProfile(take, rumbleHz) else {
-            measureRoomProfile(room, rumbleHz)?.let { measured ->
+        return noiseProfiles.getOrPut(key) {
+            val room = take.roomToneTakeId?.let(files::find)?.takeIf { it.frameCount > 0L }
+            val measured = room?.let { measureRoomProfile(it, rumbleHz) }
+            if (measured == null) TakeNoiseProfile(inferNoiseProfile(take, rumbleHz), calibrated = false)
+            else {
                 val starts = roomProbeStarts(take.frameCount)
-                measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, starts, retainSteadyAudio = true)
+                val profile = measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, starts, retainSteadyAudio = true)
                     .alignRoomProfile(measured, checkActive)
+                TakeNoiseProfile(profile, calibrated = true)
             }
         }
-        noiseProfiles[key] = profile
-        return profile
     }
 
     private fun measureRoomProfile(room: SourceTake, rumbleHz: Double): NoiseProfile? {
@@ -529,7 +535,13 @@ private class RenderSession(
         val length = minOf(room.frameCount, 15L * SAMPLE_RATE).toInt()
         val samples = FloatArray(length)
         val rumble = rumbleHz.takeIf { it > 0.0 }?.let(::RumbleFilter)
-        readFiltered(room, 0L, samples, 0, length, rumble)
+        try {
+            readFiltered(room, 0L, samples, 0, length, rumble)
+        } catch (_: IOException) {
+            // Room tone is optional. A missing or truncated sample can be replaced by take analysis.
+            roomProfiles[key] = null
+            return null
+        }
         return measureRoomNoise(samples, checkActive).also { roomProfiles[key] = it }
     }
 
@@ -679,8 +691,11 @@ private class RenderSession(
     }
 
     override fun close() {
-        if (speechEnhancement.isInitialized()) speechEnhancement.value?.close()
-        files.close()
+        try {
+            if (speechEnhancement.isInitialized()) speechEnhancement.value?.close()
+        } finally {
+            files.close()
+        }
     }
 
     private data class Join(val center: Long, val width: Int) {

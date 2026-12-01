@@ -473,8 +473,8 @@ Df3 *df3_create(const void *weights, size_t size) {
   if (!read_weights(weights, size, sizes, m->weights)) {
     return nullptr;
   }
-  Reader r{sizes.data(), uint32_t(sizes.size()), 0, m->weights.data(), m->weights.data() + m->weights.size()};
-  if (!m->load(r)) {
+  Reader r{sizes.data(), uint32_t(sizes.size()), 0, m->weights.data(), m->weights.size()};
+  if (!m->load(r) || r.remaining != 0) {
     return nullptr;
   }
   m->reset();

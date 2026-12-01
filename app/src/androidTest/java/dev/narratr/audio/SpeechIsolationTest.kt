@@ -60,7 +60,7 @@ class SpeechIsolationTest {
         }
     }
 
-    @Test fun packagedModelProcessesPcmAndKeepsPreviewAlignedWithRender() {
+    @Test fun packagedModelProcessesPcmAndMatchesTheMasteredExportPreview() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         checkNotNull(DeepFilterEngine.open(context)) { "Packaged model did not load" }.use { it.reset() }
         val file = File.createTempFile("isolation-", ".pcm", context.cacheDir)
@@ -77,13 +77,13 @@ class SpeechIsolationTest {
             val take = SourceTake("voice", TakeKind.RECORDING,
                 listOf(PcmChunk(file.name, frames.toLong())), finished = true)
             val state = TimelineState(spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
-                normalizationLufs = null)
+                normalizationLufs = -19.0)
                 .changeEffect(AudioEffect(EffectKind.NOISE, EffectScope(), NOISE_SPEECH_ISOLATION))
             val book = ProjectSnapshot("isolation", "Speech isolation", listOf(take), state)
             val renderer = AudioRenderer(context.cacheDir, context)
             val rendered = ShortArray(frames)
             var written = 0
-            renderer.render(book) { samples, count ->
+            renderer.renderMastered(book, checkActive = {}, onMeasured = {}) { samples, count ->
                 samples.copyInto(rendered, written, 0, count)
                 written += count
             }
@@ -91,7 +91,7 @@ class SpeechIsolationTest {
             assertFalse("Speech isolation must alter noisy samples", input.contentEquals(rendered))
             val fallback = ShortArray(frames)
             written = 0
-            AudioRenderer(context.cacheDir).render(book) { samples, count ->
+            AudioRenderer(context.cacheDir).renderMastered(book, checkActive = {}, onMeasured = {}) { samples, count ->
                 samples.copyInto(fallback, written, 0, count)
                 written += count
             }
