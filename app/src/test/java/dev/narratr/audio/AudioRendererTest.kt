@@ -44,7 +44,7 @@ class AudioRendererTest {
     fun automaticCleanupInfersNoiseWhenRoomToneAudioIsUnavailable() {
         val random = Random(19)
         val voice = source(temporary.root, "voice", 2 * SAMPLE_RATE) {
-            random.nextInt(-700, 701) + if (it < SAMPLE_RATE) 0 else tone(it, 180, 4_000)
+            (random.nextInt(-700, 701) + if (it < SAMPLE_RATE) 0 else tone(it, 180, 4_000)).toShort()
         }
         val room = SourceTake("room", TakeKind.ROOM_TONE, listOf(PcmChunk("room.pcm", SAMPLE_RATE.toLong())),
             finished = true)
