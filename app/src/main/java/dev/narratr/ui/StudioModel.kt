@@ -5,14 +5,20 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.narratr.audio.AudioRenderer
+import dev.narratr.audio.AUDIO_BLOCK
+import dev.narratr.audio.PcmFiles
+import dev.narratr.audio.RoomToneCheck
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.audio.TimelinePlayback
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
+import dev.narratr.data.SourceTake
 import dev.narratr.export.ExportDestination
 import dev.narratr.export.ExportSection
 import dev.narratr.export.Mp3Exporter
 import dev.narratr.recording.RecordingService
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +66,27 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     fun setPromptForRoomTone(enabled: Boolean) {
         preferences.edit().putBoolean("prompt_for_room_tone", enabled).apply()
         mutablePrompt.value = enabled
+    }
+
+    suspend fun checkRoomTone(take: SourceTake): RoomToneQuality = withContext(Dispatchers.IO) {
+        try {
+            val check = RoomToneCheck()
+            val samples = ShortArray(AUDIO_BLOCK)
+            PcmFiles(getApplication<Application>().filesDir, listOf(take)).use { files ->
+                var frame = 0L
+                val end = minOf(take.frameCount, RecordingService.BACKGROUND_SAMPLE_FRAMES)
+                while (frame < end) {
+                    ensureActive()
+                    val count = minOf(AUDIO_BLOCK.toLong(), end - frame).toInt()
+                    files.read(take, frame, samples, count)
+                    check.add(samples, count)
+                    frame += count
+                }
+            }
+            check.quality()
+        } catch (_: IOException) {
+            RoomToneQuality.UNAVAILABLE
+        }
     }
 
     fun deleteProject(id: String) = action {

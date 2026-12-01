@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.core.app.ActivityOptionsCompat
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.data.ProjectSummary
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.recording.CaptureCommand
@@ -47,6 +48,20 @@ import org.junit.Test
 
 class RecordingSetupTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun unsteadyRoomToneCanBeKeptOrRetaken() {
+        var action = ""
+        compose.setContent {
+            BackgroundSampleDialog(CaptureMode.Append, sampling = null, ready = true, busy = false,
+                checking = false, quality = RoomToneQuality.UNSTEADY, error = null,
+                onSample = { action = "retake" }, onStart = { action = "keep" }, onDismiss = {})
+        }
+        compose.onNodeWithText("Check background sample").assertExists()
+        compose.onNodeWithText("Retake background sample").performClick()
+        compose.runOnIdle { assertEquals("retake", action) }
+        compose.onNodeWithText("Keep sample and record").performClick()
+        compose.runOnIdle { assertEquals("keep", action) }
+    }
 
     @Test fun libraryOpensAPausedRecordingAndSurfacesAnInterruptedTake() {
         val books = listOf(ProjectSummary("other", "Other book", 1000, 1), ProjectSummary("paused", "Read aloud", 1000, 1))

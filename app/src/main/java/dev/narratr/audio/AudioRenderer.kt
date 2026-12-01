@@ -223,9 +223,13 @@ private class RenderSession(
     private fun effectiveCleanup(settings: CleanupSettings) =
         settings.takeIf { cleaned && it.configured }
 
-    private data class RoomProfileKey(val takeId: String, val rumbleHz: Double, val automatic: Boolean)
-    private val roomProfiles = mutableMapOf<RoomProfileKey, DoubleArray?>()
-    private val automaticProfiles = mutableMapOf<Pair<String, Double>, DoubleArray?>()
+    private data class NoiseProfileKey(val takeId: String, val rumbleHz: Double)
+    private data class NoiseRenderKey(val takeId: String, val settings: CleanupSettings)
+    private data class NoiseBlockKey(val render: NoiseRenderKey, val start: Long)
+    private val noiseProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
+    private val roomProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
+    private val noiseReducers = renderCache<NoiseRenderKey, SpectralNoiseReduction>(4)
+    private val noiseBlocks = renderCache<NoiseBlockKey, FloatArray>(8)
     private val spans = book.timeline.spans
     private val starts = LongArray(spans.size + 1).apply {
         spans.forEachIndexed { index, span -> this[index + 1] = Math.addExact(this[index], span.frameCount) }
@@ -421,72 +425,132 @@ private class RenderSession(
         cleanupEnabled: Boolean = true,
     ) {
         if (start == end) return
-        val processor = cleanup?.takeIf { cleanupEnabled }?.let { Cleanup(it, noiseProfile(take)) }
-        val values = sourceBuffer
-        // Warm filter and envelope state from preceding source samples on a seek.
-        var cursor = if (processor == null) start else (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
-        while (cursor < end) {
-            checkActive()
-            val count = minOf(AUDIO_BLOCK.toLong(), end - cursor).toInt()
-            files.read(take, cursor, intermediate, count)
-            val skip = (start - cursor).coerceIn(0, count.toLong()).toInt()
-            for (index in 0 until count) {
-                val input = normalized(intermediate[index])
-                val output = processor?.process(input) ?: input
-                if (index >= skip) values[index - skip] = output
+        val settings = cleanup?.takeIf { cleanupEnabled }
+        if (settings != null && (settings.automatic || settings.noiseReduction > 0.0)) {
+            val profile = noiseProfile(take, settings.rumbleHz)
+            val amount = if (settings.automatic) profile?.automaticAmount() ?: 0f else settings.noiseReduction.toFloat()
+            if (profile != null && amount > 0f) {
+                reduceNoise(take, settings, profile, amount, start, end, emit)
+                return
             }
-            if (count > skip) emit(values, count - skip)
+        }
+        val rumble = warmRumble(take, start, settings?.rumbleHz ?: 0.0)
+        val values = sourceBuffer
+        var cursor = start
+        while (cursor < end) {
+            val count = minOf(AUDIO_BLOCK.toLong(), end - cursor).toInt()
+            readFiltered(take, cursor, values, 0, count, rumble)
+            emit(values, count)
             cursor += count
         }
     }
 
-    private fun noiseProfile(take: SourceTake): DoubleArray? {
-        val settings = cleanup ?: return null
-        if (!settings.automatic && settings.noiseReduction == 0.0) return null
-        val roomToneId = take.roomToneTakeId
-        if (roomToneId != null) {
-            val key = RoomProfileKey(roomToneId, settings.rumbleHz, settings.automatic)
-            if (key in roomProfiles) return roomProfiles[key]
-            val tone = files[roomToneId]
-            val end = minOf(tone.frameCount, 15L * SAMPLE_RATE)
-            // A chair movement or a tap during the sample should not set the level for a whole take.
-            val profile = if (settings.automatic) quietProfile(tone, end, settings.rumbleHz, percentile = 0.5)
-                else measureNoise(tone, 0, end, settings.rumbleHz)
-            roomProfiles[key] = profile
-            return profile
-        }
-        val key = take.id to settings.rumbleHz
-        if (key in automaticProfiles) return automaticProfiles[key]
-        // Cap the estimate when there is no room sample to protect takes containing continuous speech.
-        val ceilings = doubleArrayOf(0.013, 0.009, 0.006)
-        val profile = quietProfile(take, take.frameCount, settings.rumbleHz, percentile = 0.2)?.also { floor ->
-            for (band in floor.indices) floor[band] = floor[band].coerceAtMost(ceilings[band])
-        }
-        automaticProfiles[key] = profile
-        return profile
-    }
-
-    private fun quietProfile(take: SourceTake, duration: Long, rumbleHz: Double, percentile: Double): DoubleArray? {
-        val sampleFrames = minOf(SAMPLE_RATE / 20L, duration)
-        val last = duration - sampleFrames
-        val starts = (0..15).map { last / 15 * it }.distinct()
-        val measurements = starts.mapNotNull { measureNoise(take, it, it + sampleFrames, rumbleHz) }
-        if (measurements.isEmpty()) return null
-        val rank = (measurements.size * percentile).toInt()
-        return DoubleArray(3) { band -> measurements.map { it[band] }.sorted()[rank] }
-    }
-
-    private fun measureNoise(take: SourceTake, start: Long, end: Long, rumbleHz: Double): DoubleArray? {
-        val measurement = RoomToneMeasurement(rumbleHz)
+    private fun reduceNoise(
+        take: SourceTake, settings: CleanupSettings, profile: NoiseProfile, amount: Float,
+        start: Long, end: Long, emit: (FloatArray, Int) -> Unit,
+    ) {
+        val key = NoiseRenderKey(take.id, settings)
+        val reducer = noiseReducers.getOrPut(key) { SpectralNoiseReduction(profile, amount) }
+        val values = sourceBuffer
         var cursor = start
         while (cursor < end) {
             checkActive()
-            val count = minOf(AUDIO_BLOCK.toLong(), end - cursor).toInt()
-            files.read(take, cursor, intermediate, count)
-            for (index in 0 until count) measurement.add(intermediate[index])
+            val blockStart = cursor / NOISE_RENDER_BLOCK * NOISE_RENDER_BLOCK
+            val block = noiseBlocks.getOrPut(NoiseBlockKey(key, blockStart)) {
+                val count = minOf(NOISE_RENDER_BLOCK.toLong(), take.frameCount - blockStart).toInt()
+                reducer.render(blockStart, count, take.frameCount, read = { from, samples, offset, length ->
+                    readFiltered(take, from, samples, offset, length, warmRumble(take, from, settings.rumbleHz))
+                }, checkActive = checkActive)
+            }
+            val offset = (cursor - blockStart).toInt()
+            val count = minOf(AUDIO_BLOCK.toLong(), end - cursor, (block.size - offset).toLong()).toInt()
+            block.copyInto(values, 0, offset, offset + count)
+            emit(values, count)
             cursor += count
         }
-        return measurement.floor()
+    }
+
+    private fun noiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
+        val key = NoiseProfileKey(take.id, rumbleHz)
+        if (key in noiseProfiles) return noiseProfiles[key]
+        val room = take.roomToneTakeId?.let { files[it] }?.takeIf { it.frameCount > 0L }
+        val profile = if (room == null) inferNoiseProfile(take, rumbleHz) else {
+            measureRoomProfile(room, rumbleHz)?.let { measured ->
+                val starts = roomProbeStarts(take.frameCount)
+                measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, starts, retainSteadyAudio = true)
+                    .alignRoomProfile(measured, checkActive)
+            }
+        }
+        noiseProfiles[key] = profile
+        return profile
+    }
+
+    private fun measureRoomProfile(room: SourceTake, rumbleHz: Double): NoiseProfile? {
+        val key = NoiseProfileKey(room.id, rumbleHz)
+        if (key in roomProfiles) return roomProfiles[key]
+        val length = minOf(room.frameCount, 15L * SAMPLE_RATE).toInt()
+        val samples = FloatArray(length)
+        val rumble = rumbleHz.takeIf { it > 0.0 }?.let(::RumbleFilter)
+        readFiltered(room, 0L, samples, 0, length, rumble)
+        return measureRoomNoise(samples, checkActive).also { roomProfiles[key] = it }
+    }
+
+    private fun inferNoiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
+        if (take.frameCount == 0L) return null
+        val probes = roomProbeStarts(take.frameCount)
+        if (probes.size >= 6) {
+            val confirmed = measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, probes, retainSteadyAudio = true)
+                .confirmedQuietProfile(checkActive)
+            if (confirmed != null) return confirmed
+        }
+        val length = minOf(take.frameCount, NOISE_PROFILE_GROUP.toLong()).toInt()
+        val last = take.frameCount - length
+        val windows = (take.frameCount / length).coerceIn(1, 20).toInt()
+        val starts = List(windows) { last / maxOf(1, windows - 1) * it }
+        return measureNoiseWindows(take, rumbleHz, length, starts).profile(inferred = true)
+    }
+
+    private fun measureNoiseWindows(
+        take: SourceTake, rumbleHz: Double, length: Int, starts: List<Long>,
+        retainSteadyAudio: Boolean = false,
+    ): NoiseProfileMeasurement {
+        val measurement = NoiseProfileMeasurement(retainSteadyAudio)
+        val values = FloatArray(length)
+        for (start in starts) {
+            readFiltered(take, start, values, 0, length, warmRumble(take, start, rumbleHz))
+            measurement.add(values, length)
+        }
+        return measurement
+    }
+
+    private fun warmRumble(take: SourceTake, start: Long, hz: Double): RumbleFilter? {
+        if (hz == 0.0) return null
+        val filter = RumbleFilter(hz)
+        var cursor = (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
+        while (cursor < start) {
+            checkActive()
+            val count = minOf(AUDIO_BLOCK.toLong(), start - cursor).toInt()
+            files.read(take, cursor, intermediate, count)
+            for (index in 0 until count) filter.process(normalized(intermediate[index]).toDouble())
+            cursor += count
+        }
+        return filter
+    }
+
+    private fun readFiltered(
+        take: SourceTake, start: Long, values: FloatArray, offset: Int, count: Int, rumble: RumbleFilter?,
+    ) {
+        var done = 0
+        while (done < count) {
+            checkActive()
+            val frames = minOf(AUDIO_BLOCK, count - done)
+            files.read(take, start + done, intermediate, frames)
+            for (index in 0 until frames) {
+                val value = normalized(intermediate[index])
+                values[offset + done + index] = rumble?.process(value.toDouble())?.toFloat() ?: value
+            }
+            done += frames
+        }
     }
 
     private fun tempo(span: TimelineSpan, take: SourceTake): Tempo {
@@ -582,6 +646,10 @@ private class RenderSession(
         val start: Long get() = center - width
         val end: Long get() = center + width
     }
+}
+
+private fun <K, V> renderCache(capacity: Int) = object : LinkedHashMap<K, V>(capacity, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>): Boolean = size > capacity
 }
 
 private class SpeechLevel {

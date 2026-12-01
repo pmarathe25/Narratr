@@ -28,8 +28,10 @@ import java.io.OutputStream
 import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.sin
+import kotlin.random.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -389,6 +391,244 @@ class AudioRendererTest {
             mastered.copyOfRange(start.toInt(), end.toInt()),
             rendered(renderer, book, start, end, profile = profile),
         )
+    }
+
+    @Test
+    fun autoSuppressesFanAndMicStaticUnderSpeechAcrossSeeks() {
+        val root = temporary.root
+        val random = Random(71)
+        val length = 3 * SAMPLE_RATE
+        val quiet = SAMPLE_RATE / 2
+        val voiceEnd = length - quiet
+        val clean = ShortArray(length) { frame ->
+            if (frame !in quiet until voiceEnd) 0 else {
+                val envelope = (0.35 + 0.65 * sin(2 * PI * 2.5 * frame / SAMPLE_RATE).let { it * it })
+                ((tone(frame, 151, 2100) + tone(frame, 302, 1400) +
+                    tone(frame, 906, 900) + tone(frame, 2718, 360)) * envelope).toInt().toShort()
+            }
+        }
+        for (kind in listOf("fan", "static")) {
+            fun noise(frame: Int): Int = if (kind == "fan") {
+                tone(frame, 180, 430) + tone(frame, 360, 210) + random.nextInt(-100, 101)
+            } else {
+                random.nextInt(-390, 391) - random.nextInt(-180, 181)
+            }
+            val room = source(root, "room-$kind", length, TakeKind.ROOM_TONE) { frame ->
+                // A loud sound in one group must not set the noise floor for the whole take.
+                (noise(frame) + if (frame in 13_000..18_000) tone(frame, 906, 10_000).toInt() else 0).toShort()
+            }
+            val mixed = source(root, "voice-$kind", length) { frame ->
+                (clean[frame] + noise(frame + 547)).toShort()
+            }.copy(roomToneTakeId = room.id)
+            val book = ProjectSnapshot("p-$kind", "Narration", listOf(room, mixed), TimelineState(
+                spans = listOf(TimelineSpan(mixed.id, 0, mixed.frameCount)),
+                cleanup = CleanupSettings(80.0, automatic = true),
+                normalizationLufs = null,
+            ))
+            val renderer = AudioRenderer(root)
+            val processed = rendered(renderer, book)
+            val original = rendered(renderer, book, cleaned = false)
+            val highPass = RumbleFilter(80.0)
+            val target = ShortArray(length) { pcm16(highPass.process(normalized(clean[it]).toDouble()).toFloat()) }
+            fun speechError(samples: ShortArray) = (quiet until voiceEnd).sumOf { frame ->
+                val delta = samples[frame].toDouble() - target[frame]
+                delta * delta
+            }
+            assertTrue("$kind must be reduced under speech", speechError(processed) < speechError(original) * 0.5)
+            assertTrue("$kind must be reduced in pauses",
+                energy(processed.copyOfRange(2000, quiet)) < energy(original.copyOfRange(2000, quiet)) * 0.125)
+            val seek = NOISE_RENDER_BLOCK - 173
+            val range = processed.copyOfRange(seek, length)
+            assertArrayEquals(range, rendered(renderer, book, seek.toLong()))
+            assertArrayEquals(processed.copyOfRange(length - 9, length), rendered(renderer, book, length - 9L))
+            val playbackOrExport = ShortArray(range.size)
+            var offset = 0
+            renderer.renderMastered(book, {}, {}, start = seek.toLong()) { samples, count ->
+                samples.copyInto(playbackOrExport, offset, 0, count)
+                offset += count
+            }
+            assertEquals(range.size, offset)
+            assertArrayEquals(range, playbackOrExport)
+        }
+    }
+
+    @Test
+    fun steadyHumIsRemovedUnderANearbyVoiceHarmonic() {
+        val root = temporary.root
+        val length = 3 * SAMPLE_RATE
+        val room = source(root, "hum", length, TakeKind.ROOM_TONE) { tone(it, 120, 1400) }
+        val clean = ShortArray(length) { frame ->
+            (tone(frame, 132, 1250) + tone(frame, 264, 460) + tone(frame, 396, 235)).toShort()
+        }
+        val voice = source(root, "voice", length) { frame ->
+            (clean[frame] + tone(frame + 251, 120, 1400)).toShort()
+        }.copy(roomToneTakeId = room.id)
+        val book = ProjectSnapshot("book", "Narration near hum", listOf(room, voice), TimelineState(
+            spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)),
+            cleanup = CleanupSettings(automatic = true),
+        ))
+        val renderer = AudioRenderer(root)
+        val processed = rendered(renderer, book)
+        val first = SAMPLE_RATE / 2
+        val last = length - first
+        fun component(samples: ShortArray, hz: Int) =
+            (first until last).sumOf { samples[it] * sin(2 * PI * hz * it / SAMPLE_RATE) }
+
+        val voiceRatio = component(processed, 132) / component(clean, 132)
+        assertTrue("Nearby voice fundamental should retain its level, ratio was $voiceRatio", voiceRatio in 0.96..1.02)
+        val raw = rendered(renderer, book, cleaned = false)
+        fun error(samples: ShortArray) = (first until last).sumOf {
+            val difference = samples[it].toDouble() - clean[it]
+            difference * difference
+        }
+        val errorRatio = error(processed) / error(raw)
+        assertTrue("Hum that overlaps speech should be suppressed, error ratio was $errorRatio", errorRatio < 0.015)
+        val seek = NOISE_RENDER_BLOCK + 117L
+        assertArrayEquals(processed.copyOfRange(seek.toInt(), length), rendered(renderer, book, seek))
+    }
+
+    @Test
+    fun roomToneLevelIsAlignedSeparatelyForTakesThatShareASample() {
+        val root = temporary.root
+        val length = 3 * SAMPLE_RATE
+        val random = Random(72)
+        val calibration = IntArray(length) { random.nextInt(-600, 601) }
+        val background = IntArray(length) { random.nextInt(-600, 601) }
+        val clean = ShortArray(length) { frame ->
+            if (frame in SAMPLE_RATE until 2 * SAMPLE_RATE) tone(frame, 277, 1100) else 0
+        }
+        val room = source(root, "shared-room", length, TakeKind.ROOM_TONE) { calibration[it].toShort() }
+        val renderer = AudioRenderer(root)
+        val ratios = listOf(2.5, 0.4)
+        val takes = ratios.mapIndexed { index, ratio ->
+            source(root, "take-$index", length) { frame ->
+                (clean[frame] + (background[frame] * ratio).toInt()).toShort()
+            }.copy(roomToneTakeId = room.id)
+        }
+        val timeline = TimelineState(
+            spans = takes.map { TimelineSpan(it.id, 0, it.frameCount) },
+            cleanup = CleanupSettings(automatic = true),
+        )
+        val book = ProjectSnapshot("shared", "Shared sample", listOf(room) + takes, timeline)
+        val output = rendered(renderer, book)
+        for ((index, ratio) in ratios.withIndex()) {
+            val matched = source(root, "matched-$index", length, TakeKind.ROOM_TONE) {
+                (calibration[it] * ratio).toInt().toShort()
+            }
+            val take = takes[index].copy(roomToneTakeId = matched.id)
+            val reference = ProjectSnapshot("ref-$index", "Matched sample", listOf(matched, take),
+                timeline.copy(spans = listOf(timeline.spans[index])))
+            val expected = rendered(renderer, reference)
+            val first = index * length
+            val difference = ShortArray(length) { (output[first + it] - expected[it]).toShort() }
+            val raw = rendered(renderer, book, first.toLong(), first.toLong() + length, cleaned = false)
+            val noise = ShortArray(length) { (raw[it] - clean[it]).toShort() }
+            assertTrue("Take $index should be close to matched room tone",
+                energy(difference) < energy(noise) * 0.012)
+            assertArrayEquals(output.copyOfRange(first + 921, first + length),
+                rendered(renderer, book, first + 921L, first + length.toLong()))
+        }
+    }
+
+    @Test
+    fun automaticCleanupCanInferMicStaticFromQuietPartsOfARecording() {
+        val root = temporary.root
+        val random = Random(72)
+        val take = source(root, "mic", 3 * SAMPLE_RATE) { frame ->
+            val voice = if (frame in SAMPLE_RATE until 2 * SAMPLE_RATE) tone(frame, 223, 1500).toInt() else 0
+            (voice + random.nextInt(-175, 176)).toShort()
+        }
+        val book = ProjectSnapshot("p", "No room sample", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(automatic = true),
+        ))
+        val renderer = AudioRenderer(root)
+        val clean = rendered(renderer, book)
+        val raw = rendered(renderer, book, cleaned = false)
+        assertTrue(energy(clean.copyOfRange(2000, SAMPLE_RATE - 2000)) <
+            energy(raw.copyOfRange(2000, SAMPLE_RATE - 2000)) * 0.35)
+        val cleanVoice = energy(clean.copyOfRange(SAMPLE_RATE + 2000, 2 * SAMPLE_RATE - 2000))
+        val rawVoice = energy(raw.copyOfRange(SAMPLE_RATE + 2000, 2 * SAMPLE_RATE - 2000))
+        assertTrue(cleanVoice > rawVoice * 0.95)
+    }
+
+    @Test
+    fun repeatedQuietWindowsCanConfirmLouderStaticWithMissingOrUnrelatedRoomTone() {
+        val root = temporary.root
+        val random = Random(729)
+        val length = 4 * SAMPLE_RATE
+        val voiceStart = SAMPLE_RATE
+        val voiceEnd = 3 * SAMPLE_RATE
+        val take = source(root, "unprofiled-mic", length) { frame ->
+            val voice = if (frame in voiceStart until voiceEnd) tone(frame, 223, 3200).toInt() else 0
+            (voice + random.nextInt(-950, 951)).toShort()
+        }
+        val book = ProjectSnapshot("p", "Unprofiled mic", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(automatic = true),
+        ))
+        val renderer = AudioRenderer(root)
+        val clean = rendered(renderer, book)
+        val raw = rendered(renderer, book, cleaned = false)
+        val cleanedPause = energy(clean.copyOfRange(4000, voiceStart - 4000))
+        val rawPause = energy(raw.copyOfRange(4000, voiceStart - 4000))
+        assertTrue("Confirmed noise floor should handle loud static", cleanedPause < rawPause * 0.35)
+
+        val first = voiceStart + 4000
+        val last = voiceEnd - 4000
+        fun voiceProjection(values: ShortArray) = (first until last).sumOf {
+            values[it].toDouble() * tone(it, 223, 3200)
+        }
+        assertTrue("Voice should survive the higher noise estimate", voiceProjection(clean) > voiceProjection(raw) * 0.95)
+
+        val unrelated = source(root, "unrelated-room", 3 * SAMPLE_RATE, TakeKind.ROOM_TONE) { tone(it, 620, 1300) }
+        val wrongReference = book.copy(takes = listOf(unrelated, take.copy(roomToneTakeId = unrelated.id)))
+        assertArrayEquals(clean, rendered(renderer, wrongReference))
+    }
+
+    @Test
+    fun quietWindowsIdentifyHumWithoutRemovingNearbySpeech() {
+        val root = temporary.root
+        val length = 4 * SAMPLE_RATE
+        val voiceStart = SAMPLE_RATE
+        val voiceEnd = 3 * SAMPLE_RATE
+        val target = ShortArray(length) { frame ->
+            if (frame in voiceStart until voiceEnd) tone(frame, 132, 2200) else 0
+        }
+        val take = source(root, "unprofiled-hum", length) { frame ->
+            (target[frame] + tone(frame, 120, 850)).toShort()
+        }
+        val book = ProjectSnapshot("p", "Unprofiled hum", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(automatic = true),
+        ))
+        val renderer = AudioRenderer(root)
+        val clean = rendered(renderer, book)
+        val raw = rendered(renderer, book, cleaned = false)
+        val interior = (voiceStart + SAMPLE_RATE / 3) until (voiceEnd - SAMPLE_RATE / 3)
+        fun projection(samples: ShortArray) = interior.sumOf { samples[it].toDouble() * target[it] }
+        fun error(samples: ShortArray) = interior.sumOf {
+            val delta = samples[it].toDouble() - target[it]
+            delta * delta
+        }
+        assertTrue("Hum should be reduced under speech", error(clean) < error(raw) * 0.18)
+        assertTrue("Nearby voice should retain its level", projection(clean) > projection(target) * 0.96)
+        val seek = 2L * SAMPLE_RATE + 711
+        assertArrayEquals(clean.copyOfRange(seek.toInt(), length), rendered(renderer, book, seek))
+    }
+
+    @Test
+    fun repeatedVoicedWindowsWithChangingLevelsDoNotConfirmNoise() {
+        val measurement = NoiseProfileMeasurement()
+        for (window in 0 until 10) {
+            val amplitude = if (window < 5) 1300 else 4200
+            val frames = FloatArray(ROOM_PROBE_FRAMES) { index ->
+                val envelope = if (index in 2000..5100) 1f else 0.12f
+                normalized(tone(index, 186, amplitude)) * envelope
+            }
+            measurement.add(frames, frames.size)
+        }
+        assertNull(measurement.confirmedQuietProfile())
     }
 
     @Test
