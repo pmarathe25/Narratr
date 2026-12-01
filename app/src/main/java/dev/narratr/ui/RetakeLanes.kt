@@ -65,27 +65,19 @@ internal fun TakeRegion.isVisibleIn(window: WaveWindow): Boolean =
     if (start == end) start in window.start..window.end else start < window.end && end > window.start
 
 internal fun List<TakeVersion>.versionNames(): Map<String, String> {
-    val severalEmpty = count {
-        it.id != ORIGINAL_TAKE_VERSION && it.id != CUT_TAKE_VERSION && it.spans.isEmpty()
-    } > 1
-    var number = 0
-    return associate { version ->
-        val name = when (version.id) {
-            CUT_TAKE_VERSION -> "No audio"
-            else -> {
-                number++
-                when {
-                    version.id == ORIGINAL_TAKE_VERSION || version.spans.isNotEmpty() -> "Take $number"
-                    severalEmpty -> "Empty take $number"
-                    else -> "Empty take"
-                }
+    val severalEmpty = count { it.id != ORIGINAL_TAKE_VERSION && it.spans.isEmpty() } > 1
+    return buildMap {
+        forEachIndexed { index, version ->
+            val number = index + 1
+            val name = when {
+                version.id == ORIGINAL_TAKE_VERSION || version.spans.isNotEmpty() -> "Take $number"
+                severalEmpty -> "Empty take $number"
+                else -> "Empty take"
             }
+            put(version.id, name)
         }
-        version.id to name
     }
 }
-
-private fun TakeRegion.pointLabel(): String = if (activeId == CUT_TAKE_VERSION) "Deleted audio" else "Empty take"
 
 @Composable
 internal fun TakesPanel(
@@ -104,7 +96,7 @@ internal fun TakesPanel(
 ) {
     val context = LocalContext.current
     val drafts = remember(book.takes, book.takeGroups, book.timeline.spans, book.timeline.takePlacements,
-        book.timeline.deletedRetakes, book.timeline.deletedTakeVersions, book.timeline.deletedCutGroups,
+        book.timeline.deletedRetakes, book.timeline.deletedTakeVersions,
         book.pendingRetakes, book.undo, book.redo) {
         val placed = book.revisions.flatMap { it.spans.asSequence() }.map { it.takeId }.toMutableSet()
         book.takeGroups.forEach { group -> group.versions.forEach { placed += it.id } }
@@ -151,7 +143,7 @@ internal fun TakesPanel(
             val ink = marker?.ink ?: TakeInk
             key(region?.id) {
                 Column {
-                    val time = if (region != null && range.length == 0L) "${region.pointLabel()} · ${range.timeLabel()}"
+                    val time = if (region != null && range.length == 0L) "Empty take · ${range.timeLabel()}"
                         else range.timeLabel()
                     val parentTake = region?.parent?.let { parent ->
                         book.takeGroups.firstOrNull { it.id == parent.regionId }?.versions?.versionNames()?.get(parent.versionId)

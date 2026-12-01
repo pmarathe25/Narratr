@@ -136,8 +136,8 @@ class ProjectRepository internal constructor(
     }
 
     private fun prepareRestoredProject(snapshot: ProjectSnapshot, id: String, title: String): ProjectSnapshot {
-        validateSnapshot(snapshot)
-        var restored = snapshot.recoverTakeGroups().restoreEffectInheritance().copy(id = id, title = label(title))
+        var restored = snapshot.withoutLegacyCutVersions().also(::validateSnapshot)
+            .recoverTakeGroups().restoreEffectInheritance().copy(id = id, title = label(title))
         for (take in restored.takes.filterNot { it.finished }) {
             restored = restored.finish(take.id, interrupted = true)
         }
@@ -489,7 +489,8 @@ class ProjectRepository internal constructor(
                     return bytes.inputStream()
                 }
             }
-            json.decodeFromStream(ProjectSnapshot.serializer(), SequenceInputStream(parts)).recoverTakeGroups().restoreEffectInheritance()
+            json.decodeFromStream(ProjectSnapshot.serializer(), SequenceInputStream(parts))
+                .withoutLegacyCutVersions().recoverTakeGroups().restoreEffectInheritance()
         }
     }
 
@@ -715,7 +716,7 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         require(group.versions.firstOrNull()?.id == ORIGINAL_TAKE_VERSION &&
             group.versions.map { it.id }.distinct().size == group.versions.size) { "Invalid take versions" }
         for (version in group.versions) {
-            require((version.spans.isNotEmpty() || version.id == CUT_TAKE_VERSION ||
+            require((version.spans.isNotEmpty() ||
                 takeById[version.id]?.let { it.kind == TakeKind.RETAKE && it.finished && it.frameCount == 0L } == true) && version.spans.all { span ->
                 val source = takeById[span.takeId]
                 source != null && source.kind != TakeKind.ROOM_TONE && span.sourceEnd <= source.frameCount
@@ -731,9 +732,6 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
     for (state in snapshot.revisions) {
         require(state.deletedRetakes.all { takeById[it]?.let { take -> take.kind == TakeKind.RETAKE && take.finished } == true }) {
             "Invalid deleted take"
-        }
-        require(state.deletedCutGroups.all { id -> groups[id]?.versions?.any { it.id == CUT_TAKE_VERSION } == true }) {
-            "Invalid deleted cut"
         }
         require(state.deletedTakeVersions.all { (id, versions) -> groups[id]?.versions?.map { it.id }?.containsAll(versions) == true }) {
             "Invalid deleted take version"

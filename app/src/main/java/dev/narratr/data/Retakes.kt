@@ -3,7 +3,6 @@ package dev.narratr.data
 import kotlinx.serialization.Serializable
 
 const val ORIGINAL_TAKE_VERSION = "original"
-const val CUT_TAKE_VERSION = "cut"
 
 /** Edits reference immutable PCM. Join positions are relative to the start of the version. */
 @Serializable
@@ -75,8 +74,7 @@ private fun ProjectSnapshot.visibleTakePlacements(layout: TimelineLayout): Map<S
 }
 
 private fun TimelineState.isTakeDeleted(groupId: String, versionId: String): Boolean =
-    versionId in deletedTakeVersions[groupId].orEmpty() || versionId in deletedRetakes ||
-        (versionId == CUT_TAKE_VERSION && groupId in deletedCutGroups)
+    versionId in deletedTakeVersions[groupId].orEmpty() || versionId in deletedRetakes
 
 private fun List<TakeGroup>.withTakeColors(): List<TakeGroup> {
     if (all { it.colorIndex != null }) return this
@@ -89,9 +87,7 @@ fun ProjectSnapshot.takeRegions(): List<TakeRegion> {
     val visible = visibleTakePlacements(TimelineLayout(timeline.spans))
     return takeGroups.withTakeColors().filter { it.versions.size > 1 }.mapNotNull { group ->
         val versions = group.versions.filterNot { timeline.isTakeDeleted(group.id, it.id) }
-        if (versions.isEmpty() || versions.size == 1 && group.versions.all { it.id == ORIGINAL_TAKE_VERSION || it.id == CUT_TAKE_VERSION }) {
-            return@mapNotNull null
-        }
+        if (versions.isEmpty()) return@mapNotNull null
         visible[group.id]?.let {
             TakeRegion(group.id, it.start, it.end, it.versionId, versions, requireNotNull(group.colorIndex), group.parent)
         }
@@ -164,8 +160,8 @@ internal fun ProjectSnapshot.takeDeletionBlock(regionId: String?, versionId: Str
     val group = takeGroups.firstOrNull { it.id == regionId } ?: return null
     val available = group.versions.filterNot { timeline.isTakeDeleted(regionId, it.id) }
     val version = available.firstOrNull { it.id == versionId } ?: return null
-    if (versionId != CUT_TAKE_VERSION && available.none {
-            it.id != versionId && it.id != CUT_TAKE_VERSION && (version.spans.isEmpty() || it.spans.isNotEmpty())
+    if (available.none {
+            it.id != versionId && (version.spans.isEmpty() || it.spans.isNotEmpty())
         }
     ) return TakeDeletionBlock.LastTake
     val layout = TimelineLayout(timeline.spans)
@@ -174,9 +170,6 @@ internal fun ProjectSnapshot.takeDeletionBlock(regionId: String?, versionId: Str
     val overlapping = takeGroups.any { other ->
         other.id != regionId && other.locate(timeline, layout)?.let { peer ->
             when {
-                // Adjacent legacy cuts can share a timestamp while retaining their original order.
-                versionId == CUT_TAKE_VERSION && peer.versionId == CUT_TAKE_VERSION &&
-                    placement.start == placement.end && peer.start == peer.end && placement.pointOrder != peer.pointOrder -> false
                 placement.start == placement.end -> placement.start in peer.start..peer.end
                 peer.start == peer.end -> peer.start in placement.start..placement.end
                 else -> placement.start < peer.end && peer.start < placement.end
@@ -190,7 +183,7 @@ internal fun ProjectSnapshot.removeRetake(takeId: String, regionId: String? = nu
     val group = takeGroups.firstOrNull { group ->
         (regionId == null || group.id == regionId) && group.versions.any { it.id == takeId }
     }
-    if (takeId == CUT_TAKE_VERSION || takeId == ORIGINAL_TAKE_VERSION) {
+    if (takeId == ORIGINAL_TAKE_VERSION) {
         require(regionId != null && group != null) { "Choose the take region to edit" }
     } else require(takes.any { it.id == takeId && it.kind == TakeKind.RETAKE && it.finished }) {
         "Only finished takes can be deleted"
@@ -211,7 +204,6 @@ internal fun ProjectSnapshot.removeRetake(takeId: String, regionId: String? = nu
         previewTake(group.id, fallback.id).book.timeline
     } else timeline
     return withEdit(when (takeId) {
-        CUT_TAKE_VERSION -> updated.copy(deletedCutGroups = updated.deletedCutGroups + requireNotNull(regionId))
         ORIGINAL_TAKE_VERSION -> {
             val id = requireNotNull(regionId)
             updated.copy(deletedTakeVersions = updated.deletedTakeVersions + (id to (updated.deletedTakeVersions[id].orEmpty() + takeId)))
@@ -225,7 +217,7 @@ internal fun ProjectSnapshot.withTakeGroups(groups: List<TakeGroup>, pending: Ma
     val previousColors = takeGroups.withTakeColors().associate { it.id to it.colorIndex }
     val colored = groups.map { if (it.colorIndex != null) it else it.copy(colorIndex = previousColors[it.id]) }.withTakeColors()
     fun retain(t: TimelineState) = t.copy(takePlacements = t.takePlacements.filterKeys { it in ids },
-        deletedCutGroups = t.deletedCutGroups.intersect(ids), deletedTakeVersions = t.deletedTakeVersions.filterKeys { it in ids })
+        deletedTakeVersions = t.deletedTakeVersions.filterKeys { it in ids })
     return if (takeGroups.all { it.id in ids }) copy(takeGroups = colored, pendingRetakes = pending, timeline = state)
         else copy(takeGroups = colored, pendingRetakes = pending, timeline = retain(state), undo = undo.map(::retain), redo = redo.map(::retain))
 }
@@ -269,19 +261,6 @@ internal fun ProjectSnapshot.prepareTake(takeId: String, start: Long, end: Long,
     val placements = (timeline.takePlacements + (group.id to active) +
         parent?.let { mapOf(it.regionId to visible.getValue(it.regionId)) }.orEmpty()).filterKeys { key -> groups.any { it.id == key } }
     return withTakeGroups(groups, pending, timeline.copy(takePlacements = placements))
-}
-
-internal fun ProjectSnapshot.cutTake(start: Long, end: Long, newGroupId: String): ProjectSnapshot {
-    require(start < end) { "Select audio to cut" }
-    val prepared = prepareTake(newGroupId, start, end)
-    val groupId = prepared.pendingRetakes.getValue(newGroupId)
-    val groups = prepared.takeGroups.map { group ->
-        if (group.id == groupId && group.versions.none { it.id == CUT_TAKE_VERSION })
-            group.copy(versions = group.versions + TakeVersion(CUT_TAKE_VERSION, emptyList(), levelMatched = true)) else group
-    }
-    val stored = prepared.copy(takeGroups = groups, pendingRetakes = prepared.pendingRetakes - newGroupId)
-    val available = stored.copy(timeline = stored.timeline.copy(deletedCutGroups = stored.timeline.deletedCutGroups - groupId))
-    return stored.withEdit(available.previewTake(groupId, CUT_TAKE_VERSION).book.timeline)
 }
 
 internal fun ProjectSnapshot.keepVersion(takeId: String, groupId: String, gainDb: Double, fadeFrames: Long,
@@ -340,8 +319,7 @@ internal fun ProjectSnapshot.assembleTake(regionId: String, versionId: String, r
         require(regionId in visibleTakePlacements(TimelineLayout(timeline.spans))) { "Switch to the parent take to use this correction." }
     }
     val preview = swapTake(regionId, versionId, refresh)
-    if (preview.book === this || (timeline.deletedRetakes.isEmpty() && timeline.deletedCutGroups.isEmpty() &&
-            timeline.deletedTakeVersions.isEmpty())) return preview
+    if (preview.book === this || (timeline.deletedRetakes.isEmpty() && timeline.deletedTakeVersions.isEmpty())) return preview
     var book = preview.book
     // Switching an outer passage can restore a saved placement of a nested take.
     while (true) {
@@ -559,4 +537,32 @@ internal fun ProjectSnapshot.recoverTakeGroups(): ProjectSnapshot {
         known += inserted
     }
     return if (groups == takeGroups) this else copy(takeGroups = groups.withTakeColors())
+}
+
+/** Keep the audio and undo history of older cuts while removing their synthetic alternatives. */
+internal fun ProjectSnapshot.withoutLegacyCutVersions(): ProjectSnapshot {
+    val cut = "cut"
+    if (takeGroups.none { group -> group.versions.any { it.id == cut } }) return this
+    val referenced = pendingRetakes.values.toSet() + takeGroups.mapNotNull { it.parent?.regionId }
+    val groups = takeGroups.withTakeColors().mapNotNull { group ->
+        val versions = group.versions.filterNot { it.id == cut }
+        when {
+            versions == group.versions -> group
+            versions.size > 1 || group.id in referenced -> group.copy(versions = versions)
+            else -> null
+        }
+    }
+    val removed = takeGroups.map { it.id }.toSet() - groups.map { it.id }.toSet()
+    fun placements(entries: Map<String, TakePlacement>): Map<String, TakePlacement> = buildMap {
+        for ((id, placement) in entries) {
+            if (id in removed || placement.versionId == cut) continue
+            val contents = placement.contents.filterKeys { it != cut }.mapValues { (_, saved) ->
+                saved.copy(regions = placements(saved.regions))
+            }
+            put(id, placement.copy(contents = contents))
+        }
+    }
+    fun convert(state: TimelineState) = state.copy(takePlacements = placements(state.takePlacements),
+        deletedTakeVersions = state.deletedTakeVersions.filterKeys { it !in removed })
+    return copy(takeGroups = groups, timeline = convert(timeline), undo = undo.map(::convert), redo = redo.map(::convert))
 }

@@ -163,7 +163,7 @@ internal fun Editor(
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements,
-        book.timeline.deletedRetakes, book.timeline.deletedCutGroups, book.timeline.deletedTakeVersions) {
+        book.timeline.deletedRetakes, book.timeline.deletedTakeVersions) {
         book.takeRegions()
     }
     val markers = remember(regions) { takeMarkers(regions) }

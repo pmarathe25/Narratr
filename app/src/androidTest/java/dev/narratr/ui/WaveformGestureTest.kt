@@ -24,7 +24,6 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.audio.AudioRenderer
 import dev.narratr.data.AudioEffect
-import dev.narratr.data.CUT_TAKE_VERSION
 import dev.narratr.data.TakeRegion
 import dev.narratr.data.EffectKind
 import dev.narratr.data.TimelineLayout
@@ -53,7 +52,7 @@ class WaveformGestureTest {
         val sought = mutableListOf<Long>()
         val selected = mutableListOf<Pair<String, Long>>()
         compose.setContent {
-            val point = TakeRegion(if (duration == 0L) "empty" else "end", duration, duration, CUT_TAKE_VERSION, emptyList())
+            val point = TakeRegion(if (duration == 0L) "empty" else "end", duration, duration, "blank", emptyList())
             val points = if (coincident) listOf(point, point.copy(id = "another")) else listOf(point)
             Column {
                 Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, maxOf(duration, DEFAULT_WINDOW)),
@@ -123,7 +122,7 @@ class WaveformGestureTest {
         val book = ProjectSnapshot("overlap", "Overlapping takes")
         val window = WaveWindow(0, DEFAULT_WINDOW)
         val range = TakeRegion("range", window.frame(.25f), window.frame(.75f), "active", emptyList())
-        val point = TakeRegion("point", window.frame(.5f), window.frame(.5f), CUT_TAKE_VERSION, emptyList(), colorIndex = 1)
+        val point = TakeRegion("point", window.frame(.5f), window.frame(.5f), "blank", emptyList(), colorIndex = 1)
         val shortRange = TakeRegion("short", point.start, point.start + 2, "active", emptyList(), colorIndex = 2)
         val markers = takeMarkers(listOf(range, point, shortRange))
         assertEquals(listOf(0, 1, 2), markers.map { it.lane })

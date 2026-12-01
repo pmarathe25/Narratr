@@ -19,7 +19,7 @@ import dev.narratr.data.changeEffect
 import dev.narratr.data.effectRack
 import dev.narratr.data.resolveRack
 import dev.narratr.data.keepVersion
-import dev.narratr.data.cutTake
+import dev.narratr.data.withEdit
 import dev.narratr.data.prepareTake
 import dev.narratr.data.previewTake
 import dev.narratr.data.ORIGINAL_TAKE_VERSION
@@ -203,9 +203,9 @@ class AudioRendererTest {
             return result
         }
         val source = export(book)
-        val skipped = book.cutTake(0, book.durationFrames, "entire")
-        assertEquals(0L, skipped.durationFrames)
-        assertArrayEquals(source, export(skipped.previewTake("entire", ORIGINAL_TAKE_VERSION).book))
+        val cut = book.withEdit(TimelineEditor.remove(book.timeline, 0, book.durationFrames))
+        assertEquals(0L, cut.durationFrames)
+        assertArrayEquals(source, export(cut.copy(timeline = cut.undo.single())))
         val kept = book.prepareTake(replacement.id, SAMPLE_RATE * 3L / 4, SAMPLE_RATE * 3L / 2)
             .keepVersion(replacement.id, replacement.id, 2.0, 240, true)
         val active = kept.previewTake(replacement.id, replacement.id).book

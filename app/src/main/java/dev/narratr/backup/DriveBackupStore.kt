@@ -6,6 +6,7 @@ import android.util.AtomicFile
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.validateSnapshot
+import dev.narratr.data.withoutLegacyCutVersions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -182,14 +183,15 @@ internal class DriveBackupStore(
         if (projectId != null && manifest.project.id != projectId) {
             throw DriveBackupDataException("This backup does not match the audiobook listed in Drive.")
         }
+        val project = manifest.project.withoutLegacyCutVersions()
         try {
-            validateSnapshot(manifest.project)
+            validateSnapshot(project)
         } catch (error: IllegalArgumentException) {
             throw DriveBackupDataException("This backup contains an invalid project.", error)
         } catch (error: ArithmeticException) {
             throw DriveBackupDataException("This backup contains an invalid duration.", error)
         }
-        val chunkSizes = chunkSizes(manifest.project)
+        val chunkSizes = chunkSizes(project)
         if (chunkSizes.keys != manifest.audio.keys) throw DriveBackupDataException("The backup audio list is incomplete.")
         val missingAudio = mutableMapOf<String, BackupAudio>()
         for ((path, audio) in manifest.audio) {
@@ -199,7 +201,7 @@ internal class DriveBackupStore(
             ) throw DriveBackupDataException("A backup audio file is invalid.")
         }
         if (missingAudio.isNotEmpty()) {
-            drive.files(folder.id, KIND to AUDIO, PROJECT to manifest.project.id).firstOrNull { remote ->
+            drive.files(folder.id, KIND to AUDIO, PROJECT to project.id).firstOrNull { remote ->
                 val audio = missingAudio.remove(remote.id) ?: return@firstOrNull false
                 if (remote.byteCount != audio.bytes || remote.properties[CHECKSUM] != audio.sha256 ||
                     (remote.sha256 != null && remote.sha256 != audio.sha256)
@@ -210,7 +212,7 @@ internal class DriveBackupStore(
         }
 
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        return restoreBackupAudio(context, manifest.project, beforeCommit = { verifyFolder(folder) },
+        return restoreBackupAudio(context, project, beforeCommit = { verifyFolder(folder) },
             keepProjectId = projectId != null, repository = repository) { path, target ->
             val audio = manifest.audio.getValue(path)
             val hash = sha256()

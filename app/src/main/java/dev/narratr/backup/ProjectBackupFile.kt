@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.validateSnapshot
+import dev.narratr.data.withoutLegacyCutVersions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -173,7 +174,8 @@ internal class ProjectBackupFile(private val context: Context) {
         val manifest = File.createTempFile("narratr-manifest-", ".json", context.cacheDir)
         val project = try {
             manifest.outputStream().use { copyExactly(data, it, length, buffer) }
-            manifest.inputStream().buffered().use { json.decodeFromStream<ProjectSnapshot>(it) }.also(::validateSnapshot)
+            manifest.inputStream().buffered().use { json.decodeFromStream<ProjectSnapshot>(it) }
+                .withoutLegacyCutVersions().also(::validateSnapshot)
         } finally {
             manifest.delete()
         }
