@@ -161,11 +161,10 @@ internal enum class TakeDeletionBlock { LastTake, ActiveOverlap }
 
 internal fun ProjectSnapshot.takeDeletionBlock(regionId: String?, versionId: String): TakeDeletionBlock? {
     if (regionId == null) return TakeDeletionBlock.LastTake.takeIf { versionId == ORIGINAL_TAKE_VERSION }
-    if (versionId == CUT_TAKE_VERSION) return null
     val group = takeGroups.firstOrNull { it.id == regionId } ?: return null
     val available = group.versions.filterNot { timeline.isTakeDeleted(regionId, it.id) }
     val version = available.firstOrNull { it.id == versionId } ?: return null
-    if (available.none {
+    if (versionId != CUT_TAKE_VERSION && available.none {
             it.id != versionId && it.id != CUT_TAKE_VERSION && (version.spans.isEmpty() || it.spans.isNotEmpty())
         }
     ) return TakeDeletionBlock.LastTake
@@ -175,6 +174,9 @@ internal fun ProjectSnapshot.takeDeletionBlock(regionId: String?, versionId: Str
     val overlapping = takeGroups.any { other ->
         other.id != regionId && other.locate(timeline, layout)?.let { peer ->
             when {
+                // Adjacent legacy cuts can share a timestamp while retaining their original order.
+                versionId == CUT_TAKE_VERSION && peer.versionId == CUT_TAKE_VERSION &&
+                    placement.start == placement.end && peer.start == peer.end && placement.pointOrder != peer.pointOrder -> false
                 placement.start == placement.end -> placement.start in peer.start..peer.end
                 peer.start == peer.end -> peer.start in placement.start..placement.end
                 else -> placement.start < peer.end && peer.start < placement.end
@@ -373,18 +375,25 @@ private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refres
             }
         }
     }
+    val groupsById = takeGroups.associateBy { it.id }
+    val ancestors = buildSet<String> {
+        var parent = group.parent?.regionId
+        while (parent != null && parent != regionId && add(parent)) parent = groupsById[parent]?.parent?.regionId
+    }
     val point = placement.start == placement.end
     val contents = placement.contents.toMutableMap()
-    val previous = if (point) contents[placement.lastAudible] else {
+    val hasNestedAtPoint = point && nested.any { it in timeline.takePlacements }
+    val current = if (!point || hasNestedAtPoint) {
         val definition = group.versions.first { it.id == placement.versionId }
-        timeline.captureContents(regionId, placement, definition, nested).also { contents[placement.versionId] = it }
-    }
-    if (point && requested.spans.isEmpty()) {
+        timeline.captureContents(regionId, placement, definition, nested, ancestors).also { contents[placement.versionId] = it }
+    } else null
+    val previous = if (point) contents[placement.lastAudible] else current
+    val cached = contents[requested.id]
+    if (point && requested.spans.isEmpty() && cached == null && !hasNestedAtPoint) {
         val updated = placement.copy(versionId = versionId)
         return TakePreview(copy(timeline = timeline.copy(takePlacements = timeline.takePlacements - nested + (regionId to updated))),
             placement.start, placement.end)
     }
-    val cached = contents[requested.id]
     val target = if (cached != null && (!refresh || cached.regions.keys.any { it in nested })) cached.audioFor(requested)
         else requested
     val mapper = previous?.takeIf { target.spans.isNotEmpty() && it.audio.id != target.id }
@@ -401,7 +410,7 @@ private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refres
     val length = target.spans.sumOf { it.frameCount }
     val joins = if (point) insertionJoins(placement.start, target, length) else target.joins
     var swapped = TimelineEditor.replaceAudio(remapped, placement.start, placement.end, target.spans, joins)
-    val peers = timeline.takePlacements.filterKeys { it != regionId }
+    val peers = timeline.takePlacements.filterKeys { it != regionId && it !in ancestors }
     val placements = swapped.takePlacements.toMutableMap()
     // Separate co-located skips in their timeline order. Restoring B before A or A before B
     // must reconstruct A,B, even when both are at frame zero on a completely empty book.
@@ -418,11 +427,12 @@ private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refres
         if (peer.start < placement.start && peer.end == placement.start) placements[id] = peer
     }
     placements.keys.removeAll(nested)
-    if (cached != null && length > 0) {
+    if (cached != null) {
         val before = TimelineLayout(cached.audio.spans)
         val after = TimelineLayout(target.spans)
         fun frame(offset: Long) = placement.start + after.mapFrame(before, offset)
         for ((id, relative) in cached.regions) {
+            if (id in ancestors) continue
             val surviving = placements[id]
             val hasStart = relative.start in 0..before.duration
             val hasEnd = relative.end in 0..before.duration
@@ -433,8 +443,16 @@ private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refres
             }
         }
     }
+    // An ancestor contains the replacement even when both placements share a boundary or are empty.
+    val lengthChange = length - (placement.end - placement.start)
+    for (id in ancestors) {
+        val ancestor = timeline.takePlacements[id] ?: continue
+        if (ancestor.start <= placement.start && ancestor.end >= placement.end) {
+            placements[id] = ancestor.copy(end = ancestor.end + lengthChange)
+        }
+    }
     placements[group.id] = TakePlacement(target.id, placement.start, placement.start + length,
-        mapper?.links ?: placement.passageLinks, leftPoints.size, previous?.audio?.id, contents)
+        mapper?.links ?: placement.passageLinks, leftPoints.size, if (point) placement.lastAudible else previous?.audio?.id, contents)
     if (length > 0 && previous != null) {
         val keepAtPoint = leftPoints.flatMap { (_, p) -> p.contents[p.lastAudible]?.audio?.sectionPositions.orEmpty().keys }.toSet()
         swapped = swapped.restoreChapters(timeline, placement, previous.audio, target, keepAtPoint)
@@ -461,13 +479,13 @@ private fun ProjectSnapshot.insertionJoins(point: Long, target: TakeVersion, len
 }
 
 private fun TimelineState.captureContents(
-    groupId: String, placement: TakePlacement, definition: TakeVersion, nested: Set<String>,
+    groupId: String, placement: TakePlacement, definition: TakeVersion, nested: Set<String>, ancestors: Set<String>,
 ): TakeContents {
     val from = placement.start
     val end = placement.end
     val regions = buildMap {
         for ((id, peer) in takePlacements) {
-            if (id == groupId || (id !in nested && (peer.start >= end || peer.end <= from))) continue
+            if (id == groupId || id in ancestors || (id !in nested && (peer.start >= end || peer.end <= from))) continue
             if (peer.start < from && peer.end > end) continue
             val inside = peer.start >= from && peer.end <= end
             put(id, peer.copy(start = peer.start - from, end = peer.end - from,

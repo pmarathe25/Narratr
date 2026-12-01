@@ -20,6 +20,35 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class ProjectRepositoryTest {
     @Test
+    fun attachingARecoveredTakeChecksTheSelectionAndKeepsItsParent() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+        try {
+            val repo = ProjectRepository(context, database)
+            val source = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 200)), finished = true)
+            val book = repo.createProject("Recovered take", source)
+            suspend fun finish(takeId: String, frames: Long) {
+                repo.beginTake(book.id, takeId, TakeKind.RETAKE)
+                repo.commitTake(book.id, takeId, listOf(PcmChunk("$takeId.pcm", frames)), emptyList())
+            }
+            repo.prepareRetake(book.id, "parent", 40, 100)
+            finish("parent", 60)
+            repo.selectTake(book.id, "parent", "parent")
+            finish("saved", 20)
+            val before = repo.getProject(book.id)
+            assertTrue(runCatching { repo.keepRetake(book.id, 80, 120, "saved") }.isFailure)
+            assertEquals(before, repo.getProject(book.id))
+
+            val attached = repo.keepRetake(book.id, 50, 70, "saved")
+            assertEquals(TakeParent("parent", "parent"), attached.takeRegions().single { it.id == "saved" }.parent)
+            assertEquals(listOf("parent"), repo.selectTake(book.id, "parent", ORIGINAL_TAKE_VERSION).takeRegions().map { it.id })
+            assertEquals(attached.takeRegions(), repo.selectTake(book.id, "parent", "parent").takeRegions())
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
     fun wholeBookCutCanBeUndoneRedoneReopenedAndRestoredWithoutARecording() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val database = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()

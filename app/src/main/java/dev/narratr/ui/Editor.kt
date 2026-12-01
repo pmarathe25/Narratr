@@ -93,6 +93,7 @@ import dev.narratr.data.RetakeSelection
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.data.SourcePosition
+import dev.narratr.data.SourceTake
 import dev.narratr.data.TakeRegion
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.crossingTakeRegions
@@ -118,7 +119,13 @@ import java.util.UUID
 private enum class Tool { GoTo, Overlay }
 
 private enum class EditorPage { Studio, Export }
-private data class PassageChoiceRequest(val conflict: RetakeSelection.Conflict, val forOverlay: Boolean)
+private enum class PassageAction(val nextStep: String) {
+    Record("Then tap Record again."),
+    Overlay("Then tap the overlay button again."),
+    Attach("Then tap Attach again."),
+}
+
+private data class PassageChoiceRequest(val conflict: RetakeSelection.Conflict, val action: PassageAction)
 private data class TakeSwitch(val regionId: String, val versionId: String, val overlaps: List<TakeRegion>)
 
 internal enum class ScopeTab { Book, Section, Selection }
@@ -253,7 +260,7 @@ internal fun Editor(
     var useOverlay by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val activity = LocalActivity.current
-    fun recordingSelection(range: Selection, forOverlay: Boolean = false): RetakeSelection.Ready? {
+    fun resolvePassage(range: Selection, action: PassageAction): RetakeSelection.Ready? {
         val target = runCatching { book.resolveRetakeSelection(range.start, range.end, selectedRetakeRegion) }
             .getOrElse { failure ->
                 model.report(failure.message)
@@ -263,13 +270,13 @@ internal fun Editor(
             is RetakeSelection.Ready -> target
             is RetakeSelection.Conflict -> {
                 model.stopPlayback()
-                crossingSelection = PassageChoiceRequest(target, forOverlay)
+                crossingSelection = PassageChoiceRequest(target, action)
                 null
             }
         }
     }
     fun armOverlay() {
-        val selection = selectedRange?.let { recordingSelection(it, forOverlay = true) ?: return }
+        val selection = selectedRange?.let { resolvePassage(it, PassageAction.Overlay) ?: return }
         enteringOverlay = true
         RecordingService.armOverlay(context, OverlayProject(id, book.title,
             selection?.let { CaptureRange(it.range.start, it.range.end, it.regionId) }))
@@ -286,7 +293,7 @@ internal fun Editor(
     fun prepareOverlay() {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             armOverlay()
-        } else if (selectedRange == null || recordingSelection(selectedRange, forOverlay = true) != null) {
+        } else if (selectedRange == null || resolvePassage(selectedRange, PassageAction.Overlay) != null) {
             overlayMicrophone.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -341,12 +348,21 @@ internal fun Editor(
         } else launchTake(mode, null)
     }
     fun recordVersion(range: Selection) {
-        val target = recordingSelection(range) ?: return
+        val target = resolvePassage(range, PassageAction.Record) ?: return
         model.stopPlayback()
         retakeStart = target.range.start
         retakeEnd = target.range.end
         retakeRegion = target.regionId
         requestTake(CaptureMode.Retake)
+    }
+    fun attachSavedTake(take: SourceTake, range: Selection) {
+        val target = resolvePassage(range, PassageAction.Attach) ?: return
+        model.action {
+            val passage = Selection(target.range.start, target.range.end)
+            val gain = matchedGain(model, book, passage, take)
+            val updated = model.repository.keepRetake(id, passage.start, passage.end, take.id, gain, regionId = target.regionId)
+            if (take.id !in updated.timeline.deletedRetakes) recordedVersion = take.id
+        }
     }
     fun record() {
         clearSelection()
@@ -356,7 +372,7 @@ internal fun Editor(
     fun showOverlay() {
         when {
             !Settings.canDrawOverlays(context) -> {
-                if (live != null || selectedRange == null || recordingSelection(selectedRange, forOverlay = true) != null) {
+                if (live != null || selectedRange == null || resolvePassage(selectedRange, PassageAction.Overlay) != null) {
                     tool = Tool.Overlay
                 }
             }
@@ -385,6 +401,16 @@ internal fun Editor(
         if (reveal && frame !in start..window.end) left = (frame - width / 2).coerceAtLeast(0)
         if (live == null) model.remember(id, frame.coerceIn(0L, total))
     }
+    fun selectTakePassage(range: Selection, regionId: String?) {
+        seek(range.start, reveal = true)
+        if (range.length == 0L) {
+            tab = ScopeTab.Selection
+            selectedPassage = null
+            draftRange = range
+        } else chooseRange(range)
+        selectedRetakeRegion = regionId
+    }
+    fun selectPointTake(region: TakeRegion) = selectTakePassage(Selection(region.start, region.end), region.id)
     fun openSavedSelection(scope: EffectScope, range: Selection, reveal: Boolean = false) {
         seek(range.start, reveal = reveal)
         tab = ScopeTab.Selection
@@ -667,15 +693,16 @@ internal fun Editor(
                                 }
                             },
                             takeMarkers = if (live == null) markers else emptyList(),
-                            currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.region.id })
+                            currentTakeIds = takesAtPlayhead.mapTo(mutableSetOf()) { it.region.id },
+                            onPointTake = if (canEdit && !registeringTake && !enteringOverlay) ::selectPointTake else null)
                         if (live == null) {
                             TakesPanel(book, takesAtPlayhead, originalTakeRange, newestVersion, selectedRange,
                                 cache, model, canEdit && !registeringTake,
                                 onUse = ::useTake,
-                                onAttach = { recordedVersion = it },
+                                onAttach = ::attachSavedTake,
                                 onDelete = { versionId, regionId ->
                                     updateEffect { model.repository.deleteRetake(id, versionId, regionId) }
-                                })
+                                }, onPointTake = ::selectPointTake)
                         }
                         if (inspecting) TextButton(onClick = { following = true; cursor = null }) { Text("Back to live", color = MeterInk) }
                     }
@@ -746,15 +773,9 @@ internal fun Editor(
     }
 
     crossingSelection?.let { request ->
-        CrossingSelectionDialog(request.conflict, book.takeGroups, request.forOverlay, onDismiss = { crossingSelection = null }) { range, regionId ->
+        CrossingSelectionDialog(request.conflict, book.takeGroups, request.action.nextStep, onDismiss = { crossingSelection = null }) { range, regionId ->
             crossingSelection = null
-            seek(range.start, reveal = true)
-            if (range.length == 0L) {
-                tab = ScopeTab.Selection
-                selectedPassage = null
-                draftRange = range
-            } else chooseRange(range)
-            selectedRetakeRegion = regionId
+            selectTakePassage(range, regionId)
         }
     }
     crossingSwitch?.let { switch ->

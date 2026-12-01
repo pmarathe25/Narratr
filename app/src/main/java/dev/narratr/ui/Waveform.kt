@@ -72,6 +72,7 @@ import dev.narratr.data.TimelineLayout
 import dev.narratr.data.TimelineJoin
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.SourceTake
+import dev.narratr.data.TakeRegion
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.PEAK_FRAMES
 import kotlinx.coroutines.CancellationException
@@ -91,9 +92,9 @@ private val TakeLaneSpacing = 12.dp
 private val TakeLaneInset = 2.dp
 private val TakePointStem = 6.dp
 
-private fun Density.takeMarkerFrame(
+private fun Density.hitTakeMarker(
     markers: List<TakeMarker>, window: WaveWindow, width: Float, tapX: Float, bottom: Float, frame: Long,
-): Long? {
+): TakeRegion? {
     fun x(at: Long) = ((at - window.start).toDouble() / window.length * width).toFloat()
     fun aboveLane(lane: Int) = bottom - (TakeLaneInset + TakeLaneSpacing * lane).toPx()
     val direct = markers.asSequence().filter { (region, lane) ->
@@ -109,7 +110,7 @@ private fun Density.takeMarkerFrame(
         val center = if (region.start == region.end) TakePointStem.toPx() else 0f
         abs(aboveLane(lane) - center)
     }.thenBy { (region) -> if (frame in region.start..region.end) 0 else 1 })?.region
-    if (direct != null) return if (direct.start == direct.end) direct.start else frame.coerceIn(direct.start, direct.end - 1)
+    if (direct != null) return direct
 
     // Keep a larger touch target for pins when the tap missed the marker drawn on every lane.
     val target = minOf(48.dp.toPx(), width)
@@ -118,7 +119,7 @@ private fun Density.takeMarkerFrame(
         region.start == region.end && tapX in edge..(edge + target) && aboveLane(lane) in -10.dp.toPx()..46.dp.toPx()
     }.minByOrNull { (region, lane) ->
         abs(tapX - x(region.start)) + abs(aboveLane(lane) - TakePointStem.toPx())
-    }?.region?.start
+    }?.region
 }
 
 internal class WaveformCache(private val renderer: AudioRenderer) {
@@ -209,6 +210,7 @@ internal fun Waveform(
     onSavedSelection: (Int) -> Unit = {},
     takeMarkers: List<TakeMarker> = emptyList(),
     currentTakeIds: Set<String> = emptySet(),
+    onPointTake: ((TakeRegion) -> Unit)? = null,
 ) {
     val (start, length) = window
     val end = window.end
@@ -255,6 +257,7 @@ internal fun Waveform(
     val hitMarkers by rememberUpdatedState(visibleMarkers)
     val extraLanes = remember(takeMarkers) { ((takeMarkers.maxOfOrNull { it.lane } ?: 0) - 3).coerceAtLeast(0) }
     val seek by rememberUpdatedState(onSeek)
+    val selectPointTake by rememberUpdatedState(onPointTake)
     val transform by rememberUpdatedState(onWindow)
     val layout = remember(book.timeline.spans) { TimelineLayout(book.timeline.spans) }
     val visibleSpans = remember(layout, window) { layout.intersecting(start, end) }
@@ -341,9 +344,12 @@ internal fun Waveform(
                                         }
                                     } else {
                                         val frame = initial.frame(finger.position.x / width).coerceAtMost(duration)
-                                        val hit = takeMarkerFrame(hitMarkers, initial, width, finger.position.x, size.height - down.position.y, frame)
-                                        if (hit != null) seek(hit)
-                                        else if (duration != 0L) seek(frame)
+                                        val hit = hitTakeMarker(hitMarkers, initial, width, finger.position.x, size.height - down.position.y, frame)
+                                        when {
+                                            hit == null -> if (duration != 0L) seek(frame)
+                                            hit.start != hit.end -> seek(frame.coerceIn(hit.start, hit.end - 1))
+                                            else -> selectPointTake?.invoke(hit) ?: seek(hit.start)
+                                        }
                                     }
                                     finger.consume()
                                 }

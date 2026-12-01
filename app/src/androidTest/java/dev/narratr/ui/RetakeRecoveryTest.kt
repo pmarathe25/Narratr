@@ -45,6 +45,7 @@ import dev.narratr.data.TimelineSpan
 import dev.narratr.data.TimelineState
 import dev.narratr.data.keepVersion
 import dev.narratr.data.prepareTake
+import dev.narratr.data.previewTake
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
@@ -204,6 +205,46 @@ class RetakeRecoveryTest {
             assertEquals(listOf(take), snapshot().takes)
             assertTrue(snapshot().timeline.selectionMarkers.isEmpty())
         } finally {
+            runBlocking { model.repository.deleteProject(book.id) }
+            audio.delete()
+        }
+    }
+
+    @Test fun primaryRecordCanAddATakeAtAnEmptyWholeBookPassage() {
+        val model = StudioModel(app)
+        val prompt = model.promptForRoomTone.value
+        val frames = SAMPLE_RATE.toLong()
+        val audio = File(app.filesDir, "empty-passage-${UUID.randomUUID()}.pcm")
+        audio.writeBytes(ByteArray((frames * 2).toInt()))
+        val original = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk(audio.name, frames)), finished = true)
+        val blank = SourceTake("blank", TakeKind.RETAKE, finished = true)
+        val timeline = TimelineState(spans = listOf(TimelineSpan(original.id, 0, frames)),
+            sections = listOf(Section("opening", "Opening", 0)))
+        val empty = ProjectSnapshot("test", "Empty whole-book take", listOf(original, blank), timeline)
+            .prepareTake(blank.id, 0, frames).keepVersion(blank.id, blank.id, 0.0, 0, true)
+            .previewTake(blank.id, blank.id).book
+        val book = runBlocking { model.repository.restoreProject(empty) }
+        try {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.RECORD_AUDIO)
+            model.setPromptForRoomTone(false)
+            model.open(book.id)
+            compose.setContent { NarratrApp(model) }
+            val wave = compose.onNodeWithContentDescription("Waveform")
+            compose.waitUntil(30_000) { runCatching { wave.fetchSemanticsNode() }.isSuccess }
+            wave.performTouchInput { down(Offset(2.dp.toPx(), height - 8.dp.toPx())); up() }
+            compose.onNodeWithContentDescription("Record take for selection").assertIsEnabled().performClick()
+            val live = runBlocking { withTimeout(25_000) {
+                RecordingService.state.first { it.projectId == book.id && it.phase == CapturePhase.Recording }
+            } }
+            assertEquals(CaptureMode.Retake, live.mode)
+            assertEquals(blank.id, runBlocking { model.repository.getProject(book.id) }?.pendingRetakes?.get(live.takeId))
+        } finally {
+            val capture = RecordingService.state.value
+            if (capture.projectId == book.id && capture.isActive) {
+                RecordingService.command(app, CaptureCommand.Cancel, capture.takeId)
+                runBlocking { withTimeout(20_000) { RecordingService.state.first { !it.isActive } } }
+            }
+            model.setPromptForRoomTone(prompt)
             runBlocking { model.repository.deleteProject(book.id) }
             audio.delete()
         }
@@ -405,9 +446,11 @@ class RetakeRecoveryTest {
                 withTimeout(20_000) {
                     while (overlayControl("Finish retake") == null) delay(100)
                 }
-                val finish = requireNotNull(overlayControl("Finish retake"))
-                instrumentation.runOnMainSync { finish.performClick() }
-                withTimeout(25_000) { RecordingService.state.first { it.projectId == book.id && !it.isActive } }
+                // Finish without bringing the studio to the foreground, as the notification can do.
+                RecordingService.controlFromOverlay(CaptureCommand.Finish, requireNotNull(live.takeId))
+                val finished = withTimeout(25_000) { RecordingService.state.first { it.projectId == book.id && !it.isActive } }
+                assertEquals(live.takeId, finished.takeId)
+                assertEquals(live.overlayRetakeRange, finished.overlayRetakeRange)
             }
         } finally {
             val live = RecordingService.state.value

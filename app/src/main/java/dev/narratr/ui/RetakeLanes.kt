@@ -98,17 +98,26 @@ internal fun TakesPanel(
     model: StudioModel,
     enabled: Boolean,
     onUse: (String, String) -> Unit,
-    onAttach: (String) -> Unit,
+    onAttach: (SourceTake, Selection) -> Unit,
     onDelete: (String, String?) -> Unit,
+    onPointTake: (TakeRegion) -> Unit,
 ) {
     val context = LocalContext.current
-    val drafts = remember(book.takes, book.takeGroups, book.timeline.spans, book.timeline.deletedRetakes, book.undo, book.redo) {
+    val drafts = remember(book.takes, book.takeGroups, book.timeline.spans, book.timeline.takePlacements,
+        book.timeline.deletedRetakes, book.timeline.deletedTakeVersions, book.timeline.deletedCutGroups,
+        book.pendingRetakes, book.undo, book.redo) {
         val placed = book.revisions.flatMap { it.spans.asSequence() }.map { it.takeId }.toMutableSet()
         book.takeGroups.forEach { group -> group.versions.forEach { placed += it.id } }
         book.takes.filter {
             it.kind == TakeKind.RETAKE && it.finished &&
                 it.id !in placed && it.id !in book.timeline.deletedRetakes
-        }.map { it to savedRetakeRange(context, book, it.id) }
+        }.map { take ->
+            val range = savedRetakeRange(context, book, take.id)?.takeIf {
+                take.id in book.pendingRetakes ||
+                    runCatching { book.resolveRetakeSelection(it.start, it.end) }.getOrNull() is RetakeSelection.Ready
+            }
+            take to range
+        }
     }
     LaunchedEffect(drafts) {
         for ((take, range) in drafts) if (range != null) {
@@ -151,7 +160,10 @@ internal fun TakesPanel(
                         append(time)
                         if (parentTake != null) withStyle(SpanStyle(color = MeterMuted)) { append(" · On $parentTake") }
                     }
-                    Text(label, Modifier.padding(bottom = 6.dp).semantics { heading() }, color = ink,
+                    val headingModifier = if (region != null && range.length == 0L) {
+                        Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = "Select passage") { onPointTake(region) }
+                    } else Modifier
+                    Text(label, headingModifier.padding(bottom = 6.dp).semantics { heading() }, color = ink,
                         style = MaterialTheme.typography.labelMedium)
                     RegionVersions(book, region, range, ink, newestVersion, cache, model, enabled, onUse,
                         onDelete = { onDelete(it, region?.id) })
@@ -159,7 +171,7 @@ internal fun TakesPanel(
             }
         }
     }
-    SavedTakeShelf(book, unassigned, selection, model, enabled, onAttach, onDelete = { onDelete(it, null) })
+    SavedTakeShelf(unassigned, selection, enabled, onAttach, onDelete = { onDelete(it, null) })
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -454,7 +466,7 @@ private fun LaneWaveform(
     }
 }
 
-private suspend fun matchedGain(model: StudioModel, book: ProjectSnapshot, range: Selection, take: SourceTake): Double =
+internal suspend fun matchedGain(model: StudioModel, book: ProjectSnapshot, range: Selection, take: SourceTake): Double =
     try { runInterruptible(Dispatchers.Default) { model.renderer.estimateRetakeGain(book, range.start, range.end, take) } }
     catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { 0.0 }
@@ -462,12 +474,10 @@ private suspend fun matchedGain(model: StudioModel, book: ProjectSnapshot, range
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SavedTakeShelf(
-    book: ProjectSnapshot,
     takes: List<SourceTake>,
     selection: Selection?,
-    model: StudioModel,
     enabled: Boolean,
-    onAttach: (String) -> Unit,
+    onAttach: (SourceTake, Selection) -> Unit,
     onDelete: (String) -> Unit,
 ) {
     if (takes.isEmpty()) return
@@ -484,12 +494,7 @@ private fun SavedTakeShelf(
                     state = rememberTooltipState(),
                 ) {
                     TextButton(enabled = enabled && selection != null, onClick = {
-                        val range = selection ?: return@TextButton
-                        model.action {
-                            val gain = matchedGain(model, book, range, take)
-                            val updated = model.repository.keepRetake(book.id, range.start, range.end, take.id, gain)
-                            if (take.id !in updated.timeline.deletedRetakes) onAttach(take.id)
-                        }
+                        selection?.let { onAttach(take, it) }
                     }) { Text("Attach", color = if (enabled && selection != null) TakeInk else MeterMuted) }
                 }
                 TakeActionIcon(R.drawable.ic_delete_project, "Delete saved take ${index + 1}", enabled) { deletingTake = take.id }

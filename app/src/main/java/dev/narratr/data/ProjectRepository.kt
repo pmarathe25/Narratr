@@ -269,8 +269,8 @@ class ProjectRepository internal constructor(
         mutate(id) { it.prepareRecordingTake(takeId, start, end, regionId) }
 
     suspend fun keepRetake(id: String, start: Long, end: Long, takeId: String, gainDb: Double = 0.0,
-                           fadeFrames: Long = DEFAULT_FADE_FRAMES): ProjectSnapshot = mutate(id, backup = true) { project ->
-        if (takeId in project.timeline.deletedRetakes) project else project.storeRetake(start, end, takeId, gainDb, fadeFrames)
+                           fadeFrames: Long = DEFAULT_FADE_FRAMES, regionId: String? = null): ProjectSnapshot = mutate(id, backup = true) { project ->
+        if (takeId in project.timeline.deletedRetakes) project else project.storeRetake(start, end, takeId, gainDb, fadeFrames, regionId)
     }
 
     suspend fun selectTake(id: String, regionId: String, versionId: String, confirmedOverlaps: List<TakeRegion> = emptyList()): ProjectSnapshot =
@@ -593,9 +593,10 @@ private fun TimelineState.withSection(section: Section, anchor: SourcePosition?)
 internal fun ProjectSnapshot.withEdit(edited: TimelineState): ProjectSnapshot =
     if (timeline == edited) this else copy(timeline = edited.withMarkerIdentities(), undo = undo + timeline, redo = emptyList())
 
-private fun ProjectSnapshot.storeRetake(start: Long, end: Long, takeId: String, gainDb: Double, fadeFrames: Long): ProjectSnapshot {
+private fun ProjectSnapshot.storeRetake(start: Long, end: Long, takeId: String, gainDb: Double, fadeFrames: Long,
+                                        regionId: String? = null): ProjectSnapshot {
     val existing = takeGroups.firstOrNull { group -> group.versions.any { it.id == takeId } }
-    val prepared = if (existing != null || takeId in pendingRetakes) this else prepareTake(takeId, start, end)
+    val prepared = if (existing != null || takeId in pendingRetakes) this else prepareRecordingTake(takeId, start, end, regionId)
     val groupId = existing?.id ?: prepared.pendingRetakes.getValue(takeId)
     val updated = prepared.keepVersion(takeId, groupId, gainDb, fadeFrames, levelMatched = true)
     return if (existing != null && updated != this && takeRegions().any { it.id == groupId && it.activeId == takeId })

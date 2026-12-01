@@ -45,19 +45,20 @@ import org.junit.Test
 class WaveformGestureTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun pointTakesAtTimelineEdgesSeekToTheirExactFrame() {
+    @Test fun pointTakesAtTimelineEdgesSelectTheTappedRegionAndOtherTapsSeek() {
         val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
         val book = ProjectSnapshot("points", "Point takes")
         var duration by mutableLongStateOf(0L)
         var coincident by mutableStateOf(false)
         val sought = mutableListOf<Long>()
+        val selected = mutableListOf<Pair<String, Long>>()
         compose.setContent {
             val point = TakeRegion(if (duration == 0L) "empty" else "end", duration, duration, CUT_TAKE_VERSION, emptyList())
             val points = if (coincident) listOf(point, point.copy(id = "another")) else listOf(point)
             Column {
                 Waveform(book, remember { WaveformCache(AudioRenderer(files)) }, WaveWindow(0, maxOf(duration, DEFAULT_WINDOW)),
                     duration, 0L, null, emptyList(), false, null, { sought += it }, {}, null,
-                    takeMarkers = takeMarkers(points))
+                    takeMarkers = takeMarkers(points), onPointTake = { selected += it.id to it.start })
             }
         }
         compose.onNodeWithContentDescription("Waveform").performTouchInput {
@@ -65,7 +66,7 @@ class WaveformGestureTest {
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf(0L), sought)
+            assertEquals(listOf("empty" to 0L), selected)
             duration = DEFAULT_WINDOW
         }
         val wave = compose.onNodeWithContentDescription("Waveform,", substring = true)
@@ -76,15 +77,17 @@ class WaveformGestureTest {
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf(0L, DEFAULT_WINDOW, DEFAULT_WINDOW / 4), sought)
+            assertEquals(listOf("empty" to 0L, "end" to DEFAULT_WINDOW), selected)
+            assertEquals(listOf(DEFAULT_WINDOW / 4), sought)
             coincident = true
         }
         wave.performTouchInput {
-            down(Offset(width - 2.dp.toPx(), height - 9.dp.toPx()))
+            down(Offset(width - 2.dp.toPx(), height - 20.dp.toPx()))
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf(0L, DEFAULT_WINDOW, DEFAULT_WINDOW / 4, DEFAULT_WINDOW), sought)
+            assertEquals(listOf("empty" to 0L, "end" to DEFAULT_WINDOW, "another" to DEFAULT_WINDOW), selected)
+            assertEquals(listOf(DEFAULT_WINDOW / 4), sought)
         }
     }
 

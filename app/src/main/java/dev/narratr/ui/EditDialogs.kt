@@ -96,7 +96,7 @@ private data class PassageOption(val range: Selection, val detail: String, val r
 internal fun CrossingSelectionDialog(
     conflict: RetakeSelection.Conflict,
     groups: List<TakeGroup>,
-    forOverlay: Boolean,
+    nextStep: String,
     onDismiss: () -> Unit,
     onSelect: (Selection, String?) -> Unit,
 ) {
@@ -125,7 +125,7 @@ internal fun CrossingSelectionDialog(
         title = { Text("Choose a passage") },
         text = {
             DialogColumn {
-                Text(if (forOverlay) "Then tap the overlay button again." else "Then tap Record again.")
+                Text(nextStep)
                 Column {
                     options.forEach { option ->
                         PassageChoice(option.range, option.detail) { onSelect(option.range, option.regionId) }

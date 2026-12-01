@@ -353,7 +353,7 @@ class RecordingService : Service() {
                 pending.closeOutput()
             }
         }
-        complete(result, notify = pending != null)
+        complete(result.copy(overlayRetakeRange = initial.overlayRetakeRange), notify = pending != null)
     }
 
     private suspend fun complete(result: CaptureState, notify: Boolean = false) = withContext(Dispatchers.Main.immediate) {

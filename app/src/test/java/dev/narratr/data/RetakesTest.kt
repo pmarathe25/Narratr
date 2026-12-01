@@ -102,6 +102,46 @@ class RetakesTest {
         assertEquals(correction, restored.takeRegions().single { it.id == "r3" })
     }
 
+    @Test fun switchingACorrectionKeepsItsParentAfterACutMakesTheirBoundariesEqual() {
+        val outer = book.prepareRecordingTake("r2", 100, 160).keepVersion("r2", "r2", 0.0, 0, true)
+            .previewTake("r2", "r2").book
+        val inner = outer.prepareRecordingTake("r3", 100, 140).keepVersion("r3", "r3", 0.0, 0, true)
+        val cut = inner.withEdit(TimelineEditor.remove(inner.timeline, 140, 153))
+        assertEquals(listOf(140L, 140L), cut.takeRegions().map { it.end })
+
+        val switched = cut.previewTake("r3", "r3").book
+        assertEquals(listOf("r2", "r3"), switched.takeRegions().map { it.id })
+        assertEquals(listOf(191L, 191L), switched.takeRegions().map { it.end })
+        val otherParent = switched.previewTake("r2", ORIGINAL_TAKE_VERSION).book
+        assertEquals(listOf("r2"), otherParent.takeRegions().map { it.id })
+        val restored = otherParent.previewTake("r2", "r2").book
+        assertEquals(switched.timeline.spans, restored.timeline.spans)
+        assertEquals(switched.takeRegions(), restored.takeRegions())
+        val original = restored.previewTake("r3", ORIGINAL_TAKE_VERSION).book
+        assertEquals(cut.timeline.spans, original.timeline.spans)
+        assertEquals(cut.takeRegions(), original.takeRegions())
+    }
+
+    @Test fun emptyCorrectionRemainsAtTheSamePointWhenSwitchingBackToItsParent() {
+        val blank = SourceTake("blank", TakeKind.RETAKE, finished = true)
+        val outer = book.copy(takes = book.takes + blank)
+            .prepareRecordingTake("r2", 100, 160).keepVersion("r2", "r2", 0.0, 0, true)
+            .previewTake("r2", "r2").book
+        val inner = outer.prepareRecordingTake(blank.id, 100, 140).keepVersion(blank.id, blank.id, 0.0, 0, true)
+        val cut = inner.withEdit(TimelineEditor.remove(inner.timeline, 140, 153))
+        val empty = cut.previewTake(blank.id, blank.id).book
+        assertEquals(listOf(100L, 100L), empty.takeRegions().map { it.end })
+
+        val otherParent = empty.previewTake("r2", ORIGINAL_TAKE_VERSION).book
+        assertEquals(listOf("r2"), otherParent.takeRegions().map { it.id })
+        val restored = otherParent.previewTake("r2", "r2").book
+        assertEquals(empty.timeline.spans, restored.timeline.spans)
+        assertEquals(empty.takeRegions(), restored.takeRegions())
+        val audible = restored.previewTake(blank.id, ORIGINAL_TAKE_VERSION).book
+        assertEquals(cut.timeline.spans, audible.timeline.spans)
+        assertEquals(cut.takeRegions(), audible.takeRegions())
+    }
+
     @Test fun crossingSelectionOffersAnExistingRegionAndUncoveredAudioWithoutSilentlyTrimming() {
         val grouped = book.prepareRecordingTake("r2", 100, 200).keepVersion("r2", "r2", 0.0, 0, true)
         val crossing = grouped.resolveRetakeSelection(150, 250) as RetakeSelection.Conflict
@@ -206,6 +246,17 @@ class RetakesTest {
         assertEquals(deleted.timeline.spans, originalOnly.timeline.spans)
         assertEquals(listOf(ORIGINAL_TAKE_VERSION), originalOnly.takeRegions().single().versions.map { it.id })
         validateSnapshot(originalOnly)
+    }
+
+    @Test fun deletingAnActiveLegacyCutRequiresSwitchingIfAnotherRegionOverlaps() {
+        val active = book.prepareTake("r2", 100, 160).keepVersion("r2", "r2", 0.0, 0, true)
+            .cut(120, 140, "cut")
+        assertEquals(TakeDeletionBlock.ActiveOverlap, active.takeDeletionBlock("cut", CUT_TAKE_VERSION))
+        assertTrue(runCatching { active.removeRetake(CUT_TAKE_VERSION, "cut") }.isFailure)
+        val restored = active.previewTake("cut", ORIGINAL_TAKE_VERSION).book
+        val deleted = restored.removeRetake(CUT_TAKE_VERSION, "cut")
+        assertEquals(restored.timeline.spans, deleted.timeline.spans)
+        assertTrue("cut" in deleted.timeline.deletedCutGroups)
     }
 
     @Test fun deletingOneCutAtASharedPointLeavesTheOtherAndCanBeUndoneOrCutAgain() {
