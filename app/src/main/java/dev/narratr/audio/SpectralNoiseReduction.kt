@@ -375,6 +375,14 @@ internal class NoiseFft(private val size: Int) {
     private val sines = FloatArray(size / 2) { sin(2 * PI * it / size).toFloat() }
 
     fun transform(real: FloatArray, imaginary: FloatArray, inverse: Boolean) {
+        if (transformNative(real, imaginary, inverse)) return
+        transformKotlin(real, imaginary, inverse)
+    }
+
+    internal fun transformNative(real: FloatArray, imaginary: FloatArray, inverse: Boolean): Boolean =
+        DenoiseNative.available && DenoiseNative.transformFft(real, imaginary, cosines, sines, inverse)
+
+    internal fun transformKotlin(real: FloatArray, imaginary: FloatArray, inverse: Boolean) {
         for (index in reverse.indices) {
             val other = reverse[index]
             if (index >= other) continue

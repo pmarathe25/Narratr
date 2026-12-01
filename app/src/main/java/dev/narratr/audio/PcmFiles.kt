@@ -18,9 +18,11 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
     private var openPath: String? = null
     private var openFile: RandomAccessFile? = null
 
-    operator fun get(id: String): SourceTake = requireNotNull(takesById[id]) {
+    fun find(id: String): SourceTake? = takesById[id]?.take
+
+    operator fun get(id: String): SourceTake = requireNotNull(find(id)) {
         "Missing audio take $id"
-    }.take
+    }
 
     fun read(take: SourceTake, start: Long, target: ShortArray, count: Int, targetOffset: Int = 0) {
         require(start >= 0 && count in 0..AUDIO_BLOCK && targetOffset in 0..target.size - count)
@@ -37,6 +39,8 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
                 val file = file(chunk.relativePath)
                 val byteOffset = Math.multiplyExact(position - starts[index], 2L)
                 if (relativeOffset != byteOffset) file.seek(byteOffset)
+                // A partial read can advance the underlying file before throwing.
+                relativeOffset = -1L
                 file.readFully(bytes, 0, frames * 2)
                 relativeOffset = byteOffset + frames * 2L
                 shorts.position(0)

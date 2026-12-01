@@ -41,6 +41,26 @@ class AudioRendererTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun automaticCleanupInfersNoiseWhenRoomToneAudioIsUnavailable() {
+        val random = Random(19)
+        val voice = source(temporary.root, "voice", 2 * SAMPLE_RATE) {
+            (random.nextInt(-700, 701) + if (it < SAMPLE_RATE) 0 else tone(it, 180, 4_000)).toShort()
+        }
+        val room = SourceTake("room", TakeKind.ROOM_TONE, listOf(PcmChunk("room.pcm", SAMPLE_RATE.toLong())),
+            finished = true)
+        val state = TimelineState(spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)),
+            cleanup = CleanupSettings(automatic = true))
+        val book = ProjectSnapshot("missing-room", "Missing room tone", listOf(voice), state)
+        val renderer = AudioRenderer(temporary.root)
+        val expected = rendered(renderer, book)
+        val linked = voice.copy(roomToneTakeId = room.id)
+        assertArrayEquals(expected, rendered(renderer, book.copy(takes = listOf(linked))))
+        assertArrayEquals(expected, rendered(renderer, book.copy(takes = listOf(linked, room))))
+        File(temporary.root, "room.pcm").writeBytes(ByteArray(64))
+        assertArrayEquals(expected, rendered(renderer, book.copy(takes = listOf(linked, room))))
+    }
+
+    @Test
     fun selectionMasteringIsReversibleAndMatchesPlaybackAtBothEdges() {
         val take = source(temporary.root, "source", 3 * SAMPLE_RATE) { tone(it, 380, 1200) }
         val state = TimelineState(spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), normalizationLufs = null)

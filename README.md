@@ -85,6 +85,14 @@ The [implementation plan](plans/unimplemented/narratr-for-android.md) includes t
 
 Narratr bundles LAME 3.100 as a shared library. The [encoder source](app/src/main/cpp/lame) and [license notices](app/src/main/assets/licenses) are included in this repository.
 
+## Speech isolation
+
+The **Noise reduction** effect defaults to **Auto**. It filters steady noise and adds DeepFilterNet3 when several parts of a take still contain broadband noise. A room tone recording gives more weight to the calibrated filter. Choose **Manual** to set the steady filter strength yourself, or **Speech isolation** to blend in the model regardless of what Auto detects. All modes run on the device for previews, playback, and export.
+
+Narratr bundles the quantized DeepFilterNet3 model and native inference code from [Poise for Android](https://github.com/chabandou/poise-android/tree/2014cd0d06b2effa24b1ab1c95013f785f38dc80), based on [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet). The ARM builds use NEON, with an integer dot-product kernel on ARM64 devices that advertise support for it. The [DeepFilterNet and Poise licenses](app/src/main/assets/licenses) ship with the app.
+
+The steady-noise filter also uses the CPU's vector instructions for FFTs on Android. It uses NEON on ARM and SSE on x86. Narratr uses the Kotlin FFT when the native library is unavailable.
+
 ## CI and releases
 
 GitHub Actions builds the app, checks lint, runs JVM tests and runs the instrumentation suite on Android 10 for pushes to `main` and pull requests.

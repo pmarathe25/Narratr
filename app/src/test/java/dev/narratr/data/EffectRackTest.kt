@@ -5,6 +5,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EffectRackTest {
+    @Test fun speechIsolationSurvivesSerializationAndRespectsPassageBypass() {
+        val state = TimelineState(spans = listOf(TimelineSpan("voice", 0, 100)),
+            cleanup = CleanupSettings(rumbleHz = 80.0, automatic = true))
+        val isolate = AudioEffect(EffectKind.NOISE, EffectScope(), NOISE_SPEECH_ISOLATION)
+        val passage = TimelineLayout(state.spans).passage(30, 70)
+        val book = ProjectSnapshot("p", "Speech isolation", timeline =
+            state.changeEffect(isolate).changeEffect(isolate.copy(scope = passage, enabled = false)))
+        val json = Json.encodeToString(ProjectSnapshot.serializer(), book)
+        val restored = Json.decodeFromString(ProjectSnapshot.serializer(), json).restoreEffectInheritance().timeline
+        assertEquals(isolate, restored.effectsFor(EffectScope()).getValue(EffectKind.NOISE).effect)
+        assertEquals(listOf(true, false, true), restored.spans.map { it.processing?.speechIsolation })
+        assertTrue(restored.spans.all { it.processing?.rumbleHz == 80.0 })
+        val auto = restored.changeEffect(isolate.copy(value = NOISE_AUTO))
+        assertEquals(listOf(true, false, true), auto.spans.map { it.processing?.automatic })
+    }
+
     @Test fun passageExtentsCountOverlappingSourceRangesOnlyOnce() {
         val layout = TimelineLayout(listOf(TimelineSpan("voice", 0, 100)))
         val scope = EffectScope(passage = listOf(

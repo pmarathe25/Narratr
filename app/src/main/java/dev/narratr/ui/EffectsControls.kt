@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Add
@@ -31,7 +33,7 @@ import kotlin.math.roundToInt
 
 private data class EffectControl(val label: String, val icon: Int, val initial: Double, val min: Float, val max: Float, val step: Float)
 private val controls = mapOf(
-    EffectKind.NOISE to EffectControl("Noise reduction", R.drawable.ic_noise, -1.0, 0f, 1f, .01f),
+    EffectKind.NOISE to EffectControl("Noise reduction", R.drawable.ic_noise, NOISE_AUTO, 0f, 1f, .01f),
     EffectKind.RUMBLE to EffectControl("Rumble filter", R.drawable.ic_rumble, 80.0, 20f, 180f, 1f),
     EffectKind.EQUALIZER to EffectControl("Graphic EQ", R.drawable.ic_equalizer, 0.0, -12f, 12f, 1f),
     EffectKind.COMPRESSOR to EffectControl("Compressor", R.drawable.ic_compressor, .4, 0f, 1f, .01f),
@@ -45,7 +47,11 @@ private fun AudioEffect.readout(): String = when (kind) {
     EffectKind.GAIN -> "%+.1f dB".format(Locale.ROOT, value)
     EffectKind.NORMALIZE -> "%.1f LUFS".format(Locale.ROOT, value)
     EffectKind.TEMPO -> "%.2f×".format(Locale.ROOT, value)
-    EffectKind.NOISE -> if (value < 0) "Auto" else "${(value * 100).roundToInt()}%"
+    EffectKind.NOISE -> when (value) {
+        NOISE_AUTO -> "Auto"
+        NOISE_SPEECH_ISOLATION -> "Speech isolation"
+        else -> "${(value * 100).roundToInt()}%"
+    }
     EffectKind.RUMBLE -> "${value.roundToInt()} Hz"
     EffectKind.EQUALIZER -> if (eqBandsDb.all { it == 0.0 }) "Flat" else "Custom"
     EffectKind.COMPRESSOR, EffectKind.DEESSER -> "${(value * 100).roundToInt()}%"
@@ -173,7 +179,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     GraphicEqualizer(effect.eqBandsDb, onBand = { index, gain ->
                         gains = gains.copyOf().also { it[index] = gain }
                     }, onReset = { gains = FLAT_EQ_BANDS_DB.toDoubleArray() })
-                } else {
+                } else if (kind != EffectKind.NOISE || value >= 0) {
                     Text(effect.readout(), style = MaterialTheme.typography.headlineLarge, color = Paper)
                     when (kind) {
                         EffectKind.COMPRESSOR -> Text("Evens out louder phrases.", color = Muted)
@@ -182,10 +188,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     }
                 }
                 if (kind == EffectKind.NOISE) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Automatic", Modifier.weight(1f))
-                        Switch(value < 0, onCheckedChange = { value = if (it) -1.0 else .5 })
-                    }
+                    NoiseModes(value) { value = it }
                 }
                 if (kind != EffectKind.EQUALIZER && (value >= 0 || kind != EffectKind.NOISE)) Slider(
                     value = value.toFloat().coerceIn(control.min, control.max),
@@ -218,4 +221,25 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
             if (visible[kind]?.mixed == true || effect != inherited?.copy(scope = scope)) onChange(effect, false)
         }) { Text(if (inherited == null) "Add" else "Save") } },
         dismissButton = { TextButton(onClick = ::close) { Text("Cancel") } })
+}
+
+@Composable
+private fun NoiseModes(value: Double, onValue: (Double) -> Unit) {
+    Column(Modifier.selectableGroup()) {
+        for ((choice, label) in listOf(NOISE_AUTO to "Auto", 0.5 to "Manual",
+            NOISE_SPEECH_ISOLATION to "Speech isolation")) {
+            val selected = if (choice >= 0) value >= 0 else choice == value
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .selectable(selected, role = Role.RadioButton, onClick = { if (!selected) onValue(choice) }),
+                verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected, onClick = null)
+                Spacer(Modifier.width(12.dp))
+                Text(label)
+            }
+        }
+    }
+    when (value) {
+        NOISE_AUTO -> Text("Adds speech isolation when broadband noise remains after filtering.", color = Muted)
+        NOISE_SPEECH_ISOLATION -> Text("Uses a model to reduce hiss and changing noise during speech.", color = Muted)
+    }
 }
