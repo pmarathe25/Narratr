@@ -104,8 +104,14 @@ data class CleanupSettings(
     val rumbleHz: Double = 0.0,
     val noiseReduction: Double = 0.0,
     val automatic: Boolean = false,
+    val speechIsolation: Boolean = false,
 ) {
-    internal val configured: Boolean get() = automatic || rumbleHz > 0 || noiseReduction > 0
+    internal val configured: Boolean get() = rumbleHz > 0 || noiseEffectValue != 0.0
+    internal val noiseEffectValue: Double get() = when {
+        speechIsolation -> NOISE_SPEECH_ISOLATION
+        automatic -> NOISE_AUTO
+        else -> noiseReduction
+    }
 
     init {
         require(rumbleHz >= 0.0 && rumbleHz < SAMPLE_RATE / 2.0) { "Invalid rumble frequency" }
@@ -184,7 +190,7 @@ internal fun TimelineState.withCleanup(settings: CleanupSettings, sectionId: Str
     val kinds = setOf(EffectKind.NOISE, EffectKind.RUMBLE)
     // The original whole-book control also reset section cleanup; passage bypasses still belong to their ranges.
     val kept = rack.filterNot { it.kind in kinds && it.scope.passage.isEmpty() && (sectionId == null || it.scope == scope) }
-    val noise = if (settings.automatic) -1.0 else settings.noiseReduction
+    val noise = settings.noiseEffectValue
     val controls = buildList {
         for ((kind, value) in listOf(EffectKind.NOISE to noise, EffectKind.RUMBLE to settings.rumbleHz)) {
             if (value != 0.0) add(AudioEffect(kind, scope, value))

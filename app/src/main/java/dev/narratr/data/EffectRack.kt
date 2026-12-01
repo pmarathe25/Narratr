@@ -5,6 +5,9 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class EffectKind { NORMALIZE, GAIN, TEMPO, NOISE, RUMBLE, EQUALIZER, COMPRESSOR, DEESSER }
 
+internal const val NOISE_AUTO = -1.0
+internal const val NOISE_SPEECH_ISOLATION = -2.0
+
 val EQ_BAND_FREQUENCIES = listOf(100, 300, 1000, 3000, 8000)
 internal val FLAT_EQ_BANDS_DB = List(EQ_BAND_FREQUENCIES.size) { 0.0 }
 
@@ -79,7 +82,7 @@ data class AudioEffect(
             EffectKind.NORMALIZE -> value in -24.0..-14.0
             EffectKind.GAIN -> value.isFinite()
             EffectKind.TEMPO -> value in 0.5..2.0
-            EffectKind.NOISE -> value == -1.0 || value in 0.0..1.0
+            EffectKind.NOISE -> value == NOISE_AUTO || value == NOISE_SPEECH_ISOLATION || value in 0.0..1.0
             EffectKind.RUMBLE -> value in 0.0..<SAMPLE_RATE / 2.0
             EffectKind.EQUALIZER -> value == 0.0 && validBands(eqBandsDb)
             EffectKind.COMPRESSOR, EffectKind.DEESSER -> value in 0.0..1.0
@@ -143,8 +146,7 @@ internal fun TimelineState.effectRack(): List<AudioEffect> = effects ?: buildLis
             if (value != 0.0) add(AudioEffect(kind, scope, value, enabled = !bypass))
             else if (parent != 0.0) add(AudioEffect(kind, scope, parent, enabled = false))
         }
-        fun noise(value: CleanupSettings) = if (value.automatic) -1.0 else value.noiseReduction
-        addSetting(EffectKind.NOISE, noise(settings), noise(inherited))
+        addSetting(EffectKind.NOISE, settings.noiseEffectValue, inherited.noiseEffectValue)
         addSetting(EffectKind.RUMBLE, settings.rumbleHz, inherited.rumbleHz)
     }
     addCleanup(book, cleanup)
@@ -402,7 +404,8 @@ private fun TimelineState.compileRack(rack: List<AudioEffect>): TimelineState {
             val active = applicable.filterValues { it.value.enabled }
             val noise = active[EffectKind.NOISE]?.value?.value ?: 0.0
             val cleanup = CleanupSettings(active[EffectKind.RUMBLE]?.value?.value ?: 0.0,
-                noise.coerceAtLeast(0.0), automatic = noise == -1.0)
+                noise.coerceAtLeast(0.0), automatic = noise == NOISE_AUTO,
+                speechIsolation = noise == NOISE_SPEECH_ISOLATION)
             val gain = active[EffectKind.GAIN]?.value
             val voice = VoiceSettings(active[EffectKind.EQUALIZER]?.value?.eqBandsDb ?: FLAT_EQ_BANDS_DB,
                 active[EffectKind.COMPRESSOR]?.value?.value ?: 0.0, active[EffectKind.DEESSER]?.value?.value ?: 0.0)
