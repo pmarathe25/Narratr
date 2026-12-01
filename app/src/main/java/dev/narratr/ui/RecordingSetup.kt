@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
@@ -36,6 +37,8 @@ internal fun BackgroundSampleDialog(
     sampling: CaptureState?,
     ready: Boolean,
     busy: Boolean,
+    checking: Boolean,
+    quality: RoomToneQuality?,
     error: String?,
     onSample: () -> Unit,
     onStart: () -> Unit,
@@ -43,9 +46,18 @@ internal fun BackgroundSampleDialog(
 ) {
     val context = LocalContext.current
     val take = if (mode == CaptureMode.Retake) "replacement" else "narration"
+    val warning = when (quality) {
+        RoomToneQuality.CLIPPED -> "Part of the sample was too loud for the microphone. Try recording it again."
+        RoomToneQuality.UNSTEADY -> "The sample had a sudden change in sound. Try again with only the background you want to remove."
+        else -> null
+    }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(if (ready) "Background sample ready" else "Record room tone") },
+        title = { Text(when {
+            warning != null -> "Check background sample"
+            ready && !checking -> "Background sample ready"
+            else -> "Record room tone"
+        }) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when {
@@ -62,6 +74,11 @@ internal fun BackgroundSampleDialog(
                             (sampling.capturedFrames.toFloat() / RecordingService.BACKGROUND_SAMPLE_FRAMES).coerceIn(0f, 1f)
                         })
                     }
+                    checking -> Text("Checking background sample…")
+                    warning != null -> {
+                        Text(warning)
+                        Button(enabled = !busy, onClick = onSample) { Text("Retake background sample") }
+                    }
                     ready -> Unit
                     else -> {
                         Text("Three seconds of quiet helps identify background noise.")
@@ -75,7 +92,13 @@ internal fun BackgroundSampleDialog(
             if (sampling?.phase == CapturePhase.Paused) {
                 TextButton(onClick = { RecordingService.command(context, CaptureCommand.PauseResume, sampling.takeId) }) { Text("Resume sample") }
             } else if (sampling == null) {
-                TextButton(enabled = !busy, onClick = onStart) { Text(if (ready) "Start $take" else "Skip and record") }
+                TextButton(enabled = !busy, onClick = onStart) {
+                    Text(when {
+                        warning != null -> "Keep sample and record"
+                        ready -> "Start $take"
+                        else -> "Skip and record"
+                    })
+                }
             }
         },
         dismissButton = {

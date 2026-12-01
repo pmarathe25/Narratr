@@ -123,8 +123,8 @@ class StudioWorkflowTest {
             compose.waitUntil(15_000) { runCatching { record.fetchSemanticsNode() }.isSuccess }
             record.performClick()
             compose.onNodeWithText("Record background sample").performClick()
-            val start = compose.onNodeWithText("Start narration")
-            compose.waitUntil(30_000) { runCatching { start.fetchSemanticsNode() }.isSuccess }
+            val start = compose.onNode(hasText("Start narration") or hasText("Keep sample and record"))
+            compose.waitUntil(30_000) { runCatching { start.assertIsEnabled() }.isSuccess }
             runBlocking {
                 withTimeout(30_000) {
                     val finish = launch(Dispatchers.Default) {

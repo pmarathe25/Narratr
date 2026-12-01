@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.data.numberedSections
 import dev.narratr.data.markersForSelections
 import dev.narratr.R
@@ -705,13 +706,21 @@ internal fun Editor(
     }
 
     preparing?.let { mode ->
-        val sample = book.takes.find { it.id == sampleId }
-        val ready = sample?.finished == true && !sample.interrupted && sample.frameCount >= RecordingService.BACKGROUND_SAMPLE_FRAMES
+        val sample = book.takes.find {
+            it.id == sampleId && it.finished && !it.interrupted &&
+                it.frameCount >= RecordingService.BACKGROUND_SAMPLE_FRAMES
+        }
+        var quality by remember(sample?.id) { mutableStateOf<RoomToneQuality?>(null) }
+        LaunchedEffect(sample) {
+            if (sample != null) quality = model.checkRoomTone(sample)
+        }
+        val ready = sample != null && quality != RoomToneQuality.UNAVAILABLE
+        val checking = ready && quality == null
         val sampling = live?.takeIf { it.takeId == sampleId && it.mode == CaptureMode.RoomTone() }
         val waitingForSample = sampleId != null && capture.takeId == sampleId &&
-            capture.phase == CapturePhase.Finished && capture.capturedFrames == RecordingService.BACKGROUND_SAMPLE_FRAMES && !ready
-        val busy = captureRequest != null || capture.isActive || waitingForSample
-        BackgroundSampleDialog(mode, sampling, ready, busy,
+            capture.phase == CapturePhase.Finished && capture.capturedFrames == RecordingService.BACKGROUND_SAMPLE_FRAMES && sample == null
+        val busy = captureRequest != null || capture.isActive || waitingForSample || checking
+        BackgroundSampleDialog(mode, sampling, ready, busy, checking, quality,
             error = if (sampleId != null && !ready && !busy) {
                 when {
                     capture.projectId == id && capture.mode is CaptureMode.RoomTone && capture.takeId == sampleId && capture.message != null -> capture.message
