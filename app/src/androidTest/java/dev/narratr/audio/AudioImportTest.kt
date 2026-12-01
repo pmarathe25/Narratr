@@ -8,6 +8,7 @@ import dev.narratr.export.encodeMp3
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -51,22 +52,44 @@ class AudioImportTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val repo = ProjectRepository.open(context)
         val file = File.createTempFile("mono-narration", ".wav", context.cacheDir)
-        val samples = ShortArray(2 * 1024 * 1024 + 13) { (it * 733).toShort() }
-        val wav = wave(samples, SAMPLE_RATE, channels = 1)
+        val frames = 2 * 1024 * 1024 + 13
+        val buffer = ByteBuffer.allocate(2 * AUDIO_BLOCK).order(ByteOrder.LITTLE_ENDIAN)
+        fun sample(frame: Int) = (frame * 733).toShort()
         var id: String? = null
         try {
-            file.writeBytes(wav)
+            file.outputStream().use { output ->
+                output.write(waveHeader(2 * frames, SAMPLE_RATE, channels = 1))
+                for (start in 0 until frames step AUDIO_BLOCK) {
+                    buffer.clear()
+                    repeat(minOf(AUDIO_BLOCK, frames - start)) { buffer.putShort(sample(start + it)) }
+                    output.write(buffer.array(), 0, buffer.position())
+                }
+            }
             val book = importAudio(context, Uri.fromFile(file), repo)
             id = book.id
-            assertEquals(samples.size.toLong(), book.durationFrames)
+            assertEquals(frames.toLong(), book.durationFrames)
             val chunks = book.takes.single().chunks
             assertEquals(listOf(2L * 1024 * 1024, 13L), chunks.map { it.frameCount })
-            var start = 44
+            var frame = 0
             for (chunk in chunks) {
-                val end = start + 2 * chunk.frameCount.toInt()
-                assertArrayEquals(wav.copyOfRange(start, end), File(context.filesDir, chunk.relativePath).readBytes())
-                start = end
+                DataInputStream(File(context.filesDir, chunk.relativePath).inputStream().buffered()).use { input ->
+                    var remaining = chunk.frameCount.toInt()
+                    while (remaining > 0) {
+                        val count = minOf(AUDIO_BLOCK, remaining)
+                        input.readFully(buffer.array(), 0, count * 2)
+                        buffer.clear()
+                        repeat(count) {
+                            val expected = sample(frame)
+                            val actual = buffer.getShort()
+                            if (actual != expected) assertEquals("Imported sample at frame $frame", expected, actual)
+                            frame++
+                        }
+                        remaining -= count
+                    }
+                    assertEquals(-1, input.read())
+                }
             }
+            assertEquals(frames, frame)
         } finally {
             id?.let { repo.deleteProject(it) }
             file.delete()
@@ -103,11 +126,18 @@ class AudioImportTest {
     }
 
     private fun wave(samples: ShortArray, sampleRate: Int, channels: Int): ByteArray {
-        val frameBytes = channels * 2
-        val dataBytes = samples.size * frameBytes
+        val dataBytes = samples.size * channels * 2
         return ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(waveHeader(dataBytes, sampleRate, channels))
+            samples.forEach { sample -> repeat(channels) { putShort(sample) } }
+        }.array()
+    }
+
+    private fun waveHeader(dataBytes: Int, sampleRate: Int, channels: Int): ByteArray {
+        val frameBytes = channels * 2
+        return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray())
-            putInt(capacity() - 8)
+            putInt(36 + dataBytes)
             put("WAVEfmt ".toByteArray())
             putInt(16)
             putShort(1)
@@ -118,7 +148,6 @@ class AudioImportTest {
             putShort(16)
             put("data".toByteArray())
             putInt(dataBytes)
-            samples.forEach { sample -> repeat(channels) { putShort(sample) } }
         }.array()
     }
 }
