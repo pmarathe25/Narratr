@@ -17,6 +17,7 @@ import dev.narratr.data.SourceTake
 import dev.narratr.export.ExportDestination
 import dev.narratr.export.ExportSection
 import dev.narratr.export.Mp3Exporter
+import dev.narratr.recording.RecordingOverlayController
 import dev.narratr.recording.RecordingService
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -39,6 +40,12 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
 
     private val selectedProject = MutableStateFlow<String?>(null)
     val projectId: StateFlow<String?> = selectedProject.asStateFlow()
+    private val mutableTakesExpanded = MutableStateFlow(false)
+    val takesExpanded = mutableTakesExpanded.asStateFlow()
+
+    fun setTakesExpanded(expanded: Boolean) {
+        mutableTakesExpanded.value = expanded
+    }
 
     private val playbackEngine = TimelinePlayback(app, renderer)
     private var playbackGeneration = 0L
@@ -56,6 +63,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     fun open(id: String?) {
         if (id == selectedProject.value) return
         stopPlayback()
+        if (RecordingOverlayController.project.value?.id != id) RecordingOverlayController.arm(null)
         selectedProject.value = id
     }
 
@@ -280,9 +288,8 @@ internal data class PlaybackStatus(
 internal sealed interface TakePreview {
     val regionId: String?
 
-    data class LeadIn(override val regionId: String?) : TakePreview
     data class Version(override val regionId: String?, val versionId: String) : TakePreview
-    data class Join(override val regionId: String, val versionId: String, val first: Boolean) : TakePreview
+    data class Join(override val regionId: String?, val versionId: String, val first: Boolean) : TakePreview
 }
 internal data class ExportStatus(
     val projectId: String,

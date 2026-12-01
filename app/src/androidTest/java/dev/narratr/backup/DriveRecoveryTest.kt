@@ -76,16 +76,58 @@ class DriveRecoveryTest {
     }
 
     @Test
-    fun accountRoutingOnlyOpensTheChooserForAnAmbiguityOrExplicitSwitch() {
+    fun accountRoutingReusesTheKnownAccountOrOpensTheChooserForAnAmbiguity() {
         val primary = FakeDrive.ACCOUNT
         val another = "other@example.test"
-        assertEquals(DriveAccountRoute.Authorize(primary), driveAccountRoute(null, listOf(primary), false))
-        assertEquals(DriveAccountRoute.Choose, driveAccountRoute(null, listOf(primary, another), false))
-        assertEquals(DriveAccountRoute.Authorize(primary), driveAccountRoute(primary, listOf(primary, another), false))
-        assertEquals(DriveAccountRoute.Authorize(null), driveAccountRoute(null, emptyList(), false))
-        assertEquals(DriveAccountRoute.Choose, driveAccountRoute(primary, listOf(primary), true))
+        assertEquals(DriveAccountRoute.Authorize(primary), driveAccountRoute(null, listOf(primary)))
+        assertEquals(DriveAccountRoute.Choose, driveAccountRoute(null, listOf(primary, another)))
+        assertEquals(DriveAccountRoute.Authorize(primary), driveAccountRoute(primary, listOf(primary, another)))
+        assertEquals(DriveAccountRoute.Authorize(null), driveAccountRoute(null, emptyList()))
         assertNull(driveRequest(null, pickFolder = false).account)
         assertEquals(AuthorizationRequest.Prompt.NOT_SET, driveRequest(null, pickFolder = false).prompt)
+    }
+
+    @Test
+    fun folderLinksFilterOnlyTheGooglePickerRequest() {
+        val filter = driveFolderIdFromLink(" https://drive.google.com/drive/folders/folder_123-abc?usp=sharing ")
+        assertEquals("folder_123-abc", filter)
+        assertEquals(filter, driveFolderIdFromLink("https://drive.google.com/drive/u/1/folders/$filter"))
+        assertNull(driveFolderIdFromLink("https://drive.google.com.example/drive/folders/$filter"))
+        assertNull(driveFolderIdFromLink("https://drive.google.com/file/d/$filter/view"))
+        assertNull(driveFolderIdFromLink("https://drive.google.com/drive/folders/$filter%2Canother"))
+
+        val picker = driveRequest(FakeDrive.ACCOUNT, pickFolder = true, folderFilter = filter)
+        val worker = driveRequest(FakeDrive.ACCOUNT, pickFolder = false, folderFilter = filter)
+        assertEquals(filter, picker.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_FILE_IDS))
+        assertNull(worker.getResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_FILE_IDS))
+    }
+
+    @Test
+    fun inspectingAFolderKeepsTheCurrentSelectionAndDefaultSetupReusesItsFolder() = runBlocking<Unit> {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val key = "drive-test-${UUID.randomUUID()}"
+        val context = object : ContextWrapper(target) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(if (name == "drive-backup") key else name, mode)
+        }
+        val fake = FakeDrive()
+        val store = DriveBackupStore(context, fake::connection)
+        try {
+            val default = store.choose(null, "token", FakeDrive.ACCOUNT)
+            assertEquals(DEFAULT_DRIVE_FOLDER_NAME, default.name)
+            assertEquals(1, fake.folderCreations)
+
+            val picked = store.inspectFolder(FakeDrive.FOLDER, "token", FakeDrive.ACCOUNT)
+            assertEquals(FakeDrive.FOLDER, picked.id)
+            assertEquals(default, store.selection())
+            store.saveSelection(picked)
+            assertEquals(picked, store.selection())
+
+            assertEquals(default, store.choose(null, "token", FakeDrive.ACCOUNT))
+            assertEquals(1, fake.folderCreations)
+        } finally {
+            target.getSharedPreferences(key, Context.MODE_PRIVATE).edit().clear().commit()
+        }
     }
 
     @Test
@@ -436,6 +478,7 @@ class DriveRecoveryTest {
         var accountId = "account"
         var email: String? = null
         var folderLookups = 0
+        var folderCreations = 0
         var listRequests = 0
         var expireNextListing = false
         var interruptNextAudioBlock = false
@@ -476,6 +519,14 @@ class DriveRecoveryTest {
                     .put("capabilities", JSONObject().put("canAddChildren", true)))
             }
             if (uri.path == "/drive/v3/files") {
+                if (method == "POST") {
+                    val metadata = JSONObject(body.decodeToString())
+                    assertEquals(DRIVE_FOLDER_MIME, metadata.getString("mimeType"))
+                    val id = "folder-${++folderCreations}"
+                    metadata.put("id", id).put("capabilities", JSONObject().put("canAddChildren", true))
+                    files[id] = Published(metadata, byteArrayOf())
+                    return json(metadata)
+                }
                 if (expireNextListing) {
                     expireNextListing = false
                     return Response(401)

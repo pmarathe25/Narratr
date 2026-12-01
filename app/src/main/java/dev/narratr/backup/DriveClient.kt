@@ -84,6 +84,20 @@ internal class DriveClient(
         } while (pageToken != null)
     }
 
+    suspend fun createFolder(name: String, property: Pair<String, String>): DriveFile {
+        val metadata = JSONObject()
+            .put("name", name)
+            .put("mimeType", DRIVE_FOLDER_MIME)
+            .put("appProperties", JSONObject(mapOf(property)))
+        return request(
+            url(DRIVE, "files", "fields" to "$FILE_FIELDS,trashed"),
+            method = "POST",
+            headers = mapOf("Content-Type" to "application/json; charset=UTF-8"),
+            payload = metadata.toString().encodeToByteArray(),
+            accepted = setOf(200, 201),
+        ) { connection, _ -> connection.readJson().toDriveFile() }
+    }
+
     suspend fun generateId(): String = json(
         url(DRIVE, "files/generateIds", "count" to "1", "space" to "drive"),
     ).getJSONArray("ids").getString(0)

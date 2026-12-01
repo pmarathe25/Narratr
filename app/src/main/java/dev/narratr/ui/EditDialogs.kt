@@ -5,11 +5,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -21,11 +29,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.RetakeSelection
 import dev.narratr.data.SourcePosition
+import dev.narratr.data.TakeGroup
+import dev.narratr.data.TakeRegion
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.TimelineSpan
 import dev.narratr.data.coalesced
@@ -74,6 +86,91 @@ internal fun ConfirmDialog(title: String, message: String, action: String, onDis
         title = { Text(title) },
         text = { Text(message) },
         confirmButton = { TextButton(onClick = onConfirm) { Text(action) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private data class PassageOption(val range: Selection, val detail: String, val regionId: String? = null)
+
+@Composable
+internal fun CrossingSelectionDialog(
+    conflict: RetakeSelection.Conflict,
+    groups: List<TakeGroup>,
+    forOverlay: Boolean,
+    onDismiss: () -> Unit,
+    onSelect: (Selection, String?) -> Unit,
+) {
+    val options = remember(conflict, groups) {
+        val namesByGroup by lazy { groups.associate { it.id to it.versions.versionNames() } }
+        val existing = conflict.regions.groupBy { Selection(it.start, it.end) }.flatMap { (range, regions) ->
+            val names = regions.map { region ->
+                if (regions.size == 1) "Existing passage"
+                else {
+                    val active = namesByGroup[region.id]?.get(region.activeId) ?: "Existing passage"
+                    val parent = region.parent?.let { namesByGroup[it.regionId]?.get(it.versionId) }
+                    if (parent == null) active else "$active · On $parent"
+                }
+            }
+            regions.mapIndexed { index, region ->
+                val name = names[index]
+                val detail = if (names.indexOf(name) == names.lastIndexOf(name)) name else "Passage ${index + 1} · $name"
+                PassageOption(range, detail, region.id)
+            }
+        }
+        val new = conflict.uncovered.map { PassageOption(Selection(it.start, it.end), "New passage") }
+        (existing + new).sortedBy { it.range.start }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Choose a passage") },
+        text = {
+            DialogColumn {
+                Text(if (forOverlay) "Then tap the overlay button again." else "Then tap Record again.")
+                Column {
+                    options.forEach { option ->
+                        PassageChoice(option.range, option.detail) { onSelect(option.range, option.regionId) }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Adjust selection") } },
+    )
+}
+
+@Composable
+private fun PassageChoice(range: Selection, detail: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(range.timeLabel(), color = Paper, style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"))
+                Text(detail, color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = Muted)
+        }
+    }
+}
+
+@Composable
+internal fun OverlappingTakeDialog(overlaps: List<TakeRegion>, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Switch take?") },
+        text = {
+            DialogColumn {
+                Text("You may hear different audio where the takes overlap.")
+                overlaps.forEach {
+                    Text(Selection(it.start, it.end).timeLabel(), color = Paper,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"))
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Switch take") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

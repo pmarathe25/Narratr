@@ -120,11 +120,12 @@ class WaveformGestureTest {
         val book = ProjectSnapshot("overlap", "Overlapping takes")
         val window = WaveWindow(0, DEFAULT_WINDOW)
         val range = TakeRegion("range", window.frame(.25f), window.frame(.75f), "active", emptyList())
-        val point = TakeRegion("point", window.frame(.5f), window.frame(.5f), CUT_TAKE_VERSION, emptyList())
-        val shortRange = TakeRegion("short", point.start, point.start + 2, "active", emptyList())
+        val point = TakeRegion("point", window.frame(.5f), window.frame(.5f), CUT_TAKE_VERSION, emptyList(), colorIndex = 1)
+        val shortRange = TakeRegion("short", point.start, point.start + 2, "active", emptyList(), colorIndex = 2)
         val markers = takeMarkers(listOf(range, point, shortRange))
         assertEquals(listOf(0, 1, 2), markers.map { it.lane })
         assertEquals(3, markers.map { it.ink }.distinct().size)
+        assertEquals(markers.drop(1).map { it.ink }, takeMarkers(listOf(point, shortRange)).map { it.ink })
         val sought = mutableListOf<Long>()
         compose.setContent {
             Column {

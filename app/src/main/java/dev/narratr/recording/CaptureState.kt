@@ -2,6 +2,8 @@ package dev.narratr.recording
 
 import dev.narratr.data.Section
 
+data class CaptureRange(val start: Long, val end: Long, val regionId: String? = null)
+
 sealed interface CaptureMode {
     data object Append : CaptureMode
     data object Retake : CaptureMode
@@ -23,6 +25,7 @@ data class CaptureState(
     val peaks: LivePeaks? = null,
     val sections: List<Section> = emptyList(),
     val roomToneTakeId: String? = null,
+    val overlayRetakeRange: CaptureRange? = null,
 ) {
     val positionFrames: Long get() = startFrame + capturedFrames
     val isActive: Boolean get() = when (phase) {

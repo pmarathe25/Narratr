@@ -16,7 +16,11 @@ data class TakeVersion(
 )
 
 @Serializable
-data class TakeGroup(val id: String, val versions: List<TakeVersion>)
+data class TakeGroup(val id: String, val versions: List<TakeVersion>, val colorIndex: Int? = null,
+                     val parent: TakeParent? = null)
+
+@Serializable
+data class TakeParent(val regionId: String, val versionId: String)
 
 @Serializable
 data class TakePlacement(val versionId: String, val start: Long, val end: Long,
@@ -35,11 +39,13 @@ data class TakePassageLink(val positions: Map<String, TakeSourceInterval>)
 @Serializable
 data class TakeSourceInterval(val from: Long, val until: Long, val length: Long)
 
-data class TakeRegion(val id: String, val start: Long, val end: Long, val activeId: String, val versions: List<TakeVersion>)
+data class TakeRegion(val id: String, val start: Long, val end: Long, val activeId: String, val versions: List<TakeVersion>,
+                      val colorIndex: Int = 0, val parent: TakeParent? = null)
 data class TakePreview(val book: ProjectSnapshot, val start: Long, val end: Long)
 
 private fun TakeGroup.locate(state: TimelineState, layout: TimelineLayout): TakePlacement? {
     state.takePlacements[id]?.let { return it }
+    if (parent != null) return null
     // Older undo states do not contain placements. Match the full ordered source passage,
     // so a neighboring clip, or one surviving fragment of a deleted region, cannot be substituted.
     for (version in versions.asReversed()) {
@@ -52,43 +58,174 @@ private fun TakeGroup.locate(state: TimelineState, layout: TimelineLayout): Take
     return null
 }
 
+private fun ProjectSnapshot.visibleTakePlacements(layout: TimelineLayout): Map<String, TakePlacement> {
+    val groups = takeGroups.associateBy { it.id }
+    val located = takeGroups.mapNotNull { group ->
+        group.locate(timeline, layout)?.takeUnless { timeline.isTakeDeleted(group.id, it.versionId) }
+            ?.let { group.id to it }
+    }.toMap()
+    return located.filterKeys { id ->
+        var parent: TakeParent? = groups[id]?.parent ?: return@filterKeys true
+        val visited = mutableSetOf(id)
+        while (parent != null && visited.add(parent.regionId) && located[parent.regionId]?.versionId == parent.versionId) {
+            parent = groups[parent.regionId]?.parent
+        }
+        parent == null
+    }
+}
+
 private fun TimelineState.isTakeDeleted(groupId: String, versionId: String): Boolean =
-    versionId in deletedRetakes || (versionId == CUT_TAKE_VERSION && groupId in deletedCutGroups)
+    versionId in deletedTakeVersions[groupId].orEmpty() || versionId in deletedRetakes ||
+        (versionId == CUT_TAKE_VERSION && groupId in deletedCutGroups)
+
+private fun List<TakeGroup>.withTakeColors(): List<TakeGroup> {
+    if (all { it.colorIndex != null }) return this
+    var next = (mapNotNull { it.colorIndex }.maxOrNull() ?: -1) + 1
+    return map { group -> if (group.colorIndex != null) group else group.copy(colorIndex = next++) }
+}
 
 fun ProjectSnapshot.takeRegions(): List<TakeRegion> {
     if (takeGroups.isEmpty()) return emptyList()
-    val layout = TimelineLayout(timeline.spans)
-    return takeGroups.filter { it.versions.size > 1 }.mapNotNull { group ->
+    val visible = visibleTakePlacements(TimelineLayout(timeline.spans))
+    return takeGroups.withTakeColors().filter { it.versions.size > 1 }.mapNotNull { group ->
         val versions = group.versions.filterNot { timeline.isTakeDeleted(group.id, it.id) }
-        if (versions.size < 2) return@mapNotNull null
-        group.locate(timeline, layout)?.takeUnless { timeline.isTakeDeleted(group.id, it.versionId) }
-            ?.let { TakeRegion(group.id, it.start, it.end, it.versionId, versions) }
+        if (versions.isEmpty() || versions.size == 1 && group.versions.all { it.id == ORIGINAL_TAKE_VERSION || it.id == CUT_TAKE_VERSION }) {
+            return@mapNotNull null
+        }
+        visible[group.id]?.let {
+            TakeRegion(group.id, it.start, it.end, it.versionId, versions, requireNotNull(group.colorIndex), group.parent)
+        }
     }.sortedWith(compareBy({ it.start }, { timeline.takePlacements[it.id]?.pointOrder ?: 0 }))
+}
+
+private fun FrameInterval.contains(other: FrameInterval) = start <= other.start && end >= other.end
+private fun FrameInterval.intersects(other: FrameInterval) =
+    if (other.start == other.end) other.start > start && other.start < end
+    else start < other.end && other.start < end
+
+private val TakeRegion.range get() = FrameInterval(start, end)
+
+internal sealed interface RetakeSelection {
+    data class Ready(val range: FrameInterval, val regionId: String? = null, val parent: TakeParent? = null) : RetakeSelection
+    data class Conflict(val regions: List<TakeRegion>, val uncovered: List<FrameInterval>) : RetakeSelection
+}
+
+internal fun ProjectSnapshot.resolveRetakeSelection(start: Long, end: Long, regionId: String? = null): RetakeSelection {
+    require(start >= 0L && start <= end && end <= durationFrames) { "Select a passage to record" }
+    val layout = TimelineLayout(timeline.spans)
+    val range = FrameInterval(layout.snapToSourceFrame(start), layout.snapToSourceFrame(end))
+    val regions = takeRegions()
+    val exact = regions.filter { it.range == range }
+    if (regionId != null) {
+        require(exact.any { it.id == regionId }) { "This take region changed. Select it again." }
+        return RetakeSelection.Ready(range, regionId)
+    }
+    if (exact.size == 1) return RetakeSelection.Ready(range, exact.single().id)
+    if (exact.size > 1) return RetakeSelection.Conflict(exact, emptyList())
+    require(range.start < range.end) { "Select a passage to record" }
+
+    val overlapping = regions.filter { range.intersects(it.range) }
+    val containing = overlapping.filter { it.range.contains(range) }
+    val smallest = containing.minByOrNull { it.end - it.start }
+    val ambiguousParents = smallest != null && containing.any {
+        it.id != smallest.id && (!it.range.contains(smallest.range) || it.range == smallest.range)
+    }
+    val conflicts = overlapping.filter { it !in containing || ambiguousParents }
+    if (conflicts.isEmpty()) {
+        return RetakeSelection.Ready(range, parent = smallest?.let { TakeParent(it.id, it.activeId) })
+    }
+    val uncovered = buildList {
+        var cursor = range.start
+        for (region in conflicts) {
+            val edge = region.start.coerceIn(range.start, range.end)
+            if (cursor < edge) add(FrameInterval(cursor, edge))
+            cursor = maxOf(cursor, region.end.coerceAtMost(range.end))
+        }
+        if (cursor < range.end) add(FrameInterval(cursor, range.end))
+    }
+    return RetakeSelection.Conflict(conflicts, uncovered.filter {
+        layout.snapToSourceFrame(it.start) < layout.snapToSourceFrame(it.end)
+    })
+}
+
+internal fun ProjectSnapshot.crossingTakeRegions(regionId: String): List<TakeRegion> {
+    val regions = takeRegions()
+    val range = regions.firstOrNull { it.id == regionId }?.range ?: return emptyList()
+    return regions.filter { other ->
+        val peer = other.range
+        range.intersects(peer) && !range.contains(peer) && !peer.contains(range)
+    }
+}
+
+internal enum class TakeDeletionBlock { LastTake, ActiveOverlap }
+
+internal fun ProjectSnapshot.takeDeletionBlock(regionId: String?, versionId: String): TakeDeletionBlock? {
+    if (regionId == null) return TakeDeletionBlock.LastTake.takeIf { versionId == ORIGINAL_TAKE_VERSION }
+    if (versionId == CUT_TAKE_VERSION) return null
+    val group = takeGroups.firstOrNull { it.id == regionId } ?: return null
+    val available = group.versions.filterNot { timeline.isTakeDeleted(regionId, it.id) }
+    val version = available.firstOrNull { it.id == versionId } ?: return null
+    if (available.none {
+            it.id != versionId && it.id != CUT_TAKE_VERSION && (version.spans.isEmpty() || it.spans.isNotEmpty())
+        }
+    ) return TakeDeletionBlock.LastTake
+    val layout = TimelineLayout(timeline.spans)
+    val placement = group.locate(timeline, layout) ?: return null
+    if (placement.versionId != versionId) return null
+    val overlapping = takeGroups.any { other ->
+        other.id != regionId && other.locate(timeline, layout)?.let { peer ->
+            when {
+                placement.start == placement.end -> placement.start in peer.start..peer.end
+                peer.start == peer.end -> peer.start in placement.start..placement.end
+                else -> placement.start < peer.end && peer.start < placement.end
+            }
+        } == true
+    }
+    return TakeDeletionBlock.ActiveOverlap.takeIf { overlapping || placement.contents.values.any { it.regions.isNotEmpty() } }
 }
 
 internal fun ProjectSnapshot.removeRetake(takeId: String, regionId: String? = null): ProjectSnapshot {
     val group = takeGroups.firstOrNull { group ->
         (regionId == null || group.id == regionId) && group.versions.any { it.id == takeId }
     }
-    if (takeId == CUT_TAKE_VERSION) {
+    if (takeId == CUT_TAKE_VERSION || takeId == ORIGINAL_TAKE_VERSION) {
         require(regionId != null && group != null) { "Choose the take region to edit" }
     } else require(takes.any { it.id == takeId && it.kind == TakeKind.RETAKE && it.finished }) {
         "Only finished takes can be deleted"
     }
     require(regionId == null || group != null) { "This take is no longer in the region" }
     if (takeId in timeline.deletedRetakes || (group != null && timeline.isTakeDeleted(group.id, takeId))) return this
-    val activeGroup = group?.takeIf { it.locate(timeline, TimelineLayout(timeline.spans))?.versionId == takeId }
-    val updated = activeGroup?.let { previewTake(it.id, ORIGINAL_TAKE_VERSION).book.timeline } ?: timeline
-    return withEdit(if (takeId == CUT_TAKE_VERSION) updated.copy(deletedCutGroups = updated.deletedCutGroups + requireNotNull(regionId))
-        else updated.copy(deletedRetakes = updated.deletedRetakes + takeId))
+    when (takeDeletionBlock(group?.id, takeId)) {
+        TakeDeletionBlock.LastTake -> error("Keep at least one take for this passage.")
+        TakeDeletionBlock.ActiveOverlap -> error("Use another take before deleting this overlapping take.")
+        null -> Unit
+    }
+    val placement = group?.locate(timeline, TimelineLayout(timeline.spans))
+    val remaining = group?.let { current ->
+        current.versions.filter { it.id != takeId && !timeline.isTakeDeleted(current.id, it.id) }
+    }.orEmpty()
+    val fallback = remaining.firstOrNull { it.spans.isNotEmpty() } ?: remaining.firstOrNull()
+    val updated = if (group != null && placement?.versionId == takeId && fallback != null) {
+        previewTake(group.id, fallback.id).book.timeline
+    } else timeline
+    return withEdit(when (takeId) {
+        CUT_TAKE_VERSION -> updated.copy(deletedCutGroups = updated.deletedCutGroups + requireNotNull(regionId))
+        ORIGINAL_TAKE_VERSION -> {
+            val id = requireNotNull(regionId)
+            updated.copy(deletedTakeVersions = updated.deletedTakeVersions + (id to (updated.deletedTakeVersions[id].orEmpty() + takeId)))
+        }
+        else -> updated.copy(deletedRetakes = updated.deletedRetakes + takeId)
+    })
 }
 
 internal fun ProjectSnapshot.withTakeGroups(groups: List<TakeGroup>, pending: Map<String, String>, state: TimelineState = timeline): ProjectSnapshot {
     val ids = groups.mapTo(mutableSetOf()) { it.id }
+    val previousColors = takeGroups.withTakeColors().associate { it.id to it.colorIndex }
+    val colored = groups.map { if (it.colorIndex != null) it else it.copy(colorIndex = previousColors[it.id]) }.withTakeColors()
     fun retain(t: TimelineState) = t.copy(takePlacements = t.takePlacements.filterKeys { it in ids },
-        deletedCutGroups = t.deletedCutGroups.intersect(ids))
-    return if (takeGroups.all { it.id in ids }) copy(takeGroups = groups, pendingRetakes = pending, timeline = state)
-        else copy(takeGroups = groups, pendingRetakes = pending, timeline = retain(state), undo = undo.map(::retain), redo = redo.map(::retain))
+        deletedCutGroups = t.deletedCutGroups.intersect(ids), deletedTakeVersions = t.deletedTakeVersions.filterKeys { it in ids })
+    return if (takeGroups.all { it.id in ids }) copy(takeGroups = colored, pendingRetakes = pending, timeline = state)
+        else copy(takeGroups = colored, pendingRetakes = pending, timeline = retain(state), undo = undo.map(::retain), redo = redo.map(::retain))
 }
 
 private fun TimelineState.captureVersion(id: String, from: Long, to: Long): TakeVersion {
@@ -101,25 +238,34 @@ private fun TimelineState.captureVersion(id: String, from: Long, to: Long): Take
         sectionPositions = markers)
 }
 
-internal fun ProjectSnapshot.prepareTake(takeId: String, start: Long, end: Long, regionId: String? = null): ProjectSnapshot {
+internal fun ProjectSnapshot.prepareRecordingTake(takeId: String, start: Long, end: Long, regionId: String? = null): ProjectSnapshot {
+    val selection = resolveRetakeSelection(start, end, regionId) as? RetakeSelection.Ready
+        ?: error("Choose a take region or select an uncovered passage before recording.")
+    return prepareTake(takeId, selection.range.start, selection.range.end, selection.regionId, selection.parent)
+}
+
+internal fun ProjectSnapshot.prepareTake(takeId: String, start: Long, end: Long, regionId: String? = null,
+                                        parent: TakeParent? = null): ProjectSnapshot {
     require(start >= 0L && start <= end && end <= durationFrames) { "Select a passage to record" }
     val layout = TimelineLayout(timeline.spans)
     val from = layout.snapToSourceFrame(start)
     val to = layout.snapToSourceFrame(end)
-    val matching = takeGroups.filter { group -> group.locate(timeline, layout)?.let { it.start == from && it.end == to } == true }
+    val visible = visibleTakePlacements(layout)
+    val matching = takeGroups.filter { group -> visible[group.id]?.let { it.start == from && it.end == to } == true }
     val existing = when {
         regionId != null -> matching.firstOrNull { it.id == regionId }
         from < to -> matching.firstOrNull()
         else -> matching.singleOrNull()
     }
     require((regionId == null && from < to) || existing != null) { "Choose a passage or a skipped take region" }
-    val group = existing ?: TakeGroup(takeId, listOf(timeline.captureVersion(ORIGINAL_TAKE_VERSION, from, to)))
-    val active = group.locate(timeline, layout) ?: TakePlacement(ORIGINAL_TAKE_VERSION, from, to)
+    val group = existing ?: TakeGroup(takeId, listOf(timeline.captureVersion(ORIGINAL_TAKE_VERSION, from, to)), parent = parent)
+    val active = visible[group.id] ?: TakePlacement(ORIGINAL_TAKE_VERSION, from, to)
     // A denied microphone request may have left an unclaimed target. Retain real recordings and the new request.
     val pending = pendingRetakes.filterKeys { candidate -> takes.any { it.id == candidate } } + (takeId to group.id)
     val groups = (if (existing == null) takeGroups + group else takeGroups)
         .filter { it.versions.size > 1 || it.id in pending.values }
-    val placements = (timeline.takePlacements + (group.id to active)).filterKeys { key -> groups.any { it.id == key } }
+    val placements = (timeline.takePlacements + (group.id to active) +
+        parent?.let { mapOf(it.regionId to visible.getValue(it.regionId)) }.orEmpty()).filterKeys { key -> groups.any { it.id == key } }
     return withTakeGroups(groups, pending, timeline.copy(takePlacements = placements))
 }
 
@@ -160,7 +306,7 @@ internal fun TakeVersion.withEdgeFades(frames: Long): TakeVersion {
 }
 
 internal fun ProjectSnapshot.changeTakeFade(regionId: String, versionId: String, frames: Long): ProjectSnapshot {
-    require(versionId != ORIGINAL_TAKE_VERSION && !timeline.isTakeDeleted(regionId, versionId) && frames >= 0)
+    require(!timeline.isTakeDeleted(regionId, versionId) && frames >= 0)
     val group = takeGroups.first { it.id == regionId }
     require(group.versions.any { it.id == versionId && it.spans.isNotEmpty() })
     val groups = takeGroups.map { item ->
@@ -170,10 +316,15 @@ internal fun ProjectSnapshot.changeTakeFade(regionId: String, versionId: String,
     }
     val placement = group.locate(timeline, TimelineLayout(timeline.spans))
     if (placement?.versionId != versionId) return copy(takeGroups = groups)
-    val edges = setOf(placement.start, placement.end)
+    return changePassageFade(placement.start, placement.end, frames).copy(takeGroups = groups)
+}
+
+internal fun ProjectSnapshot.changePassageFade(start: Long, end: Long, frames: Long): ProjectSnapshot {
+    require(start >= 0 && end <= durationFrames && start < end && frames >= 0)
+    val edges = setOf(start, end)
     val joins = timeline.joins.filterNot { it.frame in edges } +
         edges.filter { it in 1 until durationFrames }.map { TimelineJoin(it, frames) }
-    return copy(takeGroups = groups, timeline = timeline.copy(joins = joins.sortedBy { it.frame }))
+    return copy(timeline = timeline.copy(joins = joins.sortedBy { it.frame }))
 }
 
 /** The candidate is assembled by the exact edit used for activation; previews never change history or files. */
@@ -183,14 +334,22 @@ fun ProjectSnapshot.previewTake(regionId: String, versionId: String): TakePrevie
 
 internal fun ProjectSnapshot.assembleTake(regionId: String, versionId: String, refresh: Boolean): TakePreview {
     require(!timeline.isTakeDeleted(regionId, versionId)) { "This take was deleted" }
+    if (takeGroups.firstOrNull { it.id == regionId }?.parent != null) {
+        require(regionId in visibleTakePlacements(TimelineLayout(timeline.spans))) { "Switch to the parent take to use this correction." }
+    }
     val preview = swapTake(regionId, versionId, refresh)
-    if (preview.book === this || (timeline.deletedRetakes.isEmpty() && timeline.deletedCutGroups.isEmpty())) return preview
+    if (preview.book === this || (timeline.deletedRetakes.isEmpty() && timeline.deletedCutGroups.isEmpty() &&
+            timeline.deletedTakeVersions.isEmpty())) return preview
     var book = preview.book
     // Switching an outer passage can restore a saved placement of a nested take.
     while (true) {
         val deleted = book.timeline.takePlacements.entries
             .firstOrNull { (id, placement) -> book.timeline.isTakeDeleted(id, placement.versionId) } ?: break
-        book = book.swapTake(deleted.key, ORIGINAL_TAKE_VERSION, refresh = false).book
+        val group = book.takeGroups.firstOrNull { it.id == deleted.key }
+        val versions = group?.versions.orEmpty().filterNot { book.timeline.isTakeDeleted(deleted.key, it.id) }
+        val fallback = versions.firstOrNull { it.spans.isNotEmpty() } ?: versions.firstOrNull()
+        book = if (fallback != null) book.swapTake(deleted.key, fallback.id, refresh = false).book
+            else book.copy(timeline = book.timeline.copy(takePlacements = book.timeline.takePlacements - deleted.key))
     }
     if (book === preview.book) return preview
     val range = book.timeline.takePlacements[regionId]
@@ -205,19 +364,29 @@ private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refres
     val placement = requireNotNull(group.locate(timeline, TimelineLayout(timeline.spans))) { "This passage is no longer on the timeline" }
     val requested = group.versions.first { it.id == versionId }
     if (placement.versionId == versionId && !refresh) return TakePreview(this, placement.start, placement.end)
+    val children = takeGroups.groupBy { it.parent?.regionId }
+    val nested = buildSet {
+        val pending = ArrayDeque(listOf(regionId))
+        while (pending.isNotEmpty()) {
+            for (child in children[pending.removeFirst()].orEmpty()) {
+                if (add(child.id)) pending.add(child.id)
+            }
+        }
+    }
     val point = placement.start == placement.end
     val contents = placement.contents.toMutableMap()
     val previous = if (point) contents[placement.lastAudible] else {
         val definition = group.versions.first { it.id == placement.versionId }
-        timeline.captureContents(regionId, placement, definition).also { contents[placement.versionId] = it }
+        timeline.captureContents(regionId, placement, definition, nested).also { contents[placement.versionId] = it }
     }
     if (point && requested.spans.isEmpty()) {
         val updated = placement.copy(versionId = versionId)
-        return TakePreview(copy(timeline = timeline.copy(takePlacements = timeline.takePlacements + (regionId to updated))),
+        return TakePreview(copy(timeline = timeline.copy(takePlacements = timeline.takePlacements - nested + (regionId to updated))),
             placement.start, placement.end)
     }
     val cached = contents[requested.id]
-    val target = if (refresh || cached == null) requested else cached.audioFor(requested)
+    val target = if (cached != null && (!refresh || cached.regions.keys.any { it in nested })) cached.audioFor(requested)
+        else requested
     val mapper = previous?.takeIf { target.spans.isNotEmpty() && it.audio.id != target.id }
         ?.let { TakePassages(it.audio, target, placement.passageLinks) }
     // A skipped passage keeps its source-scoped edits dormant. When a different recording
@@ -248,6 +417,7 @@ private fun ProjectSnapshot.swapTake(regionId: String, versionId: String, refres
     if (point) for ((id, peer) in peers) {
         if (peer.start < placement.start && peer.end == placement.start) placements[id] = peer
     }
+    placements.keys.removeAll(nested)
     if (cached != null && length > 0) {
         val before = TimelineLayout(cached.audio.spans)
         val after = TimelineLayout(target.spans)
@@ -290,12 +460,14 @@ private fun ProjectSnapshot.insertionJoins(point: Long, target: TakeVersion, len
     return joins
 }
 
-private fun TimelineState.captureContents(groupId: String, placement: TakePlacement, definition: TakeVersion): TakeContents {
+private fun TimelineState.captureContents(
+    groupId: String, placement: TakePlacement, definition: TakeVersion, nested: Set<String>,
+): TakeContents {
     val from = placement.start
     val end = placement.end
     val regions = buildMap {
         for ((id, peer) in takePlacements) {
-            if (id == groupId || peer.start >= end || peer.end <= from) continue
+            if (id == groupId || (id !in nested && (peer.start >= end || peer.end <= from))) continue
             if (peer.start < from && peer.end > end) continue
             val inside = peer.start >= from && peer.end <= end
             put(id, peer.copy(start = peer.start - from, end = peer.end - from,
@@ -346,7 +518,7 @@ internal fun ProjectSnapshot.recoverTakeGroups(): ProjectSnapshot {
     val known = takeGroups.flatMapTo(mutableSetOf()) { group -> group.versions.map { it.id } }
     val missing = takes.filter { it.kind == TakeKind.RETAKE && it.finished && it.id !in known }.map { it.id }.toSet()
     if (missing.isEmpty() || (undo.isEmpty() && redo.isEmpty())) return this
-    var groups = takeGroups
+    var groups = takeGroups.withTakeColors()
     val history = undo + timeline + redo.asReversed()
     for ((before, after) in history.zipWithNext()) {
         val prior = before.spans.mapTo(mutableSetOf()) { it.takeId }
@@ -368,5 +540,5 @@ internal fun ProjectSnapshot.recoverTakeGroups(): ProjectSnapshot {
         groups = groups.filterNot { it.id == group.id } + group.copy(versions = group.versions + version)
         known += inserted
     }
-    return if (groups == takeGroups) this else copy(takeGroups = groups)
+    return if (groups == takeGroups) this else copy(takeGroups = groups.withTakeColors())
 }

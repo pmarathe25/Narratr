@@ -80,6 +80,62 @@ class RetakesTest {
         assertEquals("r3", restored.takeRegions().single { it.id == "r3" }.activeId)
     }
 
+    @Test fun nestedRecordingBelongsToTheActiveParentTakeAcrossSwitchesAndReopen() {
+        val outer = book.prepareRecordingTake("r2", 100, 220).keepVersion("r2", "r2", 0.0, 0, true)
+            .previewTake("r2", "r2").book
+        val inner = outer.prepareRecordingTake("r3", 100, 130).keepVersion("r3", "r3", 0.0, 0, true)
+            .previewTake("r3", "r3").book
+        val correction = inner.takeRegions().single { it.id == "r3" }
+        assertEquals(TakeParent("r2", "r2"), correction.parent)
+
+        val refreshed = inner.keepVersion("r2", "r2", 3.0, 4, true).assembleTake("r2", "r2", refresh = true).book
+        assertEquals(correction, refreshed.takeRegions().single { it.id == "r3" })
+        assertTrue(refreshed.timeline.spans.any { it.takeId == "r3" })
+
+        val switched = refreshed.previewTake("r2", ORIGINAL_TAKE_VERSION).book
+        assertEquals(listOf("r2"), switched.takeRegions().map { it.id })
+        assertFalse(switched.timeline.spans.any { it.takeId == "r3" })
+        val reopened = Json.decodeFromString<ProjectSnapshot>(Json.encodeToString(switched))
+        validateSnapshot(reopened)
+        val restored = reopened.previewTake("r2", "r2").book
+        assertEquals(refreshed.timeline.spans, restored.timeline.spans)
+        assertEquals(correction, restored.takeRegions().single { it.id == "r3" })
+    }
+
+    @Test fun crossingSelectionOffersAnExistingRegionAndUncoveredAudioWithoutSilentlyTrimming() {
+        val grouped = book.prepareRecordingTake("r2", 100, 200).keepVersion("r2", "r2", 0.0, 0, true)
+        val crossing = grouped.resolveRetakeSelection(150, 250) as RetakeSelection.Conflict
+        assertEquals(listOf("r2"), crossing.regions.map { it.id })
+        assertEquals(listOf(FrameInterval(200, 250)), crossing.uncovered)
+        assertTrue(runCatching { grouped.prepareRecordingTake("r3", 150, 250) }.isFailure)
+        assertEquals("r2", grouped.prepareRecordingTake("r3", 100, 200).pendingRetakes["r3"])
+        assertNull(grouped.prepareRecordingTake("r3", 200, 250).takeGroups.last().parent)
+
+        val enclosing = grouped.resolveRetakeSelection(50, 250) as RetakeSelection.Conflict
+        assertEquals(listOf(FrameInterval(50, 100), FrameInterval(200, 250)), enclosing.uncovered)
+    }
+
+    @Test fun aSelectionCrossingAChildOffersTheUncoveredPartInsideItsParent() {
+        val grouped = book.prepareRecordingTake("r2", 100, 240).keepVersion("r2", "r2", 0.0, 0, true)
+            .prepareRecordingTake("r3", 140, 180).keepVersion("r3", "r3", 0.0, 0, true)
+        val crossing = grouped.resolveRetakeSelection(150, 210) as RetakeSelection.Conflict
+        assertEquals(listOf("r3"), crossing.regions.map { it.id })
+        assertEquals(listOf(FrameInterval(180, 210)), crossing.uncovered)
+        val uncovered = grouped.resolveRetakeSelection(180, 210) as RetakeSelection.Ready
+        assertEquals(TakeParent("r2", ORIGINAL_TAKE_VERSION), uncovered.parent)
+    }
+
+    @Test fun legacyCrossingsReportAffectedRegionsAndAllowRecordingForAnExactRegion() {
+        val legacy = book.prepareTake("r2", 100, 200).keepVersion("r2", "r2", 0.0, 0, true)
+            .prepareTake("r3", 150, 250).keepVersion("r3", "r3", 0.0, 0, true)
+        assertEquals(listOf("r3"), legacy.crossingTakeRegions("r2").map { it.id })
+        assertEquals(listOf("r2"), legacy.crossingTakeRegions("r3").map { it.id })
+        assertEquals("r2", legacy.prepareRecordingTake("new", 100, 200, "r2").pendingRetakes["new"])
+        val ambiguous = legacy.resolveRetakeSelection(160, 180) as RetakeSelection.Conflict
+        assertEquals(listOf("r2", "r3"), ambiguous.regions.map { it.id })
+        assertTrue(ambiguous.uncovered.isEmpty())
+    }
+
     @Test fun emptyRecordingIsAnInactiveAlternativeAndCanBeFollowedByAnotherRecordingAtThePoint() {
         val blank = SourceTake("blank", TakeKind.RETAKE, finished = true)
         val stored = book.copy(takes = book.takes + blank).prepareTake(blank.id, 100, 160)
@@ -112,12 +168,31 @@ class RetakesTest {
         validateSnapshot(reopened)
         assertEquals(original.spans, reopened.timeline.spans)
         assertEquals(original.joins, reopened.timeline.joins)
-        assertTrue(reopened.takeRegions().isEmpty())
+        assertEquals(listOf(ORIGINAL_TAKE_VERSION), reopened.takeRegions().single().versions.map { it.id })
         assertTrue(runCatching { reopened.previewTake("r2", "r2") }.isFailure)
         val undone = reopened.copy(timeline = reopened.undo.last())
         assertEquals("r2", undone.takeRegions().single().activeId)
         assertEquals(active.timeline.spans, undone.timeline.spans)
         assertEquals(reopened, reopened.removeRetake("r2"))
+    }
+
+    @Test fun deletingTakeOneProtectsOverlappingActiveAudioAndTheFinalTake() {
+        val stored = book.prepareTake("r2", 100, 180).keepVersion("r2", "r2", 0.0, 7, true)
+            .prepareTake("r3", 155, 220).keepVersion("r3", "r3", 0.0, 8, true)
+        assertEquals(TakeDeletionBlock.ActiveOverlap, stored.takeDeletionBlock("r2", ORIGINAL_TAKE_VERSION))
+        assertTrue(runCatching { stored.removeRetake(ORIGINAL_TAKE_VERSION, "r2") }.isFailure)
+
+        val switched = stored.previewTake("r2", "r2").book
+        val deleted = switched.removeRetake(ORIGINAL_TAKE_VERSION, "r2")
+        val restored = Json.decodeFromString<ProjectSnapshot>(Json.encodeToString(deleted))
+        validateSnapshot(restored)
+        assertEquals(switched.timeline.spans, restored.timeline.spans)
+        assertEquals(switched.timeline.takePlacements, restored.timeline.takePlacements)
+        assertEquals(switched.takes, restored.takes)
+        assertEquals(listOf("r2"), restored.takeRegions().first { it.id == "r2" }.versions.map { it.id })
+        assertEquals(TakeDeletionBlock.LastTake, restored.takeDeletionBlock("r2", "r2"))
+        assertTrue(runCatching { restored.removeRetake("r2", "r2") }.isFailure)
+        assertEquals(switched.timeline, restored.undo.last())
     }
 
     @Test fun deletingAnEmptyTakeRestoresAudioAndLeavesTheCutVersionAvailable() {
@@ -129,7 +204,7 @@ class RetakesTest {
         assertEquals(listOf(ORIGINAL_TAKE_VERSION, CUT_TAKE_VERSION), deleted.takeRegions().single().versions.map { it.id })
         val originalOnly = deleted.removeRetake(CUT_TAKE_VERSION, "group")
         assertEquals(deleted.timeline.spans, originalOnly.timeline.spans)
-        assertTrue(originalOnly.takeRegions().isEmpty())
+        assertEquals(listOf(ORIGINAL_TAKE_VERSION), originalOnly.takeRegions().single().versions.map { it.id })
         validateSnapshot(originalOnly)
     }
 
