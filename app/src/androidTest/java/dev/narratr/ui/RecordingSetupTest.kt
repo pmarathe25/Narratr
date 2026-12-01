@@ -20,8 +20,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsOff
-import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -102,7 +100,7 @@ class RecordingSetupTest {
         compose.onNodeWithText("Begin").assertIsEnabled()
     }
 
-    @Test fun permittedOverlayOpensSamplingAndAnExternalDiscardAllowsRetryOrSkip() {
+    @Test fun discardingAnActiveSampleAllowsRetryOrSkip() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as Application
         val automation = instrumentation.uiAutomation
@@ -125,7 +123,7 @@ class RecordingSetupTest {
             val overlay = compose.onNodeWithContentDescription("Floating recording controls")
             compose.waitUntil(15_000) { runCatching { overlay.fetchSemanticsNode() }.isSuccess }
             val sample = compose.onNodeWithText("Record background sample")
-            overlay.assertIsOff().performClick().assertIsOn()
+            overlay.assertIsEnabled()
             sample.assertDoesNotExist()
             assertTrue(!RecordingService.state.value.isActive)
             compose.onNodeWithContentDescription("Record at end").performClick()
@@ -149,7 +147,7 @@ class RecordingSetupTest {
             compose.waitUntil(15_000) { runCatching { sample.assertIsEnabled() }.isSuccess }
             compose.onNodeWithText("Skip and record").assertIsEnabled()
             compose.onNodeWithText("Cancel").performClick()
-            overlay.assertIsOn().performClick().assertIsOff()
+            overlay.assertIsEnabled()
             assertTrue(runBlocking { requireNotNull(model.repository.getProject(book.id)).takes.isEmpty() })
         } finally {
             val live = RecordingService.state.value

@@ -31,7 +31,8 @@ import kotlin.math.roundToInt
 
 internal class RecordingOverlay(
     private val context: Context,
-    private val onControl: (CaptureCommand) -> Unit,
+    private val onStart: (String) -> Unit = {},
+    private val onControl: (CaptureCommand, String) -> Unit,
 ) {
     private val windowContext by lazy {
         if (Build.VERSION.SDK_INT >= 30) {
@@ -58,20 +59,31 @@ internal class RecordingOverlay(
     private var panel: Strip? = null
 
     fun update(capture: CaptureState) {
-        if (!Settings.canDrawOverlays(context) || capture.phase !in visiblePhases) {
+        if (capture.phase !in visiblePhases) {
             close()
             return
         }
-        val strip = panel ?: Strip().also {
+        show()?.update(capture)
+    }
+
+    fun ready(project: OverlayProject) {
+        show()?.ready(project)
+    }
+
+    private fun show(): Strip? {
+        if (!Settings.canDrawOverlays(context)) {
+            close()
+            return null
+        }
+        return panel ?: Strip().also {
             try {
                 windows.addView(it, parameters)
                 panel = it
             } catch (_: RuntimeException) {
                 // Permission or the display can disappear between the check and addView.
-                return
+                return null
             }
         }
-        strip.update(capture)
     }
 
     fun close() {
@@ -137,10 +149,14 @@ internal class RecordingOverlay(
             addView(time)
         }
         private val section = button(CaptureCommand.NewSection)
-        private val pause = button(CaptureCommand.PauseResume)
+        private val pause = button {
+            val project = readyProject
+            if (project != null) onStart(project.id) else send(CaptureCommand.PauseResume)
+        }
         private val finish = button(CaptureCommand.Finish)
         private val discard = button(CaptureCommand.Cancel)
         private var latest: CaptureState? = null
+        private var readyProject: OverlayProject? = null
         private var confirmation: Section? = null
         private val clearConfirmation = Runnable {
             confirmation = null
@@ -189,6 +205,7 @@ internal class RecordingOverlay(
         }
 
         fun update(capture: CaptureState) {
+            readyProject = null
             val previous = latest
             latest = capture
             val marker = capture.sections.lastOrNull()
@@ -209,6 +226,24 @@ internal class RecordingOverlay(
                 announceForAccessibility("${marker.title} added at ${elapsed(marker.frame)}")
             }
             render(capture)
+        }
+
+        fun ready(project: OverlayProject) {
+            readyProject = project
+            latest = null
+            removeCallbacks(clearConfirmation)
+            confirmation = null
+            val label = if (project.selection == null) "Ready to record" else "Record selection"
+            caption.text = label
+            caption.setTextColor(MUTED)
+            time.text = project.title
+            status.contentDescription = "$label in ${project.title}. Drag to move"
+            section.visibility = GONE
+            finish.visibility = GONE
+            discard.visibility = GONE
+            pause.visibility = VISIBLE
+            pause.show(R.drawable.overlay_record,
+                if (project.selection == null) "Start recording" else "Record take for selection", CORAL)
         }
 
         private fun render(capture: CaptureState) {
@@ -241,7 +276,8 @@ internal class RecordingOverlay(
             discard.show(R.drawable.ic_delete_project, if (timedSample) "Discard sample" else "Discard retake", CORAL)
             section.show(if (marker == null) R.drawable.overlay_section else R.drawable.overlay_check, "New section",
                 if (marker == null) PAPER else CONFIRMED)
-            pause.show(if (paused) R.drawable.overlay_resume else R.drawable.overlay_pause, if (paused) "Resume" else "Pause")
+            if (paused) pause.show(R.drawable.overlay_record, "Resume recording", CORAL)
+            else pause.show(R.drawable.overlay_pause, "Pause")
             val finishLabel = when (capture.mode) {
                 CaptureMode.Retake -> "Finish retake"
                 is CaptureMode.RoomTone -> "Finish sample"
@@ -260,13 +296,19 @@ internal class RecordingOverlay(
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
-        private fun button(command: CaptureCommand) = ImageButton(windowContext).apply {
+        private fun send(command: CaptureCommand) {
+            latest?.takeId?.let { onControl(command, it) }
+        }
+
+        private fun button(command: CaptureCommand) = button { send(command) }
+
+        private fun button(onClick: () -> Unit) = ImageButton(windowContext).apply {
             val inset = dp(13)
             setPadding(inset, inset, inset, inset)
             scaleType = ImageView.ScaleType.FIT_CENTER
             background = RippleDrawable(ColorStateList.valueOf(0x44ffffff), null, rounded(Color.WHITE))
             isSoundEffectsEnabled = false
-            setOnClickListener { onControl(command) }
+            setOnClickListener { onClick() }
         }
 
         private fun ImageButton.show(icon: Int, label: String, color: Int = PAPER) {

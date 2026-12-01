@@ -8,7 +8,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -26,8 +25,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.R
@@ -42,7 +45,7 @@ import kotlin.math.roundToInt
 internal val TakeInk = Color(0xFFF0BC95)
 
 internal data class TakeMarker(val region: TakeRegion, val lane: Int) {
-    val ink: Color get() = if (lane == 0) TakeInk else selectionInk(lane)
+    val ink: Color get() = if (region.colorIndex == 0) TakeInk else selectionInk(region.colorIndex)
 }
 
 internal fun takeMarkers(regions: List<TakeRegion>): List<TakeMarker> {
@@ -61,22 +64,18 @@ internal fun takeMarkers(regions: List<TakeRegion>): List<TakeMarker> {
 internal fun TakeRegion.isVisibleIn(window: WaveWindow): Boolean =
     if (start == end) start in window.start..window.end else start < window.end && end > window.start
 
-private fun Selection.takeTimeLabel(): String = if (start == end) clock(start, true)
-    else "${clock(start, true)}–${clock(end, true)}"
-
-private fun List<TakeVersion>.versionNames(): Map<String, String> {
+internal fun List<TakeVersion>.versionNames(): Map<String, String> {
     val severalEmpty = count {
         it.id != ORIGINAL_TAKE_VERSION && it.id != CUT_TAKE_VERSION && it.spans.isEmpty()
     } > 1
-    var number = 1
+    var number = 0
     return associate { version ->
         val name = when (version.id) {
-            ORIGINAL_TAKE_VERSION -> "Original"
             CUT_TAKE_VERSION -> "No audio"
             else -> {
                 number++
                 when {
-                    version.spans.isNotEmpty() -> "Take $number"
+                    version.id == ORIGINAL_TAKE_VERSION || version.spans.isNotEmpty() -> "Take $number"
                     severalEmpty -> "Empty take $number"
                     else -> "Empty take"
                 }
@@ -99,8 +98,6 @@ internal fun TakesPanel(
     model: StudioModel,
     enabled: Boolean,
     onUse: (String, String) -> Unit,
-    onLeadIn: (String?, Long) -> Unit,
-    onRecord: (Selection, String?) -> Unit,
     onAttach: (String) -> Unit,
     onDelete: (String, String?) -> Unit,
 ) {
@@ -121,11 +118,14 @@ internal fun TakesPanel(
         }
     }
     val unassigned = drafts.filter { it.second == null }.map { it.first }
-    var expanded by rememberSaveable(book.id) { mutableStateOf(false) }
-    val count = markers.sumOf { it.region.versions.size }.coerceAtLeast(1) + unassigned.size
+    val hasPassage = markers.isNotEmpty() || originalRange.length > 0
+    val passageCount = if (hasPassage) markers.sumOf { it.region.versions.size }.coerceAtLeast(1) else 0
+    val count = passageCount + unassigned.size
+    if (count == 0) return
+    val expanded by model.takesExpanded.collectAsStateWithLifecycle()
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .clickable(role = Role.Button) { expanded = !expanded }
+            .clickable(role = Role.Button) { model.setTakesExpanded(!expanded) }
             .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -134,7 +134,7 @@ internal fun TakesPanel(
         Text("Takes ($count)", color = TakeInk, style = MaterialTheme.typography.labelLarge)
     }
     if (!expanded) return
-    val passages: List<TakeMarker?> = markers.ifEmpty { listOf(null) }
+    val passages: List<TakeMarker?> = if (hasPassage) markers.ifEmpty { listOf(null) } else emptyList()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         passages.forEach { marker ->
             val region = marker?.region
@@ -142,8 +142,17 @@ internal fun TakesPanel(
             val ink = marker?.ink ?: TakeInk
             key(region?.id) {
                 Column {
-                    PassageActions(book.id, region, range, ink, model, enabled,
-                        onLeadIn = { onLeadIn(region?.id, range.start) }, onRecord = { onRecord(range, region?.id) })
+                    val time = if (region != null && range.length == 0L) "${region.pointLabel()} · ${range.timeLabel()}"
+                        else range.timeLabel()
+                    val parentTake = region?.parent?.let { parent ->
+                        book.takeGroups.firstOrNull { it.id == parent.regionId }?.versions?.versionNames()?.get(parent.versionId)
+                    }
+                    val label = buildAnnotatedString {
+                        append(time)
+                        if (parentTake != null) withStyle(SpanStyle(color = MeterMuted)) { append(" · On $parentTake") }
+                    }
+                    Text(label, Modifier.padding(bottom = 6.dp).semantics { heading() }, color = ink,
+                        style = MaterialTheme.typography.labelMedium)
                     RegionVersions(book, region, range, ink, newestVersion, cache, model, enabled, onUse,
                         onDelete = { onDelete(it, region?.id) })
                 }
@@ -151,49 +160,6 @@ internal fun TakesPanel(
         }
     }
     SavedTakeShelf(book, unassigned, selection, model, enabled, onAttach, onDelete = { onDelete(it, null) })
-}
-
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
-@Composable
-private fun PassageActions(
-    projectId: String,
-    region: TakeRegion?,
-    range: Selection,
-    ink: Color,
-    model: StudioModel,
-    enabled: Boolean,
-    onLeadIn: () -> Unit,
-    onRecord: () -> Unit,
-) {
-    val listening = model.listening.collectAsStateWithLifecycle()
-    val playingLeadIn by remember(projectId, region?.id, listening) {
-        derivedStateOf {
-            listening.value?.let { it.projectId == projectId && it.takePreview == TakePreview.LeadIn(region?.id) } == true
-        }
-    }
-    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val time = if (region != null && range.length == 0L) "${region.pointLabel()} · ${range.takeTimeLabel()}"
-            else range.takeTimeLabel()
-        Text(time, color = ink, style = MaterialTheme.typography.labelMedium)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
-            itemVerticalAlignment = Alignment.CenterVertically) {
-            if (range.start > 0) {
-                TooltipBox(
-                    positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-                    tooltip = { PlainTooltip { Text(if (playingLeadIn) "Stop lead-in playback" else "Play audio before the take") } },
-                    state = rememberTooltipState(),
-                ) {
-                    TransportIcon(
-                        if (playingLeadIn) R.drawable.overlay_finish else R.drawable.ic_play_lead_in,
-                        if (playingLeadIn) "Stop lead-in" else "Play lead-in",
-                        enabled = enabled || playingLeadIn, onClick = onLeadIn,
-                    )
-                }
-            }
-            RecordTransportButton(RecordTarget.Passage, enabled && (region != null || range.length > 0L), onRecord,
-                Modifier.clip(CircleShape).background(PanelRaised))
-        }
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -230,11 +196,10 @@ private fun RegionVersions(
         }
     }
     val lane: @Composable (Int, TakeVersion, Boolean) -> Unit = { index, version, stackActions ->
-        val original = version.id == ORIGINAL_TAKE_VERSION
         val label = names.getValue(version.id)
         val active = (region?.activeId ?: ORIGINAL_TAKE_VERSION) == version.id
-        val partial = !original && book.takes.firstOrNull { it.id == version.id }?.interrupted == true
-        val deletable = !original
+        val source = book.takes.firstOrNull { it.id == version.id && it.kind == TakeKind.RETAKE }
+        val partial = source?.interrupted == true
         val takePreview = TakePreview.Version(regionId, version.id)
         val playing = playingVersion == version.id
         val proposal = remember(book, regionId, range, version.id) {
@@ -242,12 +207,18 @@ private fun RegionVersions(
             else book.previewTake(regionId, version.id)
         }
         val audible = proposal.end > proposal.start
-        val ready = enabled && (original || !audible || version.levelMatched)
+        val needsLevelMatch = regionId != null && source != null && audible && !version.levelMatched
+        val ready = enabled && !needsLevelMatch
+        val playingTake by remember(takePreview, proposal.start, listening) {
+            derivedStateOf {
+                listening.value?.let { it.projectId == book.id && it.takePreview == takePreview && !it.preparing && it.frame >= proposal.start } == true
+            }
+        }
         LaunchedEffect(version.id, version.levelMatched) {
-            if (regionId != null && !original && audible && !version.levelMatched) {
-                val take = book.takes.firstOrNull { it.id == version.id } ?: return@LaunchedEffect
-                val base = book.previewTake(regionId, ORIGINAL_TAKE_VERSION)
-                val gain = matchedGain(model, base.book, Selection(base.start, base.end), take)
+            if (needsLevelMatch) {
+                val reference = region.versions.firstOrNull { it.id != version.id && it.spans.isNotEmpty() }
+                val base = reference?.let { book.previewTake(region.id, it.id) }
+                val gain = if (base == null) 0.0 else matchedGain(model, base.book, Selection(base.start, base.end), source)
                 val current = model.repository.getProject(book.id)?.takeRegions()?.find { it.id == regionId }
                 if (current?.versions?.any { it.id == version.id && !it.levelMatched } == true) {
                     runCatching { model.repository.keepRetake(book.id, current.start, current.end, version.id, gain) }
@@ -259,12 +230,16 @@ private fun RegionVersions(
             itemVerticalAlignment = Alignment.CenterVertically) {
             val auditionAction = if (audible) Modifier.clickable(enabled = ready, role = Role.Button) {
                 if (playing) model.stopPlayback()
-                else model.play(proposal.book, proposal.start, proposal.end, cleaned = true, preview = true, takePreview = takePreview)
+                else model.play(proposal.book, (proposal.start - 3L * SAMPLE_RATE).coerceAtLeast(0L), proposal.end,
+                    cleaned = true, preview = true, takePreview = takePreview)
             }.semantics { contentDescription = if (playing) "Stop $label" else "Play $label" }
             else Modifier.semantics(mergeDescendants = true) {}
-            val auditionWidth = if (stackActions && deletable && version.spans.isNotEmpty()) Modifier.fillMaxWidth()
+            val auditionWidth = if (stackActions && audible) Modifier.fillMaxWidth()
                 else Modifier.weight(1f)
-            Row(auditionWidth.then(auditionAction).semantics { if (active) stateDescription = "Active" }
+            Row(auditionWidth.then(auditionAction).semantics {
+                if (playing) stateDescription = if (playingTake) "Playing take" else "Lead-in"
+                else if (active) stateDescription = "Active"
+            }.background(if (playingTake) ink.copy(alpha = .12f) else Color.Transparent)
                 .heightIn(min = 55.dp).padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 if (audible) Glyph(if (playing) R.drawable.overlay_pause else R.drawable.overlay_resume, tint = ink,
@@ -274,11 +249,17 @@ private fun RegionVersions(
                 }
                 Column {
                     Text(label, color = if (active) ink else Color.White, style = MaterialTheme.typography.labelLarge)
-                    Text(if (partial) "Interrupted" else clock(proposal.end - proposal.start, true),
-                        color = if (partial) MeterLive else MeterMuted, style = MaterialTheme.typography.labelSmall)
+                    val detail = when {
+                        playingTake -> "Playing take"
+                        playing -> "Lead-in"
+                        partial -> "Interrupted"
+                        else -> clock(proposal.end - proposal.start, true)
+                    }
+                    Text(detail, color = if (playingTake) ink else if (partial) MeterLive else MeterMuted,
+                        style = MaterialTheme.typography.labelSmall)
                 }
                 if (audible) LaneWaveform(proposal.book, proposal.start, proposal.end, cache,
-                    if (active || playing) ink else MeterMuted, Modifier.weight(1f).height(28.dp))
+                    if (active || playingTake) ink else MeterMuted, Modifier.weight(1f).height(28.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (active) {
@@ -290,15 +271,13 @@ private fun RegionVersions(
                 } else if (regionId != null) TextButton(enabled = ready,
                     modifier = Modifier.widthIn(min = 58.dp).semantics { contentDescription = "Use $label" },
                     onClick = { onUse(regionId, version.id) }) { Text("Use", color = if (ready) ink else MeterMuted) }
-                if (deletable && version.spans.isNotEmpty()) {
+                if (audible) {
                     TakeActionIcon(R.drawable.ic_crossfade, "Crossfade for $label", ready) {
                         model.stopPlayback()
                         editingVersion = version.id
                     }
                 }
-                if (deletable) {
-                    TakeActionIcon(R.drawable.ic_delete_project, "Delete $label", enabled) { deletingVersion = version.id }
-                }
+                TakeActionIcon(R.drawable.ic_delete_project, "Delete $label", enabled) { deletingVersion = version.id }
             }
         }
         if (index < versions.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 9.dp),
@@ -326,12 +305,13 @@ private fun RegionVersions(
             }
         }
     }
-    region?.versions?.find { it.id == editingVersion }?.let { version ->
-        TakeJoinSettings(book, region, version, names.getValue(version.id), cache, model,
+    versions.find { it.id == editingVersion }?.let { version ->
+        TakeJoinSettings(book, regionId, range, version, names.getValue(version.id), cache, model,
             onClose = { model.stopPlayback(); editingVersion = null })
     }
-    region?.versions?.find { it.id == deletingVersion }?.let { version ->
-        DeleteTakeDialog(names.getValue(version.id), active = version.id == region.activeId,
+    versions.find { it.id == deletingVersion }?.let { version ->
+        DeleteTakeDialog(names.getValue(version.id), active = version.id == region?.activeId,
+            block = book.takeDeletionBlock(regionId, version.id),
             onDismiss = { deletingVersion = null },
             onDelete = { deletingVersion = null; onDelete(version.id) })
     }
@@ -357,23 +337,27 @@ private fun TakeActionIcon(icon: Int, label: String, enabled: Boolean, onClick: 
 @Composable
 private fun TakeJoinSettings(
     book: ProjectSnapshot,
-    region: TakeRegion,
+    regionId: String?,
+    range: Selection,
     version: TakeVersion,
     label: String,
     cache: WaveformCache,
     model: StudioModel,
     onClose: () -> Unit,
 ) {
-    val proposal = remember(book, region.id, version.id) { book.previewTake(region.id, version.id) }
-    val currentFade = version.joins.firstOrNull { it.frame == 0L }?.fadeFrames ?: DEFAULT_FADE_FRAMES
+    fun preview(project: ProjectSnapshot) = if (regionId != null) project.previewTake(regionId, version.id)
+        else dev.narratr.data.TakePreview(project, range.start, range.end)
+    val proposal = remember(book, regionId, range, version.id) { preview(book) }
+    val currentFade = (if (regionId != null) version.joins.firstOrNull { it.frame == 0L }
+        else book.timeline.joins.firstOrNull { it.frame == range.start || it.frame == range.end })?.fadeFrames ?: DEFAULT_FADE_FRAMES
     val initial = (currentFade * 1000f / SAMPLE_RATE).roundToInt().coerceIn(0, 50)
     var milliseconds by rememberSaveable(version.id, currentFade) { mutableIntStateOf(initial) }
     val fadeFrames = if (milliseconds == initial) currentFade else milliseconds * SAMPLE_RATE / 1000L
     val listening = model.listening.collectAsStateWithLifecycle()
-    val playingJoin by remember(book.id, region.id, version.id, listening) {
+    val playingJoin by remember(book.id, regionId, version.id, listening) {
         derivedStateOf {
             (listening.value?.takeIf { it.projectId == book.id }?.takePreview as? TakePreview.Join)
-                ?.takeIf { it.regionId == region.id && it.versionId == version.id }
+                ?.takeIf { it.regionId == regionId && it.versionId == version.id }
         }
     }
     fun previewJoin(first: Boolean) {
@@ -381,11 +365,13 @@ private fun TakeJoinSettings(
             model.stopPlayback()
             return
         }
-        val audition = book.changeTakeFade(region.id, version.id, fadeFrames).previewTake(region.id, version.id)
+        val edited = if (regionId != null) book.changeTakeFade(regionId, version.id, fadeFrames)
+            else book.changePassageFade(range.start, range.end, fadeFrames)
+        val audition = preview(edited)
         val edge = if (first) audition.start else audition.end
         val lead = 3L * SAMPLE_RATE
         model.play(audition.book, (edge - lead).coerceAtLeast(0), (edge + lead).coerceAtMost(audition.book.durationFrames),
-            cleaned = true, preview = true, takePreview = TakePreview.Join(region.id, version.id, first))
+            cleaned = true, preview = true, takePreview = TakePreview.Join(regionId, version.id, first))
     }
     AlertDialog(onDismissRequest = onClose, title = { Text(label) }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -412,7 +398,10 @@ private fun TakeJoinSettings(
     }, confirmButton = {
         TextButton(onClick = {
             onClose()
-            if (milliseconds != initial) model.action { model.repository.setTakeFade(book.id, region.id, version.id, fadeFrames) }
+            if (milliseconds != initial) model.action {
+                if (regionId != null) model.repository.setTakeFade(book.id, regionId, version.id, fadeFrames)
+                else model.repository.setPassageFade(book.id, range.start, range.end, fadeFrames)
+            }
         }) { Text("Save") }
     }, dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }
@@ -517,12 +506,20 @@ private fun SavedTakeShelf(
 }
 
 @Composable
-private fun DeleteTakeDialog(label: String, active: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) {
+private fun DeleteTakeDialog(label: String, active: Boolean, block: TakeDeletionBlock? = null, onDismiss: () -> Unit, onDelete: () -> Unit) {
     AlertDialog(onDismissRequest = onDismiss,
         icon = { Glyph(R.drawable.ic_delete_project, tint = RecordingRed) },
-        title = { Text("Delete $label?") },
-        confirmButton = {
-            TextButton(onClick = onDelete) { Text(if (active) "Delete and restore original" else "Delete", color = RecordingRed) }
+        title = { Text(if (block == null) "Delete $label?" else "Keep $label") },
+        text = {
+            when (block) {
+                TakeDeletionBlock.LastTake -> Text("Keep at least one take for this passage. To remove the passage, select it and use Cut.")
+                TakeDeletionBlock.ActiveOverlap -> Text("This take is active and overlaps another region. Use a different take before deleting it.")
+                null -> if (active) Text("Another take will become active.")
+            }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+        confirmButton = {
+            if (block == null) TextButton(onClick = onDelete) { Text("Delete", color = RecordingRed) }
+            else TextButton(onClick = onDismiss) { Text("OK") }
+        },
+        dismissButton = { if (block == null) TextButton(onClick = onDismiss) { Text("Cancel") } })
 }

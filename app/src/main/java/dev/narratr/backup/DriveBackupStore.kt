@@ -12,6 +12,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -34,6 +36,8 @@ import java.time.Instant
 @Serializable
 internal data class DriveFolder(val id: String, val name: String, val account: String, val email: String?)
 
+internal const val DEFAULT_DRIVE_FOLDER_NAME = "Narratr Backups"
+
 internal data class DriveBackupEntry(val id: String, val name: String, val modifiedAt: Instant, val projectId: String)
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -54,7 +58,20 @@ internal class DriveBackupStore(
     }
 
     suspend fun choose(
-        id: String,
+        id: String?,
+        token: String,
+        accountName: String?,
+        reconnect: DriveFolder? = null,
+        expectedAccount: String? = null,
+        accountWasUnpinned: Boolean = false,
+    ): DriveFolder {
+        val folder = inspectFolder(id, token, accountName, reconnect, expectedAccount, accountWasUnpinned)
+        saveSelection(folder)
+        return folder
+    }
+
+    suspend fun inspectFolder(
+        id: String?,
         token: String,
         accountName: String?,
         reconnect: DriveFolder? = null,
@@ -79,15 +96,20 @@ internal class DriveBackupStore(
             verifyFolder(reconnect)
             check(id == reconnect.id)
         }
-        val selected = drive.metadata(id)
+        val selected = if (id != null) drive.metadata(id) else defaultFolderLock.withLock {
+            drive.files("root", defaultFolderMarker).firstOrNull { it.mimeType == DRIVE_FOLDER_MIME && it.canAddChildren }
+                ?: drive.createFolder(DEFAULT_DRIVE_FOLDER_NAME, defaultFolderMarker)
+        }
         if (selected?.mimeType != DRIVE_FOLDER_MIME || selected.trashed || !selected.canAddChildren) {
             throw DriveBackupDataException("Choose a Drive folder you can add files to.")
         }
-        val folder = DriveFolder(selected.id, selected.name, account.id, name)
+        DriveFolder(selected.id, selected.name, account.id, name)
+    }
+
+    suspend fun saveSelection(folder: DriveFolder) = withContext(Dispatchers.IO) {
         if (!preferences.edit().putString("folder", json.encodeToString(folder)).commit()) {
             throw IOException("Could not save the selected Drive folder.")
         }
-        folder
     }
 
     suspend fun list(folder: DriveFolder): List<DriveBackupEntry> = withContext(Dispatchers.IO) {
@@ -460,6 +482,8 @@ internal class DriveBackupStore(
         const val CHECKSUM = "sha256"
         const val SNAPSHOT = "snapshot-v1"
         const val AUDIO = "audio-v1"
+        val defaultFolderLock = Mutex()
+        val defaultFolderMarker = KIND to "backup-folder-v1"
         val SHA256 = Regex("[0-9a-f]{64}")
         val json = Json { ignoreUnknownKeys = true }
 

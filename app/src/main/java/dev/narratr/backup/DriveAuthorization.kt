@@ -13,17 +13,33 @@ import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.net.URI
+import java.net.URISyntaxException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal const val DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 private const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+private val driveFolderPath = Regex("/drive/(?:u/[0-9]+/)?folders/([A-Za-z0-9_-]+)/?")
+
+internal fun driveFolderIdFromLink(link: String): String? {
+    val uri = try {
+        URI(link.trim())
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    if (!"https".equals(uri.scheme, ignoreCase = true) || !"drive.google.com".equals(uri.host, ignoreCase = true) ||
+        uri.rawUserInfo != null || uri.port != -1
+    ) return null
+    return driveFolderPath.matchEntire(uri.rawPath.orEmpty())?.groupValues?.get(1)
+}
 
 internal class DriveAuthorization(context: Context) {
     private val client = Identity.getAuthorizationClient(context)
 
-    suspend fun authorize(accountName: String?, pickFolder: Boolean, selectAccount: Boolean = false): AuthorizationResult =
-        client.authorize(driveRequest(accountName, pickFolder, selectAccount)).awaitResult()
+    suspend fun authorize(
+        accountName: String?, pickFolder: Boolean, selectAccount: Boolean = false, folderFilter: String? = null,
+    ): AuthorizationResult = client.authorize(driveRequest(accountName, pickFolder, selectAccount, folderFilter)).awaitResult()
 
     fun fromIntent(intent: Intent?): AuthorizationResult = client.getAuthorizationResultFromIntent(intent)
 
@@ -63,16 +79,17 @@ internal sealed interface DriveAccountRoute {
     data object Choose : DriveAccountRoute
 }
 
-internal fun driveAccountRoute(saved: String?, visible: List<String>, switch: Boolean): DriveAccountRoute =
+internal fun driveAccountRoute(saved: String?, visible: List<String>): DriveAccountRoute =
     when {
-        switch -> DriveAccountRoute.Choose
         saved != null -> DriveAccountRoute.Authorize(saved)
         visible.size > 1 -> DriveAccountRoute.Choose
         // When Android hides device accounts, let Play services resolve its default during consent.
         else -> DriveAccountRoute.Authorize(visible.singleOrNull())
     }
 
-internal fun driveRequest(accountName: String?, pickFolder: Boolean, selectAccount: Boolean = false): AuthorizationRequest {
+internal fun driveRequest(
+    accountName: String?, pickFolder: Boolean, selectAccount: Boolean = false, folderFilter: String? = null,
+): AuthorizationRequest {
     return AuthorizationRequest.builder()
         .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
         .setOptOutIncludingGrantedScopes(true)
@@ -84,6 +101,9 @@ internal fun driveRequest(accountName: String?, pickFolder: Boolean, selectAccou
                 addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
                 addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_ALLOW_FOLDER_SELECTION, "true")
                 addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_MIMETYPES, DRIVE_FOLDER_MIME)
+                if (folderFilter != null) {
+                    addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_FILE_IDS, folderFilter)
+                }
             } else if (selectAccount) {
                 setPrompt(accountPrompt)
             }

@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -23,6 +22,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import dev.narratr.MainActivity
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
@@ -38,9 +38,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
@@ -58,68 +58,47 @@ class RecordingService : Service() {
     private val controlUpdates = Channel<CaptureState>(Channel.CONFLATED)
     private var captureJob: Job? = null
     private var commands: Channel<Signal>? = null
-    private var overlay: RecordingOverlay? = null
     private var projectTitle = "Narratr"
     private var lastNotificationStatus: Pair<CapturePhase, Long>? = null
+    private var foreground = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         scope.launch(Dispatchers.Main.immediate) {
-            combine(controlUpdates.receiveAsFlow(), visibleEditor, floatingTake) { capture, editor, floating ->
-                Triple(capture, editor, floating)
-            }.collect { (capture, editor, floating) -> renderControls(capture, editor, floating) }
+            controlUpdates.receiveAsFlow().collect(::renderNotification)
+        }
+        scope.launch(Dispatchers.Main.immediate) { overlayRequests.collect(::handleOverlayRequest) }
+        scope.launch(Dispatchers.Main.immediate) {
+            RecordingOverlayController.project.collect { project ->
+                if (preparedOverlay.value != null && preparedOverlay.value != project?.id) {
+                    preparedOverlay.value = null
+                    if (project == null && !state.value.isActive) stopRecordingService()
+                }
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_ARM -> {
+                prepareOverlay(intent.getStringExtra(EXTRA_PROJECT))
+                return START_NOT_STICKY
+            }
+            ACTION_DISARM -> {
+                RecordingOverlayController.arm(null)
+                if (!state.value.isActive) stopRecordingService()
+                return START_NOT_STICKY
+            }
+        }
         val active = state.value
         if (intent?.getStringExtra(EXTRA_TAKE) != active.takeId || !active.isActive) {
-            if (captureJob == null) stopSelf()
+            if (captureJob == null && preparedOverlay.value == null) stopRecordingService()
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_START) {
-            if (captureJob != null) return START_NOT_STICKY
-            try {
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    throw SecurityException("Microphone permission is needed to record.")
-                }
-                createChannel()
-                val status = notification(active)
-                if (Build.VERSION.SDK_INT >= 30) {
-                    startForeground(NOTIFICATION_ID, status, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                } else {
-                    startForeground(NOTIFICATION_ID, status)
-                }
-                notificationManager.cancel(INTERRUPTED_NOTIFICATION_ID)
-            } catch (failure: RuntimeException) {
-                mutableState.value = active.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure))
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            val incoming = Channel<Signal>(Channel.UNLIMITED)
-            commands = incoming
-            overlay = RecordingOverlay(this) { command ->
-                if (command == CaptureCommand.Finish || command == CaptureCommand.Cancel && active.mode == CaptureMode.Retake) {
-                    // Launch while the user's overlay window is still visible.
-                    try {
-                        startActivity(MainActivity.projectIntent(this, active.projectId))
-                    } catch (failure: RuntimeException) {
-                        Log.w(TAG, "Could not reopen the recording project", failure)
-                    }
-                }
-                incoming.trySend(Signal.Control(command))
-            }
-            captureJob = scope.launch { capture(active, incoming) }.also { job ->
-                job.invokeOnCompletion { failure ->
-                    if (failure != null) mutableState.update { current ->
-                        if (current.takeId == active.takeId && current.isActive) {
-                            current.copy(phase = CapturePhase.Interrupted, message = "Recording stopped unexpectedly.")
-                        } else current
-                    }
-                }
-            }
+            beginCapture(active)
         } else if (intent != null) {
             val command = CaptureCommand.entries.firstOrNull { it.name == intent.action }
             if (command != null) commands?.trySend(Signal.Control(command))
@@ -127,17 +106,103 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun beginCapture(active: CaptureState) {
+        if (captureJob != null) return
+        try {
+            requireMicrophonePermission()
+            putInForeground(notification(active))
+            notificationManager.cancel(INTERRUPTED_NOTIFICATION_ID)
+            lastNotificationStatus = null
+        } catch (failure: RuntimeException) {
+            mutableState.value = active.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure))
+            RecordingOverlayController.arm(null)
+            stopRecordingService()
+            return
+        }
+        val incoming = Channel<Signal>(Channel.UNLIMITED)
+        commands = incoming
+        captureJob = scope.launch { capture(active, incoming) }.also { job ->
+            job.invokeOnCompletion { failure ->
+                if (failure != null) mutableState.update { current ->
+                    if (current.takeId == active.takeId && current.isActive) {
+                        current.copy(phase = CapturePhase.Interrupted, message = "Recording stopped unexpectedly.")
+                    } else current
+                }
+            }
+        }
+    }
+
+    private fun handleOverlayRequest(request: OverlayRequest) {
+        when (request) {
+            is OverlayRequest.Start -> {
+                val id = request.projectId
+                val target = RecordingOverlayController.project.value?.takeIf { it.id == id } ?: return
+                if (!foreground || preparedOverlay.value != id) return
+                val mode = if (target.selection == null) CaptureMode.Append else CaptureMode.Retake
+                val next = CaptureState(id, UUID.randomUUID().toString(), mode, CapturePhase.Starting,
+                    overlayRetakeRange = target.selection)
+                if (claimCapture(next, showOverlay = true)) beginCapture(next)
+            }
+            is OverlayRequest.Control -> {
+                val active = state.value
+                if (active.takeId == request.takeId && active.isActive) commands?.trySend(Signal.Control(request.command))
+            }
+        }
+    }
+
     override fun onDestroy() {
-        overlay?.close()
+        preparedOverlay.value = null
         commands?.close()
         controlUpdates.close()
         scope.cancel()
         super.onDestroy()
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        runCatching { overlay?.reposition() }
+    private fun prepareOverlay(projectId: String?) {
+        val project = RecordingOverlayController.project.value
+        if (project == null || project.id != projectId) {
+            if (project == null && !state.value.isActive) stopRecordingService()
+            return
+        }
+        try {
+            requireMicrophonePermission()
+            val capture = state.value
+            if (!foreground || !capture.isActive) {
+                putInForeground(if (capture.isActive) notification(capture) else readyNotification(project))
+            }
+            preparedOverlay.value = project.id
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Could not prepare recording from the overlay", failure)
+            RecordingOverlayController.arm(null)
+            Toast.makeText(this, startError(failure), Toast.LENGTH_LONG).show()
+            if (!state.value.isActive) stopRecordingService()
+        }
+    }
+
+    private fun requireMicrophonePermission() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Microphone permission is needed to record.")
+        }
+    }
+
+    private fun putInForeground(status: Notification) {
+        if (foreground) {
+            postNotification(NOTIFICATION_ID, status)
+            return
+        }
+        createChannel()
+        if (Build.VERSION.SDK_INT >= 30) {
+            startForeground(NOTIFICATION_ID, status, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIFICATION_ID, status)
+        }
+        foreground = true
+    }
+
+    private fun stopRecordingService() {
+        if (foreground) stopForeground(STOP_FOREGROUND_REMOVE)
+        foreground = false
+        stopSelf()
     }
 
     private suspend fun capture(initial: CaptureState, incoming: Channel<Signal>) {
@@ -163,6 +228,8 @@ class RecordingService : Service() {
                 recoverPending(applicationContext, repository, initial.takeId)
                 val project = repository.getProject(requireNotNull(initial.projectId))
                     ?: throw IOException("Project was removed.")
+                val takeId = requireNotNull(initial.takeId)
+                initial.overlayRetakeRange?.let { repository.prepareRetake(project.id, takeId, it.start, it.end, it.regionId) }
                 projectTitle = project.title
                 val mode = requireNotNull(initial.mode)
                 if (mode == CaptureMode.Append) current = initial.copy(startFrame = project.durationFrames)
@@ -173,7 +240,7 @@ class RecordingService : Service() {
                 }
                 val pending = CaptureJournal.create(filesDir, current, project.timeline.sections.size + 1)
                 journal = pending
-                val claimed = repository.beginTake(project.id, requireNotNull(initial.takeId), mode.takeKind, initial.roomToneTakeId)
+                val claimed = repository.beginTake(project.id, takeId, mode.takeKind, initial.roomToneTakeId)
                 if (mode == CaptureMode.Append) current = current.copy(startFrame = claimed.durationFrames)
                 pending.updateBoundary(current.startFrame, claimed.timeline.sections.size + 1)
             }
@@ -290,8 +357,6 @@ class RecordingService : Service() {
     }
 
     private suspend fun complete(result: CaptureState, notify: Boolean = false) = withContext(Dispatchers.Main.immediate) {
-        overlay?.close()
-        stopForeground(STOP_FOREGROUND_REMOVE)
         if (notify && (result.phase == CapturePhase.Interrupted || result.phase == CapturePhase.Failed)) {
             runCatching { showInterruption(result) }
         }
@@ -299,7 +364,9 @@ class RecordingService : Service() {
         commands?.close()
         commands = null
         mutableState.value = result
-        stopSelf()
+        val project = RecordingOverlayController.project.value?.takeIf { it.id == preparedOverlay.value }
+        if (project == null) stopRecordingService()
+        else runCatching { postNotification(NOTIFICATION_ID, readyNotification(project)) }
     }
 
     private fun openMicrophone(incoming: Channel<Signal>): Microphone {
@@ -356,12 +423,9 @@ class RecordingService : Service() {
         }
     }
 
-    private fun renderControls(capture: CaptureState, visibleProject: String?, floating: String?) {
+    private fun renderNotification(capture: CaptureState) {
         val active = state.value
         if (!active.isActive || capture.takeId != active.takeId) return
-        if (visibleProject != capture.projectId && floating == capture.takeId) {
-            runCatching { overlay?.update(capture) }
-        } else overlay?.close()
         val status = capture.phase to capture.capturedFrames / SAMPLE_RATE
         if (lastNotificationStatus != status) {
             lastNotificationStatus = status
@@ -412,17 +476,7 @@ class RecordingService : Service() {
             else -> if (timedSample) "Sampling room sound · ${elapsed(capture.capturedFrames)} / ${elapsed(BACKGROUND_SAMPLE_FRAMES)}"
                 else "Recording · ${elapsed(capture.capturedFrames)}"
         }
-        val notification = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle(projectTitle)
-            .setContentText(status)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-        if (Build.VERSION.SDK_INT >= 31) notification.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-        notification.setContentIntent(openAppIntent(capture.projectId))
+        val notification = foregroundNotification(projectTitle, status, capture.projectId)
         if (timedSample && capture.phase in setOf(CapturePhase.Starting, CapturePhase.Recording, CapturePhase.Paused)) {
             if (capture.phase == CapturePhase.Paused) {
                 notification.addAction(notificationAction(capture, CaptureCommand.PauseResume, "Resume sample", android.R.drawable.ic_media_play))
@@ -446,6 +500,32 @@ class RecordingService : Service() {
         }
         return notification.build()
     }
+
+    private fun readyNotification(project: OverlayProject): Notification {
+        val disable = Intent(this, RecordingService::class.java).setAction(ACTION_DISARM)
+        val pending = PendingIntent.getService(this, 0, disable, PendingIntent.FLAG_IMMUTABLE)
+        return foregroundNotification(project.title, "Ready to record", project.id)
+            .addAction(Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "Turn off floating controls", pending,
+            ).build())
+            .build()
+    }
+
+    private fun foregroundNotification(title: String, status: String, projectId: String?) =
+        Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle(title)
+            .setContentText(status)
+            .setContentIntent(openAppIntent(projectId))
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
 
     private fun notificationAction(capture: CaptureState, command: CaptureCommand, label: String, icon: Int): Notification.Action {
         val intent = commandIntent(this, requireNotNull(capture.takeId), command)
@@ -471,6 +551,11 @@ class RecordingService : Service() {
         data class Silenced(val record: AudioRecord) : Signal
     }
 
+    private sealed interface OverlayRequest {
+        data class Start(val projectId: String) : OverlayRequest
+        data class Control(val command: CaptureCommand, val takeId: String) : OverlayRequest
+    }
+
     companion object {
         internal const val BACKGROUND_SAMPLE_FRAMES = 3L * SAMPLE_RATE
         private const val TAG = "NarratrRecording"
@@ -478,13 +563,19 @@ class RecordingService : Service() {
         private const val NOTIFICATION_ID = 2001
         private const val INTERRUPTED_NOTIFICATION_ID = 2002
         private const val EXTRA_TAKE = "take_id"
+        private const val EXTRA_PROJECT = "project_id"
         private const val ACTION_START = "dev.narratr.recording.START"
+        private const val ACTION_ARM = "dev.narratr.recording.ARM_OVERLAY"
+        private const val ACTION_DISARM = "dev.narratr.recording.DISARM_OVERLAY"
         private const val MICROPHONE_STALL_MS = 3_000L
         private val DIRECT_EXECUTOR = Executor(Runnable::run)
         private val mutableState = MutableStateFlow(CaptureState())
         private val floatingTake = MutableStateFlow<String?>(null)
+        internal val overlayTake = floatingTake.asStateFlow()
+        private val preparedOverlay = MutableStateFlow<String?>(null)
+        internal val readyOverlay = preparedOverlay.asStateFlow()
+        private val overlayRequests = MutableSharedFlow<OverlayRequest>(extraBufferCapacity = 4)
         private val storageLock = Mutex()
-        internal val visibleEditor = MutableStateFlow<String?>(null)
         val state: StateFlow<CaptureState> = mutableState.asStateFlow()
 
         /** Start from a visible activity after the user has granted microphone access. */
@@ -494,16 +585,40 @@ class RecordingService : Service() {
             showOverlay: Boolean = false,
         ) {
             val next = CaptureState(projectId, takeId, mode, CapturePhase.Starting, roomToneTakeId = roomToneTakeId)
-            val previous = mutableState.getAndUpdate { if (it.isActive) it else next }
-            if (previous.isActive) return
-            floatingTake.value = takeId.takeIf { showOverlay }
+            if (!claimCapture(next, showOverlay)) return
             try {
                 context.startForegroundService(Intent(context, RecordingService::class.java)
-                    .setAction(ACTION_START)
-                    .putExtra(EXTRA_TAKE, next.takeId))
+                    .setAction(ACTION_START).putExtra(EXTRA_TAKE, next.takeId))
             } catch (failure: RuntimeException) {
                 mutableState.compareAndSet(next, next.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure)))
             }
+        }
+
+        internal fun armOverlay(context: Context, project: OverlayProject) {
+            RecordingOverlayController.arm(project)
+            try {
+                // The studio stays visible until prepareOverlay has promoted the service.
+                context.startService(Intent(context, RecordingService::class.java)
+                    .setAction(ACTION_ARM).putExtra(EXTRA_PROJECT, project.id))
+            } catch (failure: RuntimeException) {
+                RecordingOverlayController.arm(null)
+                Toast.makeText(context, startError(failure), Toast.LENGTH_LONG).show()
+            }
+        }
+
+        internal fun startFromOverlay(projectId: String) {
+            overlayRequests.tryEmit(OverlayRequest.Start(projectId))
+        }
+
+        internal fun controlFromOverlay(command: CaptureCommand, takeId: String) {
+            overlayRequests.tryEmit(OverlayRequest.Control(command, takeId))
+        }
+
+        private fun claimCapture(next: CaptureState, showOverlay: Boolean): Boolean {
+            val previous = mutableState.getAndUpdate { if (it.isActive) it else next }
+            if (previous.isActive) return false
+            floatingTake.value = next.takeId.takeIf { showOverlay }
+            return true
         }
 
         internal fun enableOverlay(takeId: String) {

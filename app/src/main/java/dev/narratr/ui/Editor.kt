@@ -1,8 +1,12 @@
 package dev.narratr.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,7 +33,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -38,7 +41,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -85,21 +87,29 @@ import dev.narratr.data.markersForSelections
 import dev.narratr.R
 import dev.narratr.data.AudioEffect
 import dev.narratr.data.EffectScope
-import dev.narratr.data.CUT_TAKE_VERSION
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.RetakeSelection
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.data.SourcePosition
+import dev.narratr.data.TakeRegion
 import dev.narratr.data.TimelineLayout
+import dev.narratr.data.crossingTakeRegions
 import dev.narratr.data.intervals
 import dev.narratr.data.effectRack
 import dev.narratr.data.passage
+import dev.narratr.data.resolveRetakeSelection
 import dev.narratr.data.takeRegions
 import dev.narratr.recording.CaptureCommand
 import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
+import dev.narratr.recording.CaptureRange
 import dev.narratr.recording.CaptureState
+import dev.narratr.recording.OverlayProject
+import dev.narratr.recording.RecordingOverlayController
 import dev.narratr.recording.RecordingService
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
 import java.util.UUID
@@ -107,6 +117,8 @@ import java.util.UUID
 private enum class Tool { GoTo, Overlay }
 
 private enum class EditorPage { Studio, Export }
+private data class PassageChoiceRequest(val conflict: RetakeSelection.Conflict, val forOverlay: Boolean)
+private data class TakeSwitch(val regionId: String, val versionId: String, val overlaps: List<TakeRegion>)
 
 internal enum class ScopeTab { Book, Section, Selection }
 
@@ -125,10 +137,6 @@ internal fun Editor(
     onExport: (ProjectSnapshot, Boolean) -> Unit,
 ) {
     val id = book.id
-    LifecycleResumeEffect(id) {
-        RecordingService.visibleEditor.value = id
-        onPauseOrDispose { RecordingService.visibleEditor.compareAndSet(id, null) }
-    }
     val live = capture.takeIf { it.projectId == id && it.isActive }
     val separateTake = live != null && live.mode != CaptureMode.Append
     val emptyTimeline = remember(id, book.title) { ProjectSnapshot(id, book.title) }
@@ -147,7 +155,7 @@ internal fun Editor(
     var newestVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var recordedVersion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val regions = remember(book.takeGroups, book.timeline.spans, book.timeline.takePlacements,
-        book.timeline.deletedRetakes, book.timeline.deletedCutGroups) {
+        book.timeline.deletedRetakes, book.timeline.deletedCutGroups, book.timeline.deletedTakeVersions) {
         book.takeRegions()
     }
     val markers = remember(regions) { takeMarkers(regions) }
@@ -157,6 +165,9 @@ internal fun Editor(
     val bookDuration = remember(book.timeline.spans) { book.durationFrames }
     var tab by rememberSaveable(id) { mutableStateOf(ScopeTab.Book) }
     var selectedPassage by rememberSaveable(id, stateSaver = PassageSaver) { mutableStateOf(null) }
+    var selectedRetakeRegion by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    var crossingSelection by remember(id) { mutableStateOf<PassageChoiceRequest?>(null) }
+    var crossingSwitch by remember(id) { mutableStateOf<TakeSwitch?>(null) }
     var draftRange by remember(id) { mutableStateOf<Selection?>(null) }
     var zoom by rememberSaveable { mutableLongStateOf(DEFAULT_WINDOW) }
     var recordingZoom by rememberSaveable(id, live?.takeId) { mutableLongStateOf(DEFAULT_WINDOW) }
@@ -217,10 +228,12 @@ internal fun Editor(
     } else effectsRange
     fun clearSelection() {
         draftRange = null
+        selectedRetakeRegion = null
         if (selectedPassage !in markerNumbers) selectedPassage = null
         if (tab == ScopeTab.Selection) tab = ScopeTab.Book
     }
     fun chooseRange(range: Selection) {
+        selectedRetakeRegion = null
         val scope = runCatching { layout.passage(range.start, range.end) }.getOrNull() ?: return
         tab = ScopeTab.Selection
         draftRange = null
@@ -230,14 +243,65 @@ internal fun Editor(
     var preparing by rememberSaveable(stateSaver = CaptureRequestSaver) { mutableStateOf(null) }
     var retakeStart by rememberSaveable(id) { mutableLongStateOf(0L) }
     var retakeEnd by rememberSaveable(id) { mutableLongStateOf(0L) }
-    var retakeRegionId by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    var retakeRegion by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var registeringTake by remember { mutableStateOf(false) }
     var sampleId by rememberSaveable { mutableStateOf<String?>(null) }
-    var overlayEnabled by rememberSaveable(id) { mutableStateOf(false) }
+    val overlayProject by RecordingOverlayController.project.collectAsStateWithLifecycle()
+    val overlayEnabled = overlayProject?.id == id
+    var enteringOverlay by rememberSaveable(id) { mutableStateOf(false) }
     var useOverlay by rememberSaveable { mutableStateOf(false) }
-    var overlayTake by rememberSaveable { mutableStateOf<String?>(null) }
-    val activity = LocalActivity.current
     val context = LocalContext.current
+    val activity = LocalActivity.current
+    fun recordingSelection(range: Selection, forOverlay: Boolean = false): RetakeSelection.Ready? {
+        val target = runCatching { book.resolveRetakeSelection(range.start, range.end, selectedRetakeRegion) }
+            .getOrElse { failure ->
+                model.report(failure.message)
+                return null
+            }
+        return when (target) {
+            is RetakeSelection.Ready -> target
+            is RetakeSelection.Conflict -> {
+                model.stopPlayback()
+                crossingSelection = PassageChoiceRequest(target, forOverlay)
+                null
+            }
+        }
+    }
+    fun armOverlay() {
+        val selection = selectedRange?.let { recordingSelection(it, forOverlay = true) ?: return }
+        enteringOverlay = true
+        RecordingService.armOverlay(context, OverlayProject(id, book.title,
+            selection?.let { CaptureRange(it.range.start, it.range.end, it.regionId) }))
+    }
+    val overlayMicrophone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) armOverlay()
+        else model.report("Allow microphone access to start recording from the overlay.")
+    }
+
+    fun leaveForOverlay() {
+        if (activity?.moveTaskToBack(true) != true) model.report("Switch to your reader to show the recording overlay.")
+    }
+
+    fun prepareOverlay() {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            armOverlay()
+        } else if (selectedRange == null || recordingSelection(selectedRange, forOverlay = true) != null) {
+            overlayMicrophone.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+    LaunchedEffect(enteringOverlay) {
+        if (enteringOverlay) {
+            val ready = combine(RecordingOverlayController.project, RecordingService.readyOverlay) { project, prepared ->
+                when {
+                    project?.id != id -> false
+                    prepared == id -> true
+                    else -> null
+                }
+            }.filterNotNull().first()
+            enteringOverlay = false
+            if (ready) leaveForOverlay()
+        }
+    }
 
     fun launchTake(mode: CaptureMode, sample: String?) {
         val takeId = UUID.randomUUID().toString()
@@ -245,18 +309,15 @@ internal fun Editor(
         useOverlay = false
         preparing = null
         sampleId = null
-        fun start() {
-            if (showOverlay) overlayTake = takeId
-            startRecording(mode, sample, takeId, showOverlay)
-        }
+        fun start() = startRecording(mode, sample, takeId, showOverlay)
         if (mode == CaptureMode.Retake) {
             val start = retakeStart
             val end = retakeEnd
-            val regionId = retakeRegionId
+            val region = retakeRegion
             registeringTake = true
             model.action {
                 try {
-                    model.repository.prepareRetake(id, takeId, start, end, regionId)
+                    model.repository.prepareRetake(id, takeId, start, end, region)
                     recordedVersion = takeId
                     start()
                 } finally {
@@ -267,7 +328,7 @@ internal fun Editor(
     }
     fun requestTake(mode: CaptureMode) {
         if (overlayEnabled && !Settings.canDrawOverlays(context)) {
-            overlayEnabled = false
+            RecordingOverlayController.arm(null)
             tool = Tool.Overlay
             return
         }
@@ -278,11 +339,12 @@ internal fun Editor(
             preparing = mode
         } else launchTake(mode, null)
     }
-    fun recordVersion(range: Selection, regionId: String? = null) {
-        retakeRegionId = regionId
+    fun recordVersion(range: Selection) {
+        val target = recordingSelection(range) ?: return
         model.stopPlayback()
-        retakeStart = range.start
-        retakeEnd = range.end
+        retakeStart = target.range.start
+        retakeEnd = target.range.end
+        retakeRegion = target.regionId
         requestTake(CaptureMode.Retake)
     }
     fun record() {
@@ -290,24 +352,24 @@ internal fun Editor(
         page = EditorPage.Studio
         requestTake(CaptureMode.Append)
     }
-    fun toggleOverlay() {
+    fun showOverlay() {
         when {
-            live != null -> tool = Tool.Overlay
-            overlayEnabled -> overlayEnabled = false
-            Settings.canDrawOverlays(context) -> overlayEnabled = true
-            else -> tool = Tool.Overlay
+            !Settings.canDrawOverlays(context) -> {
+                if (live != null || selectedRange == null || recordingSelection(selectedRange, forOverlay = true) != null) {
+                    tool = Tool.Overlay
+                }
+            }
+            live?.takeId != null -> {
+                RecordingService.enableOverlay(live.takeId)
+                leaveForOverlay()
+            }
+            else -> prepareOverlay()
         }
     }
     fun discardSample() {
         val draft = book.takes.firstOrNull { it.id == sampleId && it.finished }
         if (draft != null) model.action { RecordingService.discardDraft(context, id, draft.id) }
         sampleId = null
-    }
-    LaunchedEffect(overlayTake, activity) {
-        val takeId = overlayTake ?: return@LaunchedEffect
-        RecordingService.state.first { it.takeId == takeId && it.phase == CapturePhase.Recording }
-        overlayTake = null
-        if (activity?.moveTaskToBack(true) != true) model.report("Switch to your reader to show the recording overlay.")
     }
     fun scrub(frame: Long) {
         if (playing != null) model.stopPlayback(savePosition = false)
@@ -326,7 +388,13 @@ internal fun Editor(
         seek(range.start, reveal = reveal)
         tab = ScopeTab.Selection
         draftRange = null
+        selectedRetakeRegion = null
         selectedPassage = scope
+    }
+    LaunchedEffect(capture.takeId, capture.overlayRetakeRange) {
+        if (capture.projectId == id && capture.overlayRetakeRange != null && capture.takeId != null) {
+            recordedVersion = capture.takeId
+        }
     }
     LaunchedEffect(regions, recordedVersion, live?.takeId) {
         val recorded = recordedVersion ?: return@LaunchedEffect
@@ -398,15 +466,11 @@ internal fun Editor(
 
     fun cutSelectedAudio(range: Selection) {
         clearSelection()
-        val previousCuts = regions.filter { it.activeId == CUT_TAKE_VERSION }.mapTo(mutableSetOf()) { it.id }
-        updateEffect {
-            val edited = model.repository.removeRange(id, range.start, range.end)
-            val cut = edited.takeRegions().firstOrNull { it.activeId == CUT_TAKE_VERSION && it.id !in previousCuts }
-            if (cut == null) edited else {
-                newestVersion = CUT_TAKE_VERSION
-                editingScroll.requestScrollToItem(0)
-                model.repository.setListeningPosition(id, cut.start)
-            }
+        updateEffect(onEdited = { edited ->
+            remapView(edited)
+            seek(layout.snapToSourceFrame(range.start), true)
+        }) {
+            model.repository.removeRange(id, range.start, range.end)
         }
     }
 
@@ -422,23 +486,30 @@ internal fun Editor(
         }
     }
 
-    fun toggleLeadIn(regionId: String?, takeStart: Long) {
-        val preview = TakePreview.LeadIn(regionId)
-        if (model.listening.value?.takeIf { it.projectId == id }?.takePreview == preview) model.stopPlayback()
-        else {
-            cursor = position
-            val from = (takeStart - 3L * SAMPLE_RATE).coerceAtLeast(0)
-            model.play(book, from, takeStart, cleaned = true, preview = true, takePreview = preview)
-        }
+    fun switchTake(regionId: String, versionId: String, confirmedOverlaps: List<TakeRegion>) {
+        val previous = regions.firstOrNull { it.id == regionId }
+        updateEffect(onEdited = { edited ->
+            remapView(edited)
+            val next = TimelineLayout(edited.timeline.spans)
+            val replacement = edited.takeRegions().firstOrNull { it.id == regionId }
+            val mapped = if (previous != null && replacement != null &&
+                (position in previous.start until previous.end || position == previous.start)
+            ) {
+                val sameAudio = layout.anchorAt(position)?.let(next::frameOf)?.takeIf { it in replacement.start until replacement.end }
+                val offset = (position - previous.start).coerceAtMost((replacement.end - replacement.start - 1L).coerceAtLeast(0L))
+                sameAudio ?: replacement.start + offset
+            } else {
+                next.mapFrame(layout, position)
+            }
+            cursor = mapped
+            model.remember(id, mapped)
+        }) { model.repository.selectTake(id, regionId, versionId, confirmedOverlaps) }
     }
 
     fun useTake(regionId: String, versionId: String) {
-        updateEffect(onEdited = { edited ->
-            edited.takeRegions().firstOrNull { it.id == regionId }?.let {
-                clearSelection()
-                seek(it.start, true)
-            }
-        }) { model.repository.selectTake(id, regionId, versionId) }
+        val overlaps = book.crossingTakeRegions(regionId)
+        if (overlaps.isEmpty()) switchTake(regionId, versionId, overlaps)
+        else crossingSwitch = TakeSwitch(regionId, versionId, overlaps)
     }
 
     val currentSection = sections.lastOrNull { it.frame <= position }
@@ -545,8 +616,7 @@ internal fun Editor(
                         }
                         RecorderTransport(live, inspecting,
                             hasAudio = total > 0, selection = selectedRange, playing = playing != null,
-                            overlayEnabled = overlayEnabled,
-                            canEdit = canEdit && !registeringTake,
+                            canEdit = canEdit && !registeringTake && !enteringOverlay,
                             canPlay = !capture.isActive && !editingEffect && effectsRange.length > 0,
                             playLabel = when {
                                 selectedRange != null -> "Play selection"
@@ -556,7 +626,7 @@ internal fun Editor(
                             onPlay = ::playPause,
                             onRecord = { if (selectedRange == null) record() else recordVersion(selectedRange) },
                             onCutSelection = { selectedRange?.let(::cutSelectedAudio) },
-                            onOverlay = ::toggleOverlay,
+                            onOverlay = ::showOverlay,
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(clock(position, true).dropLast(2), Modifier.clickable(enabled = total > 0, onClickLabel = "Go to time") { tool = Tool.GoTo }
@@ -587,6 +657,7 @@ internal fun Editor(
                                 cursor = range.start
                                 tab = ScopeTab.Selection
                                 selectedPassage = null
+                                selectedRetakeRegion = null
                                 draftRange = range
                             }, onSelectionFinished = ::chooseRange,
                             onSavedSelection = { number ->
@@ -599,8 +670,7 @@ internal fun Editor(
                         if (live == null) {
                             TakesPanel(book, takesAtPlayhead, originalTakeRange, newestVersion, selectedRange,
                                 cache, model, canEdit && !registeringTake,
-                                onUse = ::useTake, onLeadIn = ::toggleLeadIn,
-                                onRecord = ::recordVersion,
+                                onUse = ::useTake,
                                 onAttach = { recordedVersion = it },
                                 onDelete = { versionId, regionId ->
                                     updateEffect { model.repository.deleteRetake(id, versionId, regionId) }
@@ -670,8 +740,27 @@ internal fun Editor(
             seek(it, true)
             closeTool()
         }
-        Tool.Overlay -> OverlayDialog(live != null, { overlayEnabled = true }, ::closeTool, model::report)
+        Tool.Overlay -> OverlayDialog(live != null, ::prepareOverlay, ::closeTool, model::report)
         null -> Unit
+    }
+
+    crossingSelection?.let { request ->
+        CrossingSelectionDialog(request.conflict, book.takeGroups, request.forOverlay, onDismiss = { crossingSelection = null }) { range, regionId ->
+            crossingSelection = null
+            seek(range.start, reveal = true)
+            if (range.length == 0L) {
+                tab = ScopeTab.Selection
+                selectedPassage = null
+                draftRange = range
+            } else chooseRange(range)
+            selectedRetakeRegion = regionId
+        }
+    }
+    crossingSwitch?.let { switch ->
+        OverlappingTakeDialog(switch.overlaps, onDismiss = { crossingSwitch = null }) {
+            crossingSwitch = null
+            switchTake(switch.regionId, switch.versionId, switch.overlaps)
+        }
     }
 
     scopeToDelete?.let { scope ->
@@ -682,6 +771,7 @@ internal fun Editor(
             scopeToDelete = null
             if (section == null && selectedPassage == scope) {
                 selectedPassage = null
+                selectedRetakeRegion = null
                 draftRange = null
             }
             updateEffect {
@@ -744,7 +834,7 @@ private fun TimelineLayout.selectionFor(scope: EffectScope): Selection? {
     return if (parts.isEmpty()) null else Selection(parts.first().start, parts.last().end)
 }
 
-private fun Selection.timeLabel() = "${clock(start, true)}–${clock(end, true)}"
+internal fun Selection.timeLabel() = if (start == end) clock(start, true) else "${clock(start, true)}–${clock(end, true)}"
 
 @Composable
 private fun ScopeList(label: String, count: Int, currentIndex: Int, row: @Composable (Int) -> Unit) {
@@ -801,7 +891,6 @@ private fun RecorderTransport(
     hasAudio: Boolean,
     selection: Selection?,
     playing: Boolean,
-    overlayEnabled: Boolean,
     canEdit: Boolean,
     canPlay: Boolean,
     playLabel: String,
@@ -828,11 +917,11 @@ private fun RecorderTransport(
                     }
                 }
                 RecordTransportButton(
-                    if (hasSelection) RecordTarget.Selection else RecordTarget.End, canEdit, onRecord,
+                    hasSelection, canEdit, onRecord,
                     Modifier.clip(CircleShape).background(PanelRaised)
                         .background(if (hasSelection && canEdit) Accent.copy(alpha = .15f) else Color.Transparent),
                 )
-                if (hasSelection) {
+                if (selection != null && selection.length > 0L) {
                     val label = "Cut selected audio"
                     TooltipBox(
                         positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
@@ -845,15 +934,14 @@ private fun RecorderTransport(
             }
             TooltipBox(
                 positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-                tooltip = { PlainTooltip { Text("Floating controls for all recordings") } },
+                tooltip = { PlainTooltip { Text("Show overlay") } },
                 state = rememberTooltipState(),
             ) {
-                FilledTonalIconToggleButton(
-                    checked = overlayEnabled, onCheckedChange = { onOverlay() }, enabled = canEdit,
+                FilledTonalIconButton(
+                    onClick = onOverlay, enabled = canEdit,
                     modifier = Modifier.size(TransportButtonSize),
-                    colors = IconButtonDefaults.filledTonalIconToggleButtonColors(
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = PanelRaised, contentColor = Paper,
-                        checkedContainerColor = Accent, checkedContentColor = Panel,
                     ),
                 ) {
                     Glyph(R.drawable.ic_floating_controls, "Floating recording controls", modifier = Modifier.size(TransportIconSize))
@@ -863,36 +951,24 @@ private fun RecorderTransport(
     } else LiveTransport(live, inspecting, bar, onOverlay)
 }
 
-internal enum class RecordTarget(val label: String) {
-    End("Record at end"),
-    Selection("Record take for selection"),
-    Passage("Record another take"),
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RecordTransportButton(
-    target: RecordTarget,
+private fun RecordTransportButton(
+    forSelection: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val label = if (forSelection) "Record take for selection" else "Record at end"
     TooltipBox(
         positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-        tooltip = { PlainTooltip { Text(target.label) } },
+        tooltip = { PlainTooltip { Text(label) } },
         state = rememberTooltipState(),
     ) {
         Box(modifier.size(TransportButtonSize).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = target.label }, contentAlignment = Alignment.Center) {
+            .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
             val dot = if (enabled) RecordingRed else Paper.copy(alpha = .38f)
-            val ink = if (enabled) Paper else Muted
-            if (target == RecordTarget.Passage) {
-                Box(Modifier.size(28.dp)) {
-                    Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(TransportRecordDotSize)
-                        .background(dot, CircleShape))
-                    Icon(Icons.Default.Add, null, Modifier.align(Alignment.TopEnd).padding(end = 2.dp, top = 3.dp).size(12.dp), tint = ink)
-                }
-            } else SelectionTransportGlyph(target == RecordTarget.Selection, tint = ink) {
+            SelectionTransportGlyph(forSelection, tint = if (enabled) Paper else Muted) {
                 Box(Modifier.size(TransportRecordDotSize).background(dot, CircleShape))
             }
         }

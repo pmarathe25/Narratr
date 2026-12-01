@@ -262,32 +262,40 @@ class ProjectRepository internal constructor(
     suspend fun removeRange(id: String, start: Long, end: Long): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             project.requireIdleRecording()
-            project.cutTake(start, end, newId())
+            project.withEdit(TimelineEditor.remove(project.timeline, start, end))
         }
 
     suspend fun prepareRetake(id: String, takeId: String, start: Long, end: Long, regionId: String? = null): ProjectSnapshot =
-        mutate(id) { it.prepareTake(takeId, start, end, regionId) }
+        mutate(id) { it.prepareRecordingTake(takeId, start, end, regionId) }
 
     suspend fun keepRetake(id: String, start: Long, end: Long, takeId: String, gainDb: Double = 0.0,
                            fadeFrames: Long = DEFAULT_FADE_FRAMES): ProjectSnapshot = mutate(id, backup = true) { project ->
         if (takeId in project.timeline.deletedRetakes) project else project.storeRetake(start, end, takeId, gainDb, fadeFrames)
     }
 
-    suspend fun selectTake(id: String, regionId: String, versionId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
-        project.requireIdleRecording()
-        project.withEdit(project.previewTake(regionId, versionId).book.timeline)
-    }
+    suspend fun selectTake(id: String, regionId: String, versionId: String, confirmedOverlaps: List<TakeRegion> = emptyList()): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            require(project.crossingTakeRegions(regionId) == confirmedOverlaps) { "The overlapping passages changed. Review the switch again." }
+            project.withEdit(project.previewTake(regionId, versionId).book.timeline)
+        }
 
-    suspend fun deleteRetake(id: String, takeId: String, regionId: String? = null): ProjectSnapshot = mutate(id, backup = true) { project ->
-        project.requireIdleRecording()
-        project.removeRetake(takeId, regionId)
-    }
+    suspend fun deleteRetake(id: String, takeId: String, regionId: String? = null): ProjectSnapshot =
+        mutate(id, backup = true) { project ->
+            project.requireIdleRecording()
+            project.removeRetake(takeId, regionId)
+        }
 
     suspend fun setTakeFade(id: String, regionId: String, versionId: String, fadeFrames: Long): ProjectSnapshot =
         mutate(id, backup = true) { project ->
             val updated = project.changeTakeFade(regionId, versionId, fadeFrames)
             project.withEdit(updated.timeline).copy(takeGroups = updated.takeGroups)
         }
+
+    suspend fun setPassageFade(id: String, start: Long, end: Long, fadeFrames: Long): ProjectSnapshot = mutate(id, backup = true) { project ->
+        project.requireIdleRecording()
+        project.withEdit(project.changePassageFade(start, end, fadeFrames).timeline)
+    }
 
     suspend fun applyRetake(
         id: String,
@@ -697,6 +705,12 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
     val groups = snapshot.takeGroups.associateBy { it.id }
     require(groups.size == snapshot.takeGroups.size && snapshot.pendingRetakes.values.all { it in groups }) { "Invalid retake groups" }
     for (group in snapshot.takeGroups) {
+        group.parent?.let { parent ->
+            require(parent.regionId != group.id && groups[parent.regionId]?.versions?.any { it.id == parent.versionId } == true) {
+                "Invalid parent take"
+            }
+        }
+        require(group.colorIndex == null || group.colorIndex >= 0) { "Invalid take region color" }
         require(group.versions.firstOrNull()?.id == ORIGINAL_TAKE_VERSION &&
             group.versions.map { it.id }.distinct().size == group.versions.size) { "Invalid take versions" }
         for (version in group.versions) {
@@ -719,6 +733,9 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
         }
         require(state.deletedCutGroups.all { id -> groups[id]?.versions?.any { it.id == CUT_TAKE_VERSION } == true }) {
             "Invalid deleted cut"
+        }
+        require(state.deletedTakeVersions.all { (id, versions) -> groups[id]?.versions?.map { it.id }?.containsAll(versions) == true }) {
+            "Invalid deleted take version"
         }
         for (span in state.spans) {
             val take = takeById[span.takeId]
