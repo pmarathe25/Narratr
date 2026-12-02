@@ -23,7 +23,9 @@ class SpeechEnhancementTest {
         assertEquals(0f, mix { if (it < ROOM_PROBE_FRAMES) 0.05f * noise[it.toInt()] else 0f }, 0f)
         val inferred = mix { 0.009f * noise[it.toInt()] }
         val calibrated = mix(calibrated = true) { 0.009f * noise[it.toInt()] }
-        assertTrue(inferred in 0.0f..0.45f && inferred > 0f)
-        assertTrue(calibrated in 0.0f..0.30f && calibrated > 0f && calibrated < inferred)
+        assertTrue(inferred > 0f && inferred < 0.80f)
+        assertTrue(calibrated > 0f && calibrated < inferred)
+        assertEquals(0.80f, mix { 0.08f * noise[it.toInt()] }, 1e-6f)
+        assertEquals(0.55f, mix(calibrated = true) { 0.08f * noise[it.toInt()] }, 1e-6f)
     }
 }

@@ -20,6 +20,7 @@ internal fun automaticSpeechIsolationMix(
     val samples = FloatArray(ROOM_PROBE_FRAMES)
     val hopPower = DoubleArray(ROOM_PROBE_FRAMES / DEEP_FILTER_FRAME)
     val noiseLevels = mutableListOf<Double>()
+    val staticLevels = mutableListOf<Double>()
     for (start in starts) {
         read(start, samples)
         hopPower.fill(0.0)
@@ -37,14 +38,26 @@ internal fun automaticSpeechIsolationMix(
         // A steady noise floor changes less within a probe than speech onsets and endings.
         hopPower.sort()
         if (hopPower[13] <= 2.3 * hopPower[2]) {
-            noiseLevels += 10.0 * log10(power / samples.size)
+            val level = 10.0 * log10(power / samples.size)
+            noiseLevels += level
+            if (roughness >= power * 0.8) staticLevels += level
         }
     }
-    if (noiseLevels.size < 3) return 0f
-    noiseLevels.sort()
-    val level = noiseLevels[noiseLevels.size / 3]
+    val level = noiseLevels.repeatedFloor() ?: return 0f
     val threshold = if (calibrated) -58.0 else -62.0
-    return speechIsolationMix(calibrated) * ((level - threshold) / 14.0).coerceIn(0.0, 1.0).toFloat()
+    val mix = speechIsolationMix(calibrated) * ((level - threshold) / 14.0).coerceIn(0.0, 1.0).toFloat()
+    if (mix == 0f) return 0f
+    // Several steady, high-frequency windows provide stronger evidence of residual microphone static.
+    val staticFloor = staticLevels.repeatedFloor() ?: return mix
+    val staticThreshold = if (calibrated) -55.0 else -56.0
+    val extraMix = if (calibrated) 0.25f else 0.35f
+    return mix + extraMix * ((staticFloor - staticThreshold) / 17.0).coerceIn(0.0, 1.0).toFloat()
+}
+
+private fun MutableList<Double>.repeatedFloor(): Double? {
+    if (size < 3) return null
+    sort()
+    return this[size / 3]
 }
 
 /** Fixed source coordinates make a preview, a seek and an export use the same model history. */

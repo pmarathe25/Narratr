@@ -24,13 +24,17 @@ import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import dev.narratr.MainActivity
+import dev.narratr.audio.RoomToneQuality
+import dev.narratr.audio.inspectRoomTone
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.TakeKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -72,6 +76,11 @@ class RecordingService : Service() {
         scope.launch(Dispatchers.Main.immediate) { overlayRequests.collect(::handleOverlayRequest) }
         scope.launch(Dispatchers.Main.immediate) {
             RecordingOverlayController.project.collect { project ->
+                val sample = sampledRoomTone.value
+                if (sample != null && sample.project != project) {
+                    sampledRoomTone.value = null
+                    discardOverlayRoomTone(sample.project.id, sample.takeId)
+                }
                 if (preparedOverlay.value != null && preparedOverlay.value != project?.id) {
                     preparedOverlay.value = null
                     if (project == null && !state.value.isActive) stopRecordingService()
@@ -106,7 +115,7 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun beginCapture(active: CaptureState) {
+    private fun beginCapture(active: CaptureState, overlay: OverlayProject? = null) {
         if (captureJob != null) return
         try {
             requireMicrophonePermission()
@@ -115,13 +124,14 @@ class RecordingService : Service() {
             lastNotificationStatus = null
         } catch (failure: RuntimeException) {
             mutableState.value = active.copy(takeId = null, phase = CapturePhase.Failed, message = startError(failure))
+            if (overlay != null) discardOverlayRoomTone(overlay.id, active.roomToneTakeId)
             RecordingOverlayController.arm(null)
             stopRecordingService()
             return
         }
         val incoming = Channel<Signal>(Channel.UNLIMITED)
         commands = incoming
-        captureJob = scope.launch { capture(active, incoming) }.also { job ->
+        captureJob = scope.launch { capture(active, incoming, overlay) }.also { job ->
             job.invokeOnCompletion { failure ->
                 if (failure != null) mutableState.update { current ->
                     if (current.takeId == active.takeId && current.isActive) {
@@ -137,11 +147,28 @@ class RecordingService : Service() {
             is OverlayRequest.Start -> {
                 val id = request.projectId
                 val target = RecordingOverlayController.project.value?.takeIf { it.id == id } ?: return
-                if (!foreground || preparedOverlay.value != id) return
-                val mode = if (target.selection == null) CaptureMode.Append else CaptureMode.Retake
+                if (!foreground || preparedOverlay.value != id || state.value.isActive) return
+                val sample = sampledRoomTone.value?.takeIf { it.project == target }
+                if (request.action == OverlayStart.DiscardSample) {
+                    sampledRoomTone.value = null
+                    discardOverlayRoomTone(id, sample?.takeId)
+                    return
+                }
+                val sampling = request.action == OverlayStart.RoomTone
+                if (sampling && !target.promptForRoomTone) return
+                val mode = when {
+                    sampling -> CaptureMode.RoomTone()
+                    target.selection != null -> CaptureMode.Retake
+                    else -> CaptureMode.Append
+                }
+                val toneId = if (sampling) null else sample?.takeIf { it.usable }?.takeId
                 val next = CaptureState(id, UUID.randomUUID().toString(), mode, CapturePhase.Starting,
-                    overlayRetakeRange = target.selection)
-                if (claimCapture(next, showOverlay = true)) beginCapture(next)
+                    roomToneTakeId = toneId, overlayRetakeRange = target.selection.takeIf { !sampling })
+                if (claimCapture(next, showOverlay = true)) {
+                    sampledRoomTone.value = null
+                    if (sample?.takeId != toneId) discardOverlayRoomTone(id, sample?.takeId)
+                    beginCapture(next, target)
+                }
             }
             is OverlayRequest.Control -> {
                 val active = state.value
@@ -152,6 +179,9 @@ class RecordingService : Service() {
 
     override fun onDestroy() {
         preparedOverlay.value = null
+        val sample = sampledRoomTone.value
+        sampledRoomTone.value = null
+        if (sample != null) discardOverlayRoomTone(sample.project.id, sample.takeId)
         commands?.close()
         controlUpdates.close()
         scope.cancel()
@@ -205,12 +235,16 @@ class RecordingService : Service() {
         stopSelf()
     }
 
-    private suspend fun capture(initial: CaptureState, incoming: Channel<Signal>) {
+    private suspend fun capture(initial: CaptureState, incoming: Channel<Signal>, overlay: OverlayProject?) {
         val repository = try {
             ProjectRepository.open(applicationContext)
         } catch (failure: Exception) {
             Log.e(TAG, "Could not open the recording project", failure)
-            complete(initial.copy(takeId = null, phase = CapturePhase.Failed, message = "Could not open the recording project."))
+            val message = "Could not open the recording project."
+            if (overlay != null) discardOverlayRoomTone(overlay.id, initial.roomToneTakeId)
+            complete(initial.copy(takeId = null, phase = CapturePhase.Failed, message = message),
+                sample = overlay?.takeIf { initial.mode == CaptureMode.RoomTone() }
+                    ?.let { OverlayRoomTone(it, null, error = message) })
             return
         }
         var current = initial
@@ -353,20 +387,61 @@ class RecordingService : Service() {
                 pending.closeOutput()
             }
         }
-        complete(result.copy(overlayRetakeRange = initial.overlayRetakeRange), notify = pending != null)
+        val sample = if (overlay != null && initial.mode == CaptureMode.RoomTone()) {
+            val quality = try {
+                val take = if (result.phase == CapturePhase.Finished && result.capturedFrames >= BACKGROUND_SAMPLE_FRAMES)
+                    repository.getProject(overlay.id)?.takes?.find { it.id == result.takeId } else null
+                take?.let { inspectRoomTone(filesDir, it, BACKGROUND_SAMPLE_FRAMES) } ?: RoomToneQuality.UNAVAILABLE
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                Log.w(TAG, "Could not check the overlay room tone sample", failure)
+                RoomToneQuality.UNAVAILABLE
+            }
+            val error = when {
+                quality != RoomToneQuality.UNAVAILABLE -> null
+                cancelled -> "Background sample discarded."
+                else -> result.message ?: "Background sample unavailable."
+            }
+            OverlayRoomTone(overlay, result.takeId, quality, error)
+        } else null
+        complete(result.copy(overlayRetakeRange = initial.overlayRetakeRange), notify = pending != null, sample = sample)
+        if (overlay != null) discardOverlayRoomTone(overlay.id, initial.roomToneTakeId)
     }
 
-    private suspend fun complete(result: CaptureState, notify: Boolean = false) = withContext(Dispatchers.Main.immediate) {
-        if (notify && (result.phase == CapturePhase.Interrupted || result.phase == CapturePhase.Failed)) {
-            runCatching { showInterruption(result) }
+    private suspend fun complete(result: CaptureState, notify: Boolean = false, sample: OverlayRoomTone? = null) =
+        withContext(Dispatchers.Main.immediate) {
+            if (notify && (result.phase == CapturePhase.Interrupted || result.phase == CapturePhase.Failed)) {
+                runCatching { showInterruption(result) }
+            }
+            captureJob = null
+            commands?.close()
+            commands = null
+            val keepSample = sample != null && sample.project == RecordingOverlayController.project.value &&
+                sample.project.id == preparedOverlay.value
+            if (keepSample) sampledRoomTone.value = sample
+            mutableState.value = result
+            if (sample != null && !keepSample) discardOverlayRoomTone(sample.project.id, sample.takeId)
+            val project = RecordingOverlayController.project.value?.takeIf { it.id == preparedOverlay.value }
+            if (project == null) stopRecordingService()
+            else runCatching { postNotification(NOTIFICATION_ID, readyNotification(project)) }
         }
-        captureJob = null
-        commands?.close()
-        commands = null
-        mutableState.value = result
-        val project = RecordingOverlayController.project.value?.takeIf { it.id == preparedOverlay.value }
-        if (project == null) stopRecordingService()
-        else runCatching { postNotification(NOTIFICATION_ID, readyNotification(project)) }
+
+    private fun discardOverlayRoomTone(projectId: String, takeId: String?) {
+        if (takeId == null) return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                try {
+                    val project = ProjectRepository.open(applicationContext).getProject(projectId) ?: return@withContext
+                    val draft = project.takes.find { it.id == takeId && it.kind == TakeKind.ROOM_TONE && it.finished }
+                    if (draft != null && project.takes.none { it.roomToneTakeId == takeId }) {
+                        discardDraft(applicationContext, projectId, takeId)
+                    }
+                } catch (failure: Exception) {
+                    Log.w(TAG, "Could not discard the unused overlay room tone", failure)
+                }
+            }
+        }
     }
 
     private fun openMicrophone(incoming: Channel<Signal>): Microphone {
@@ -552,7 +627,7 @@ class RecordingService : Service() {
     }
 
     private sealed interface OverlayRequest {
-        data class Start(val projectId: String) : OverlayRequest
+        data class Start(val projectId: String, val action: OverlayStart) : OverlayRequest
         data class Control(val command: CaptureCommand, val takeId: String) : OverlayRequest
     }
 
@@ -574,6 +649,8 @@ class RecordingService : Service() {
         internal val overlayTake = floatingTake.asStateFlow()
         private val preparedOverlay = MutableStateFlow<String?>(null)
         internal val readyOverlay = preparedOverlay.asStateFlow()
+        private val sampledRoomTone = MutableStateFlow<OverlayRoomTone?>(null)
+        internal val overlayRoomTone = sampledRoomTone.asStateFlow()
         private val overlayRequests = MutableSharedFlow<OverlayRequest>(extraBufferCapacity = 4)
         private val storageLock = Mutex()
         val state: StateFlow<CaptureState> = mutableState.asStateFlow()
@@ -606,8 +683,8 @@ class RecordingService : Service() {
             }
         }
 
-        internal fun startFromOverlay(projectId: String) {
-            overlayRequests.tryEmit(OverlayRequest.Start(projectId))
+        internal fun startFromOverlay(projectId: String, action: OverlayStart) {
+            overlayRequests.tryEmit(OverlayRequest.Start(projectId, action))
         }
 
         internal fun controlFromOverlay(command: CaptureCommand, takeId: String) {

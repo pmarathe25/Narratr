@@ -1,9 +1,37 @@
 package dev.narratr.audio
 
 import dev.narratr.data.SAMPLE_RATE
+import dev.narratr.data.SourceTake
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 internal enum class RoomToneQuality { OK, CLIPPED, UNSTEADY, UNAVAILABLE }
+
+internal suspend fun inspectRoomTone(directory: File, take: SourceTake, limit: Long): RoomToneQuality =
+    withContext(Dispatchers.IO) {
+        try {
+            val check = RoomToneCheck()
+            val samples = ShortArray(AUDIO_BLOCK)
+            PcmFiles(directory, listOf(take)).use { files ->
+                var frame = 0L
+                val end = minOf(take.frameCount, limit)
+                while (frame < end) {
+                    ensureActive()
+                    val count = minOf(AUDIO_BLOCK.toLong(), end - frame).toInt()
+                    files.read(take, frame, samples, count)
+                    check.add(samples, count)
+                    frame += count
+                }
+            }
+            check.quality()
+        } catch (_: IOException) {
+            RoomToneQuality.UNAVAILABLE
+        }
+    }
 
 /** Looks for strong evidence of contamination without treating steady noise as an error. */
 internal class RoomToneCheck {

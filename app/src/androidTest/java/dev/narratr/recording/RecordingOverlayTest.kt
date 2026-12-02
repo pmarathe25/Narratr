@@ -18,9 +18,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.narratr.MainActivity
 import dev.narratr.R
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
+import dev.narratr.data.TakeKind
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -39,7 +41,11 @@ class RecordingOverlayTest {
         override fun getSharedPreferences(name: String, mode: Int) = app.getSharedPreferences("test-$name", mode)
     }
 
-    @Test fun startsNarrationFromTheIdleOverlayAfterLeavingNarratr() {
+    @Test fun startsNarrationFromTheIdleOverlayAfterLeavingNarratr() = recordFromOverlay(sampleFirst = false)
+
+    @Test fun recordsAndLinksBackgroundSampleWithoutLeavingTheOverlay() = recordFromOverlay(sampleFirst = true)
+
+    private fun recordFromOverlay(sampleFirst: Boolean) {
         val repository = ProjectRepository.open(app)
         val book = runBlocking { repository.createProject("Overlay recording") }
         val automation = instrumentation.uiAutomation
@@ -60,12 +66,32 @@ class RecordingOverlayTest {
             automation.grantRuntimePermission(app.packageName, Manifest.permission.RECORD_AUDIO)
             shell("appops set $permission allow")
             ActivityScenario.launch<MainActivity>(MainActivity.projectIntent(app, book.id)).use { scenario ->
-                scenario.onActivity { RecordingService.armOverlay(it, OverlayProject(book.id, book.title)) }
+                scenario.onActivity {
+                    RecordingService.armOverlay(it, OverlayProject(book.id, book.title, promptForRoomTone = sampleFirst))
+                }
                 runBlocking { withTimeout(25_000) { RecordingService.readyOverlay.first { it == book.id } } }
                 assertTrue(onMain { stripOrNull() == null })
                 shell("input keyevent KEYCODE_HOME")
                 runBlocking {
-                    val recordButton = awaitControl("Start recording")
+                    val sampledTone = if (sampleFirst) {
+                        awaitControl("Skip sample and record")
+                        onMain { assertTrue(strip().control("Record background sample").performClick()) }
+                        val sample = withTimeout(25_000) {
+                            RecordingService.overlayRoomTone.first { it?.project?.id == book.id && it.usable }
+                        } ?: error("Background sample did not finish")
+                        assertFalse(ProcessLifecycleOwner.get().lifecycle.currentStateFlow.value.isAtLeast(Lifecycle.State.STARTED))
+                        val persisted = requireNotNull(repository.getProject(book.id)).takes.single()
+                        assertEquals(sample.takeId, persisted.id)
+                        assertEquals(TakeKind.ROOM_TONE, persisted.kind)
+                        assertEquals(RecordingService.BACKGROUND_SAMPLE_FRAMES, persisted.frameCount)
+                        sample
+                    } else null
+                    val label = when (sampledTone?.quality) {
+                        RoomToneQuality.OK -> "Start narration"
+                        RoomToneQuality.CLIPPED, RoomToneQuality.UNSTEADY -> "Keep sample and record"
+                        else -> "Start recording"
+                    }
+                    val recordButton = awaitControl(label)
                     assertFalse(RecordingService.state.value.isActive)
                     onMain { assertTrue(recordButton.performClick()) }
                     val started = withTimeoutOrNull(25_000) {
@@ -73,9 +99,13 @@ class RecordingOverlayTest {
                     } ?: error("Overlay recording did not start. State: ${RecordingService.state.value}")
                     assertEquals(CaptureMode.Append, started.mode)
                     assertFalse(ProcessLifecycleOwner.get().lifecycle.currentStateFlow.value.isAtLeast(Lifecycle.State.STARTED))
+                    assertEquals(sampledTone?.takeId, started.roomToneTakeId)
+                    withTimeout(25_000) { RecordingService.state.first { it.takeId == started.takeId && it.capturedFrames > 0 } }
                     val finish = awaitControl("Finish session")
                     onMain { assertTrue(finish.performClick()) }
                     withTimeout(25_000) { RecordingService.state.first { it.projectId == book.id && !it.isActive } }
+                    val recording = requireNotNull(repository.getProject(book.id)).takes.single { it.kind == TakeKind.RECORDING }
+                    assertEquals(sampledTone?.takeId, recording.roomToneTakeId)
                 }
             }
         } finally {

@@ -41,6 +41,26 @@ class AudioRendererTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun automaticCleanupRepairsShortClicksAcrossPcmChunksAndSeeks() {
+        val size = AUDIO_BLOCK
+        val clean = source(temporary.root, "clean", 2 * size) { 120 }
+        val left = source(temporary.root, "left", size) { if (it == size - 1) 24_000 else 120 }
+        val right = source(temporary.root, "right", size) { if (it < 2) -20_000 else 120 }
+        val damaged = left.copy(chunks = left.chunks + right.chunks)
+        fun book(take: SourceTake) = ProjectSnapshot("clicks", "Click repair", listOf(take),
+            TimelineState(spans = listOf(TimelineSpan(take.id, 0L, take.frameCount)),
+                cleanup = CleanupSettings(automatic = true), normalizationLufs = null))
+
+        val renderer = AudioRenderer(temporary.root)
+        val expected = rendered(renderer, book(clean))
+        val repaired = rendered(renderer, book(damaged))
+        assertArrayEquals(expected, repaired)
+        assertArrayEquals(repaired.copyOfRange(size, size + 7),
+            rendered(renderer, book(damaged), start = size.toLong(), end = size + 7L))
+        assertEquals((-20_000).toShort(), rendered(renderer, book(damaged), cleaned = false)[size])
+    }
+
+    @Test
     fun automaticCleanupInfersNoiseWhenRoomToneAudioIsUnavailable() {
         val random = Random(19)
         val voice = source(temporary.root, "voice", 2 * SAMPLE_RATE) {

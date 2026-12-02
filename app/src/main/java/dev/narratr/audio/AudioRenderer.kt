@@ -225,9 +225,9 @@ private class RenderSession(
     private fun effectiveCleanup(settings: CleanupSettings) =
         settings.takeIf { cleaned && it.configured }
 
-    private data class NoiseProfileKey(val takeId: String, val rumbleHz: Double)
+    private data class NoiseProfileKey(val takeId: String, val rumbleHz: Double, val repairClicks: Boolean)
     private data class TakeNoiseProfile(val profile: NoiseProfile?, val calibrated: Boolean)
-    private data class NoiseRenderKey(val takeId: String, val rumbleHz: Double, val amount: Float)
+    private data class NoiseRenderKey(val source: NoiseProfileKey, val amount: Float)
     private data class NoiseBlockKey(val render: NoiseRenderKey, val start: Long)
     private val noiseProfiles = renderCache<NoiseProfileKey, TakeNoiseProfile>(24)
     private val roomProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
@@ -254,6 +254,7 @@ private class RenderSession(
         }
     }
     private val intermediate = ShortArray(AUDIO_BLOCK)
+    private val warmupBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
     private val outputBuffer by lazy(LazyThreadSafetyMode.NONE) { ShortArray(AUDIO_BLOCK) }
     private val sourceBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
     private val fadeBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
@@ -437,35 +438,35 @@ private class RenderSession(
         val rumbleHz = settings?.rumbleHz ?: 0.0
         val automatic = settings?.automatic == true || settings?.speechIsolation == true
         val manual = settings?.noiseReduction?.toFloat() ?: 0f
-        val measured = if (automatic || manual > 0f) noiseProfile(take, rumbleHz) else null
+        val source = NoiseProfileKey(take.id, rumbleHz, repairClicks = automatic)
+        val measured = if (automatic || manual > 0f) noiseProfile(take, source) else null
         val profile = measured?.profile
         val amount = if (automatic) profile?.automaticAmount() ?: 0f else manual
-        val rumble = if (profile == null || amount == 0f) warmRumble(take, start, rumbleHz) else null
+        val rumble = if (profile == null || amount == 0f) warmRumble(take, start, source) else null
         fun readSteady(at: Long, samples: FloatArray, count: Int, filter: RumbleFilter? = rumble) {
-            if (profile != null && amount > 0f) readNoiseReduced(take, rumbleHz, profile, amount, at, samples, count)
-            else readFiltered(take, at, samples, 0, count, filter)
+            if (profile != null && amount > 0f) readNoiseReduced(take, source, profile, amount, at, samples, count)
+            else readFiltered(take, at, samples, 0, count, filter, source.repairClicks)
         }
 
         val calibrated = measured?.calibrated == true
-        val modelMix = when {
-            settings?.speechIsolation == true -> speechIsolationMix(calibrated)
-            settings?.automatic == true && context != null ->
-                automaticSpeechMixes.getOrPut(NoiseProfileKey(take.id, rumbleHz)) {
-                    automaticSpeechIsolationMix(take.frameCount, calibrated) { at, samples ->
-                        val probeRumble = if (profile == null || amount == 0f) warmRumble(take, at, rumbleHz) else null
-                        readSteady(at, samples, samples.size, probeRumble)
-                    }
+        val estimatedMix = if (automatic && context != null && DenoiseNative.available) {
+            automaticSpeechMixes.getOrPut(source) {
+                automaticSpeechIsolationMix(take.frameCount, calibrated) { at, samples ->
+                    val probeRumble = if (profile == null || amount == 0f) warmRumble(take, at, source) else null
+                    readSteady(at, samples, samples.size, probeRumble)
                 }
-            else -> 0f
-        }
+            }
+        } else 0f
+        val modelMix = if (settings?.speechIsolation == true) maxOf(estimatedMix, speechIsolationMix(calibrated))
+            else estimatedMix
         if (modelMix > 0f) {
             speechEnhancement.value?.let { enhancement ->
                 val steady = steadyBuffer
                 var position = start
                 enhancement.render(take, rumbleHz, start, end, sourceBuffer, reader = { from ->
-                    val modelRumble = warmRumble(take, from, rumbleHz)
+                    val modelRumble = warmRumble(take, from, source)
                     val read: (Long, FloatArray, Int) -> Unit = { at, samples, count ->
-                        readFiltered(take, at, samples, 0, count, modelRumble)
+                        readFiltered(take, at, samples, 0, count, modelRumble, source.repairClicks)
                     }
                     read
                 }) { samples, count ->
@@ -491,10 +492,10 @@ private class RenderSession(
     }
 
     private fun readNoiseReduced(
-        take: SourceTake, rumbleHz: Double, profile: NoiseProfile, amount: Float,
+        take: SourceTake, source: NoiseProfileKey, profile: NoiseProfile, amount: Float,
         start: Long, values: FloatArray, frames: Int,
     ) {
-        val key = NoiseRenderKey(take.id, rumbleHz, amount)
+        val key = NoiseRenderKey(source, amount)
         val reducer = noiseReducers.getOrPut(key) { SpectralNoiseReduction(profile, amount) }
         var written = 0
         while (written < frames) {
@@ -504,7 +505,7 @@ private class RenderSession(
             val block = noiseBlocks.getOrPut(NoiseBlockKey(key, blockStart)) {
                 val count = minOf(NOISE_RENDER_BLOCK.toLong(), take.frameCount - blockStart).toInt()
                 reducer.render(blockStart, count, take.frameCount, read = { from, samples, offset, length ->
-                    readFiltered(take, from, samples, offset, length, warmRumble(take, from, rumbleHz))
+                    readFiltered(take, from, samples, offset, length, warmRumble(take, from, source), source.repairClicks)
                 }, checkActive = checkActive)
             }
             val offset = (cursor - blockStart).toInt()
@@ -514,29 +515,26 @@ private class RenderSession(
         }
     }
 
-    private fun noiseProfile(take: SourceTake, rumbleHz: Double): TakeNoiseProfile {
-        val key = NoiseProfileKey(take.id, rumbleHz)
-        return noiseProfiles.getOrPut(key) {
+    private fun noiseProfile(take: SourceTake, source: NoiseProfileKey): TakeNoiseProfile =
+        noiseProfiles.getOrPut(source) {
             val room = take.roomToneTakeId?.let(files::find)?.takeIf { it.frameCount > 0L }
-            val measured = room?.let { measureRoomProfile(it, rumbleHz) }
-            if (measured == null) TakeNoiseProfile(inferNoiseProfile(take, rumbleHz), calibrated = false)
+            val measured = room?.let { measureRoomProfile(it, source.copy(takeId = it.id)) }
+            if (measured == null) TakeNoiseProfile(inferNoiseProfile(take, source), calibrated = false)
             else {
                 val starts = roomProbeStarts(take.frameCount)
-                val profile = measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, starts, retainSteadyAudio = true)
+                val profile = measureNoiseWindows(take, source, ROOM_PROBE_FRAMES, starts, retainSteadyAudio = true)
                     .alignRoomProfile(measured, checkActive)
                 TakeNoiseProfile(profile, calibrated = true)
             }
         }
-    }
 
-    private fun measureRoomProfile(room: SourceTake, rumbleHz: Double): NoiseProfile? {
-        val key = NoiseProfileKey(room.id, rumbleHz)
+    private fun measureRoomProfile(room: SourceTake, key: NoiseProfileKey): NoiseProfile? {
         if (key in roomProfiles) return roomProfiles[key]
         val length = minOf(room.frameCount, 15L * SAMPLE_RATE).toInt()
         val samples = FloatArray(length)
-        val rumble = rumbleHz.takeIf { it > 0.0 }?.let(::RumbleFilter)
+        val rumble = warmRumble(room, 0L, key)
         try {
-            readFiltered(room, 0L, samples, 0, length, rumble)
+            readFiltered(room, 0L, samples, 0, length, rumble, key.repairClicks)
         } catch (_: IOException) {
             // Room tone is optional. A missing or truncated sample can be replaced by take analysis.
             roomProfiles[key] = null
@@ -545,11 +543,11 @@ private class RenderSession(
         return measureRoomNoise(samples, checkActive).also { roomProfiles[key] = it }
     }
 
-    private fun inferNoiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
+    private fun inferNoiseProfile(take: SourceTake, source: NoiseProfileKey): NoiseProfile? {
         if (take.frameCount == 0L) return null
         val probes = roomProbeStarts(take.frameCount)
         if (probes.size >= 6) {
-            val confirmed = measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, probes, retainSteadyAudio = true)
+            val confirmed = measureNoiseWindows(take, source, ROOM_PROBE_FRAMES, probes, retainSteadyAudio = true)
                 .confirmedQuietProfile(checkActive)
             if (confirmed != null) return confirmed
         }
@@ -557,31 +555,29 @@ private class RenderSession(
         val last = take.frameCount - length
         val windows = (take.frameCount / length).coerceIn(1, 20).toInt()
         val starts = List(windows) { last / maxOf(1, windows - 1) * it }
-        return measureNoiseWindows(take, rumbleHz, length, starts).profile(inferred = true)
+        return measureNoiseWindows(take, source, length, starts).profile(inferred = true)
     }
 
     private fun measureNoiseWindows(
-        take: SourceTake, rumbleHz: Double, length: Int, starts: List<Long>,
+        take: SourceTake, source: NoiseProfileKey, length: Int, starts: List<Long>,
         retainSteadyAudio: Boolean = false,
     ): NoiseProfileMeasurement {
         val measurement = NoiseProfileMeasurement(retainSteadyAudio)
         val values = FloatArray(length)
         for (start in starts) {
-            readFiltered(take, start, values, 0, length, warmRumble(take, start, rumbleHz))
+            readFiltered(take, start, values, 0, length, warmRumble(take, start, source), source.repairClicks)
             measurement.add(values, length)
         }
         return measurement
     }
 
-    private fun warmRumble(take: SourceTake, start: Long, hz: Double): RumbleFilter? {
-        if (hz == 0.0) return null
-        val filter = RumbleFilter(hz)
+    private fun warmRumble(take: SourceTake, start: Long, source: NoiseProfileKey): RumbleFilter? {
+        if (source.rumbleHz == 0.0) return null
+        val filter = RumbleFilter(source.rumbleHz)
         var cursor = (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
         while (cursor < start) {
-            checkActive()
             val count = minOf(AUDIO_BLOCK.toLong(), start - cursor).toInt()
-            files.read(take, cursor, intermediate, count)
-            for (index in 0 until count) filter.process(normalized(intermediate[index]).toDouble())
+            readFiltered(take, cursor, warmupBuffer, 0, count, filter, source.repairClicks)
             cursor += count
         }
         return filter
@@ -589,15 +585,30 @@ private class RenderSession(
 
     private fun readFiltered(
         take: SourceTake, start: Long, values: FloatArray, offset: Int, count: Int, rumble: RumbleFilter?,
+        deClick: Boolean,
     ) {
+        val blockSize = if (deClick) AUDIO_BLOCK - 2 * CLICK_REPAIR_CONTEXT else AUDIO_BLOCK
         var done = 0
         while (done < count) {
             checkActive()
-            val frames = minOf(AUDIO_BLOCK, count - done)
-            files.read(take, start + done, intermediate, frames)
-            for (index in 0 until frames) {
-                val value = normalized(intermediate[index])
-                values[offset + done + index] = rumble?.process(value.toDouble())?.toFloat() ?: value
+            val frames = minOf(blockSize, count - done)
+            val at = start + done
+            val out = offset + done
+            if (deClick) {
+                val before = minOf(CLICK_REPAIR_CONTEXT.toLong(), at).toInt()
+                val after = minOf(CLICK_REPAIR_CONTEXT.toLong(), take.frameCount - at - frames).toInt()
+                val valid = before + frames + after
+                files.read(take, at - before, intermediate, valid)
+                repairClicks(intermediate, valid, before, frames, values, out)
+                if (rumble != null) for (i in out until out + frames) {
+                    values[i] = rumble.process(values[i].toDouble()).toFloat()
+                }
+            } else {
+                files.read(take, at, intermediate, frames)
+                for (i in 0 until frames) {
+                    val value = normalized(intermediate[i])
+                    values[out + i] = rumble?.process(value.toDouble())?.toFloat() ?: value
+                }
             }
             done += frames
         }

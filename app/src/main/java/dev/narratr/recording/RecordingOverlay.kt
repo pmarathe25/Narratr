@@ -26,12 +26,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import dev.narratr.R
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.data.Section
 import kotlin.math.roundToInt
 
 internal class RecordingOverlay(
     private val context: Context,
-    private val onStart: (String) -> Unit = {},
+    private val onStart: (String, OverlayStart) -> Unit = { _, _ -> },
     private val onControl: (CaptureCommand, String) -> Unit,
 ) {
     private val windowContext by lazy {
@@ -66,8 +67,8 @@ internal class RecordingOverlay(
         show()?.update(capture)
     }
 
-    fun ready(project: OverlayProject) {
-        show()?.ready(project)
+    fun ready(project: OverlayProject, sample: OverlayRoomTone?) {
+        show()?.ready(project, sample)
     }
 
     private fun show(): Strip? {
@@ -149,12 +150,16 @@ internal class RecordingOverlay(
             addView(time)
         }
         private val section = button(CaptureCommand.NewSection)
+        private val roomTone = button { readyProject?.let { onStart(it.id, OverlayStart.RoomTone) } }
         private val pause = button {
             val project = readyProject
-            if (project != null) onStart(project.id) else send(CaptureCommand.PauseResume)
+            if (project != null) onStart(project.id, OverlayStart.Take) else send(CaptureCommand.PauseResume)
         }
         private val finish = button(CaptureCommand.Finish)
-        private val discard = button(CaptureCommand.Cancel)
+        private val discard = button {
+            val project = readyProject
+            if (project != null) onStart(project.id, OverlayStart.DiscardSample) else send(CaptureCommand.Cancel)
+        }
         private var latest: CaptureState? = null
         private var readyProject: OverlayProject? = null
         private var confirmation: Section? = null
@@ -183,6 +188,7 @@ internal class RecordingOverlay(
             }, dp(18), dp(20))
             addView(status, LayoutParams(dp(94), LayoutParams.WRAP_CONTENT))
             addView(section, dp(48), dp(48))
+            addView(roomTone, dp(48), dp(48))
             addView(pause, dp(48), dp(48))
             addView(finish, dp(48), dp(48))
             addView(discard, dp(48), dp(48))
@@ -228,34 +234,60 @@ internal class RecordingOverlay(
             render(capture)
         }
 
-        fun ready(project: OverlayProject) {
+        fun ready(project: OverlayProject, sample: OverlayRoomTone?) {
             readyProject = project
             latest = null
             removeCallbacks(clearConfirmation)
             confirmation = null
             val label = if (project.selection == null) "Ready to record" else "Record selection"
-            caption.text = label
-            caption.setTextColor(MUTED)
-            time.text = project.title
-            status.contentDescription = "$label in ${project.title}. Drag to move"
+            val warning = when (sample?.quality) {
+                RoomToneQuality.CLIPPED -> "Sample too loud"
+                RoomToneQuality.UNSTEADY -> "Unsteady sample"
+                else -> null
+            }
+            caption.text = when {
+                warning != null -> warning
+                sample?.usable == true -> "Sample ready"
+                sample?.error != null -> "Sample unavailable"
+                project.promptForRoomTone -> "Room tone"
+                else -> label
+            }
+            caption.setTextColor(if (warning != null || sample?.error != null) CORAL else MUTED)
+            time.text = if (warning != null) "Retake or keep" else project.title
+            status.contentDescription = listOfNotNull(caption.text.toString(), sample?.error, project.title, "Drag to move")
+                .joinToString(". ")
             section.visibility = GONE
             finish.visibility = GONE
-            discard.visibility = GONE
+            roomTone.visibility = if (project.promptForRoomTone) VISIBLE else GONE
+            roomTone.show(R.drawable.ic_noise,
+                if (sample == null) "Record background sample" else "Retake background sample")
+            discard.visibility = if (sample?.takeId != null) VISIBLE else GONE
+            discard.show(R.drawable.ic_delete_project, "Discard sample", CORAL)
             pause.visibility = VISIBLE
-            pause.show(R.drawable.overlay_record,
-                if (project.selection == null) "Start recording" else "Record take for selection", CORAL)
+            val action = when {
+                warning != null -> if (project.selection == null) "Keep sample and record" else "Keep sample and record selection"
+                sample?.usable == true -> if (project.selection == null) "Start narration" else "Start replacement"
+                project.promptForRoomTone -> if (project.selection == null) "Skip sample and record" else "Skip sample and record selection"
+                project.selection == null -> "Start recording"
+                else -> "Record take for selection"
+            }
+            pause.show(R.drawable.overlay_record, action, CORAL)
         }
 
         private fun render(capture: CaptureState) {
+            val starting = capture.phase == CapturePhase.Starting
             val paused = capture.phase == CapturePhase.Paused
             val saving = capture.phase == CapturePhase.Saving
+            val recordingControls = !starting && !saving
             val timedSample = capture.mode == CaptureMode.RoomTone()
             val marker = confirmation
             val state = when {
                 marker != null -> "${marker.title} added"
+                starting -> "Opening mic"
                 saving -> "Saving"
                 paused -> "Paused"
                 timedSample -> "Room sound"
+                capture.mode == CaptureMode.Retake -> "Replacement"
                 else -> "Recording"
             }
             val timestamp = if (timedSample) "${elapsed(capture.capturedFrames)} / ${elapsed(RecordingService.BACKGROUND_SAMPLE_FRAMES)}"
@@ -269,14 +301,15 @@ internal class RecordingOverlay(
             }
             caption.setTextColor(tone)
             status.contentDescription = "$state, $timestamp. Drag to move"
-            section.visibility = if (capture.mode == CaptureMode.Append && !saving) VISIBLE else GONE
-            pause.visibility = if (!saving && (!timedSample || paused)) VISIBLE else GONE
-            finish.visibility = if (!saving && !timedSample) VISIBLE else GONE
+            section.visibility = if (capture.mode == CaptureMode.Append && recordingControls) VISIBLE else GONE
+            roomTone.visibility = GONE
+            pause.visibility = if (recordingControls && (!timedSample || paused)) VISIBLE else GONE
+            finish.visibility = if (recordingControls && !timedSample) VISIBLE else GONE
             discard.visibility = if (!saving && capture.mode != CaptureMode.Append) VISIBLE else GONE
             discard.show(R.drawable.ic_delete_project, if (timedSample) "Discard sample" else "Discard retake", CORAL)
             section.show(if (marker == null) R.drawable.overlay_section else R.drawable.overlay_check, "New section",
                 if (marker == null) PAPER else CONFIRMED)
-            if (paused) pause.show(R.drawable.overlay_record, "Resume recording", CORAL)
+            if (paused) pause.show(R.drawable.overlay_record, if (timedSample) "Resume sample" else "Resume recording", CORAL)
             else pause.show(R.drawable.overlay_pause, "Pause")
             val finishLabel = when (capture.mode) {
                 CaptureMode.Retake -> "Finish retake"
@@ -381,6 +414,6 @@ internal class RecordingOverlay(
         val MUTED = Color.rgb(169, 185, 174)
         val CORAL = Color.rgb(255, 160, 133)
         val CONFIRMED = Color.rgb(173, 231, 197)
-        val visiblePhases = setOf(CapturePhase.Recording, CapturePhase.Paused, CapturePhase.Saving)
+        val visiblePhases = setOf(CapturePhase.Starting, CapturePhase.Recording, CapturePhase.Paused, CapturePhase.Saving)
     }
 }

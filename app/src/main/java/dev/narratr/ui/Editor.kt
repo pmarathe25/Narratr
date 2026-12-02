@@ -279,7 +279,8 @@ internal fun Editor(
         val selection = selectedRange?.let { resolvePassage(it, PassageAction.Overlay) ?: return }
         enteringOverlay = true
         RecordingService.armOverlay(context, OverlayProject(id, book.title,
-            selection?.let { CaptureRange(it.range.start, it.range.end, it.regionId) }))
+            selection?.let { CaptureRange(it.range.start, it.range.end, it.regionId) },
+            promptForRoomTone = askForSample))
     }
     val overlayMicrophone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) armOverlay()
