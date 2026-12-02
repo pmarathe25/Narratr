@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.narratr.MainActivity
+import dev.narratr.audio.RoomToneQuality
 import dev.narratr.data.SAMPLE_RATE
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,7 +16,23 @@ import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-internal data class OverlayProject(val id: String, val title: String, val selection: CaptureRange? = null)
+internal data class OverlayProject(
+    val id: String,
+    val title: String,
+    val selection: CaptureRange? = null,
+    val promptForRoomTone: Boolean = false,
+)
+
+internal data class OverlayRoomTone(
+    val project: OverlayProject,
+    val takeId: String?,
+    val quality: RoomToneQuality? = null,
+    val error: String? = null,
+) {
+    val usable: Boolean get() = takeId != null && quality != null && quality != RoomToneQuality.UNAVAILABLE
+}
+
+internal enum class OverlayStart { Take, RoomTone, DiscardSample }
 
 internal class RecordingOverlayController(private val context: Context, scope: CoroutineScope) {
     private val overlay = RecordingOverlay(context, onStart = ::start, onControl = ::control)
@@ -29,7 +46,8 @@ internal class RecordingOverlayController(private val context: Context, scope: C
             }
             val ready = combine(project, RecordingService.readyOverlay) { armed, id -> armed?.takeIf { it.id == id } }
             var outsideProject: String? = null
-            combine(appVisible, ready, RecordingService.overlayTake, captures) { visible, armed, take, capture ->
+            combine(appVisible, ready, RecordingService.overlayTake, captures, RecordingService.overlayRoomTone) {
+                    visible, armed, take, capture, sample ->
                 if (!visible && armed != null) outsideProject = armed.id
                 when {
                     visible -> {
@@ -38,7 +56,7 @@ internal class RecordingOverlayController(private val context: Context, scope: C
                         outsideProject = null
                     }
                     capture.isActive && capture.takeId == take -> overlay.update(capture)
-                    !capture.isActive && armed != null -> overlay.ready(armed)
+                    !capture.isActive && armed != null -> overlay.ready(armed, sample?.takeIf { it.project == armed })
                     else -> overlay.close()
                 }
             }.collect { }
@@ -47,9 +65,9 @@ internal class RecordingOverlayController(private val context: Context, scope: C
 
     fun reposition() = overlay.reposition()
 
-    private fun start(id: String) {
+    private fun start(id: String, action: OverlayStart) {
         if (project.value?.id != id || RecordingService.state.value.isActive) return
-        RecordingService.startFromOverlay(id)
+        RecordingService.startFromOverlay(id, action)
     }
 
     private fun control(command: CaptureCommand, takeId: String) {
