@@ -1,10 +1,9 @@
 ## Changes
 
-- Noise reduction now offers on-device Speech isolation for hiss and other noise under narration. Auto blends in the model when it detects persistent residual noise.
-- Noise reduction uses CPU vector acceleration on supported devices. Effect previews and MP3 export share the same denoising.
-- An unavailable room tone sample falls back to estimating noise from the recording.
-- Improved Drive backup and recovery, the recording overlay, and take editing and review.
+- Capture and check a three-second room tone sample directly from the floating recording controls. Use it for the next narration or replacement take, or retake, discard, or skip it.
+- Auto noise reduction and Speech isolation now use stronger suppression when they detect persistent microphone static. They also repair very short digital clicks in recordings.
+- Effect previews and MP3 export use the same noise reduction.
 
 ## Installation
 
-Install the universal APK over Narratr 1.7.11, or choose the APK for your device’s architecture. Download checksums are included in `SHA256SUMS`.
+Install the universal APK over Narratr 1.7.12, or choose the APK for your device’s architecture. Download checksums are included in `SHA256SUMS`.
