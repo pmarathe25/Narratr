@@ -88,6 +88,21 @@ class WaveformOverviewTest {
         assertNotEquals(key, editedKey(state.copy(effects = emptyList())))
     }
 
+    @Test fun longOverviewKeepsItsPeaksWhenASelectionOnlyChangesCleanup() {
+        val duration = 7200L * SAMPLE_RATE
+        val span = TimelineSpan("voice", 0, duration)
+        val cache = WaveformCache(AudioRenderer(files.root))
+        fun key(spans: List<TimelineSpan>) = cache.key(
+            ProjectSnapshot("book", "Book", timeline = TimelineState(spans = spans)), 0, duration)
+        val original = key(listOf(span))
+        val half = duration / 2
+        val left = span.copy(sourceEnd = half)
+        val right = span.copy(sourceStart = half, processing = CleanupSettings(80.0))
+        assertEquals(original, key(listOf(left, right)))
+        assertNotEquals(original, key(listOf(left, right.copy(gainDb = -3.0))))
+        assertNotEquals(original, key(listOf(left, right.copy(rate = 1.2))))
+    }
+
     @Test fun overviewShowsShortEditsBetweenSamplingPoints() {
         val duration = 480L * 60 * SAMPLE_RATE
         val insertedAt = duration / 2 + 100

@@ -19,20 +19,35 @@ import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TimelineSpan
 import java.io.File
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.pow
 
+// Noise changes invalidate cleaned PCM and all downstream products that contain it.
+private const val NOISE_CACHE_VERSION = "noise6"
+// The stored mic measurements are still valid when only the suppression mask or PCM repair changes.
+private const val NOISE_PROFILE_VERSION = "profile5"
+private fun CleanupSettings?.reducesNoise() = this != null && (automatic || speechIsolation || noiseReduction > 0.0)
+
 /** The frame-coordinate renderer used by playback, previews, waveform reads and exports. */
 @OptIn(UnstableApi::class)
-class AudioRenderer internal constructor(private val filesDir: File, private val context: Context?) {
-    constructor(filesDir: File) : this(filesDir, null)
-    internal constructor(context: Context) : this(context.filesDir, context.applicationContext)
+class AudioRenderer private constructor(private val filesDir: File, private val context: Context?, private val cacheDir: File?) {
+    constructor(filesDir: File) : this(filesDir, null, null)
+    internal constructor(filesDir: File, cacheDir: File) : this(filesDir, null, cacheDir)
+    internal constructor(filesDir: File, context: Context) : this(filesDir, context, null)
+    internal constructor(context: Context) : this(context.filesDir, context.applicationContext, context.cacheDir)
+
+    private val noiseProfiles = renderCache<SourceNoiseKey, NoiseProfile?>(24)
+
+    private fun session(book: ProjectSnapshot, cleaned: Boolean, active: () -> Unit) =
+        RenderSession(filesDir, book, cleaned, active, cacheDir?.let { RenderDiskCache(it, book.id) }, noiseProfiles, context)
 
     /** The output array is valid for the duration of [emit]. */
     fun render(
@@ -50,7 +65,7 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
             checkActive()
             if (Thread.currentThread().isInterrupted) throw InterruptedException("Audio rendering stopped")
         }
-        RenderSession(filesDir, book, cleaned, active, context).use { session ->
+        session(book, cleaned, active).use { session ->
             session.renderPcm(start, endExclusive, mastering, emit)
         }
     }
@@ -69,33 +84,38 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
 
     /** Measure the assembled, cleaned book once and reuse this profile for every export mode. */
     fun scanMastering(book: ProjectSnapshot, checkActive: () -> Unit = {}): MasteringProfile =
-        RenderSession(filesDir, book, true, checkActive, context).use { it.scanMastering() }
+        session(book, true, checkActive).use { it.scanMastering() }
 
     private data class Region(val start: Long, val end: Long, val target: Int?)
-    private data class ProfileKey(
+    @Serializable
+    private data class MeterInput(
         val takes: List<SourceTake>,
         val spans: List<TimelineSpan>,
         val joins: List<TimelineJoin>,
         val legacyCleanup: CleanupSettings?,
         val legacySections: List<Pair<Long, CleanupSettings?>>,
-        val extent: List<FrameInterval>,
-        val targetLufs: Double,
     )
-    private val profiles = object : LinkedHashMap<ProfileKey, MasteringProfile>(8, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProfileKey, MasteringProfile>?) = size > 12
+    private val profiles = renderCache<String, MasteringProfile>(24)
+
+    private fun cachedProfile(key: String, disk: RenderDiskCache?): MasteringProfile? {
+        synchronized(profiles) { profiles[key] }?.let { return it }
+        return disk?.readProfile(key)?.also { synchronized(profiles) { profiles[key] = it } }
     }
 
-    /** Preview and export use the same measurement for every part of a normalization scope. */
+    /** An exact measurement supersedes the listening estimate for every part of its scope. */
     internal fun renderMastered(
         book: ProjectSnapshot,
         checkActive: () -> Unit,
         onMeasured: () -> Unit,
         start: Long = 0,
         end: Long = book.durationFrames,
+        playback: Boolean = false,
+        onListeningEstimate: (Boolean) -> Unit = {},
         emit: (ShortArray, Int) -> Unit,
     ) {
         val timeline = book.timeline
         val rack = timeline.effects
+        val disk = cacheDir?.let { RenderDiskCache(it, book.id) }
         val regions = buildList<Region> {
             var cursor = 0L
             for (span in timeline.spans) {
@@ -109,7 +129,7 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
         }
         val audible = regions.filter { it.start < end && it.end > start }
         val targetIds = audible.mapNotNull { it.target }.distinct()
-        RenderSession(filesDir, book, true, checkActive, context).use { session ->
+        session(book, true, checkActive).use { session ->
             if (targetIds.isEmpty()) {
                 onMeasured()
                 audible.firstOrNull()?.let { region ->
@@ -128,35 +148,50 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
             val measureBook = if (meterSpans == timeline.spans) book else book.copy(timeline = timeline.copy(spans = meterSpans))
             val measured = mutableMapOf<Int, MasteringProfile>()
             val layout = TimelineLayout(timeline.spans)
-            val extents = targetIds.associateWith { target ->
+            val extents = mutableMapOf<Int, List<FrameInterval>>()
+            fun extentOf(target: Int) = extents.getOrPut(target) {
                 layout.intervals(rack?.getOrNull(target)?.scope ?: EffectScope(), timeline.sections)
             }
-            fun measure(meter: RenderSession) {
-                for (target in targetIds) {
-                    val lufs = if (target < 0) requireNotNull(timeline.normalizationLufs) else requireNotNull(rack)[target].value
-                    val extent = extents.getValue(target)
-                    val key = ProfileKey(book.takes, meterSpans, timeline.joins, timeline.cleanup.takeIf { rack == null },
-                        legacySections, extent, lufs)
-                    measured[target] = synchronized(profiles) { profiles[key] } ?: run {
-                        measureMastering(lufs) { sink ->
-                            extent.forEach { meter.render(it.start, it.end, sink) }
-                        }.also { synchronized(profiles) { profiles[key] = it } }
-                    }
-                }
+            val input = MeterInput(book.takes, meterSpans, timeline.joins, timeline.cleanup.takeIf { rack == null }, legacySections)
+            val usesNoise = input.legacyCleanup.reducesNoise() || legacySections.any { it.second.reducesNoise() } ||
+                meterSpans.any { it.cleanupEnabled != false && it.processing.reducesNoise() }
+            val signalKey = RenderDiskCache.digest(Json.encodeToString(input)) + if (usesNoise) "-$NOISE_CACHE_VERSION" else ""
+            fun measure(target: Int, meter: RenderSession): MasteringProfile {
+                val extent = extentOf(target)
+                val lufs = if (target < 0) requireNotNull(timeline.normalizationLufs) else requireNotNull(rack)[target].value
+                val key = "level-$signalKey-" + RenderDiskCache.digest(Json.encodeToString(extent) + ":" + lufs)
+                cachedProfile(key, disk)?.let { return it }
+                val sampled = playback && extent.sumOf { it.end - it.start } > 60L * SAMPLE_RATE
+                val storageKey = if (sampled) "sample-$key" else key
+                if (sampled) cachedProfile(storageKey, disk)?.let { return it }
+                val ranges = if (sampled) playbackExcerpts(extent) else extent
+                val profile = measureMastering(lufs) { sink ->
+                    ranges.forEach { meter.render(it.start, it.end, sink) }
+                }.let { if (sampled) it.copy(useLimiter = true, estimated = true) else it }
+                disk?.writeProfile(storageKey, profile)
+                synchronized(profiles) { profiles[storageKey] = profile }
+                return profile
             }
-            if (measureBook === book) measure(session)
-            else RenderSession(filesDir, measureBook, true, checkActive, context).use(::measure)
             val maxTrim = timeline.spans.groupBy { it.normalizationIndex }.mapValues { (_, spans) -> spans.maxOf { it.outputGainDb } }
-            onMeasured()
-            for (region in audible) {
-                val profile = measured[region.target]?.let { profile ->
-                    val boost = maxTrim[region.target] ?: 0.0
-                    if (!profile.useLimiter && boost > 0 && profile.outputPeakDbtp + boost > -2.0)
-                        profile.copy(useLimiter = true) else profile
+            // Defer measurement of later scopes until playback reaches them.
+            val separateMeter = if (measureBook === book) null else session(measureBook, true, checkActive)
+            separateMeter.use {
+                val meter = separateMeter ?: session
+                if (!playback) targetIds.forEach { measured[it] = measure(it, meter) }
+                for ((index, region) in audible.withIndex()) {
+                    val profile = region.target?.let { target ->
+                        measured.getOrPut(target) { measure(target, meter) }
+                    }?.let { profile ->
+                        val boost = maxTrim[region.target] ?: 0.0
+                        if (!profile.useLimiter && boost > 0 && profile.outputPeakDbtp + boost > -2.0)
+                            profile.copy(useLimiter = true) else profile
+                    }
+                    if (playback) onListeningEstimate(profile?.estimated == true)
+                    if (index == 0) onMeasured()
+                    val extent = extents[region.target]?.firstOrNull { region.start in it.start until it.end }
+                    session.renderPcm(maxOf(start, region.start), minOf(end, region.end),
+                        profile, emit, extent?.start ?: region.start, extent?.end ?: region.end)
                 }
-                val extent = extents[region.target]?.firstOrNull { region.start in it.start until it.end }
-                session.renderPcm(maxOf(start, region.start), minOf(end, region.end),
-                    profile, emit, extent?.start ?: region.start, extent?.end ?: region.end)
             }
         }
     }
@@ -181,10 +216,10 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
             read(from, minOf(from + excerpt, to))
             if (to - from > excerpt) read(maxOf(from + excerpt, to - excerpt), to)
         }
-        RenderSession(filesDir, project, true, checkActive, context).use { session ->
-            val contextFrames = 3L * SAMPLE_RATE
-            session.render((start - contextFrames).coerceAtLeast(0), start, surroundings::accept)
-            session.render(endExclusive, endExclusive + minOf(contextFrames, book.durationFrames - endExclusive), surroundings::accept)
+        session(project, true, checkActive).use { session ->
+            val context = 3L * SAMPLE_RATE
+            session.render((start - context).coerceAtLeast(0), start, surroundings::accept)
+            session.render(endExclusive, endExclusive + minOf(context, book.durationFrames - endExclusive), surroundings::accept)
             if (retake.kind != TakeKind.RETAKE || !retake.finished || start == endExclusive || retake.frameCount == 0L) {
                 session.useSectionAt(start)
                 measureExcerpts(0, retake.frameCount) { from, to -> session.source(retake, from, to, replacement::accept) }
@@ -195,7 +230,7 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
                 val groupId = group?.id ?: prepared.pendingRetakes.getValue(retake.id)
                 val neutral = prepared.keepVersion(retake.id, groupId, 0.0, 0, levelMatched = false)
                 val proposal = neutral.assembleTake(groupId, retake.id, refresh = true)
-                RenderSession(filesDir, proposal.book, true, checkActive, context).use { preview ->
+                session(proposal.book, true, checkActive).use { preview ->
                     measureExcerpts(proposal.start, proposal.end) { from, to ->
                         preview.render(from, to, replacement::accept)
                     }
@@ -209,15 +244,45 @@ class AudioRenderer internal constructor(private val filesDir: File, private val
     }
 }
 
+/** Three one-second samples in scope coordinates. The same edit has the same listening level on every seek. */
+private fun playbackExcerpts(extent: List<FrameInterval>): List<FrameInterval> {
+    val length = extent.sumOf { it.end - it.start }
+    val window = SAMPLE_RATE.toLong()
+    return buildList {
+        for (quarter in 1..3) {
+            val start = length / 4 * quarter - window / 2
+            val end = start + window
+            var offset = 0L
+            for (part in extent) {
+                val next = offset + (part.end - part.start)
+                if (offset >= end) break
+                if (next > start) {
+                    add(FrameInterval(part.start + maxOf(0L, start - offset), part.start + (minOf(end, next) - offset)))
+                }
+                offset = next
+            }
+        }
+    }
+}
+
+private data class SourceNoiseKey(val take: SourceTake, val room: SourceTake?, val rumbleHz: Double)
+
 @OptIn(UnstableApi::class)
 private class RenderSession(
     filesDir: File,
     book: ProjectSnapshot,
     private val cleaned: Boolean,
     private val checkActive: () -> Unit,
+    private val disk: RenderDiskCache?,
+    private val sharedProfiles: MutableMap<SourceNoiseKey, NoiseProfile?>,
     private val context: Context?,
 ) : AutoCloseable {
-    private val files = PcmFiles(filesDir, book.takes)
+    private val files = PcmFiles(filesDir, book.takes, MicClickRepair.INPUT_CAPACITY)
+    private val clickRepair by lazy(LazyThreadSafetyMode.NONE) { MicClickRepair() }
+    private val speechMixes = mutableMapOf<NoiseProfileKey, Float>()
+    private val speechEnhancement = lazy(LazyThreadSafetyMode.NONE) {
+        context?.let(DeepFilterEngine::open)?.let { SpeechEnhancement(it, checkActive) }
+    }
     private val timeline = book.timeline
     private val sectionBoundaries = if (cleaned && timeline.effects == null && timeline.sections.any { it.cleanup != null })
         timeline.sections.map { it.frame }.toLongArray() else LongArray(0)
@@ -225,19 +290,19 @@ private class RenderSession(
     private fun effectiveCleanup(settings: CleanupSettings) =
         settings.takeIf { cleaned && it.configured }
 
-    private data class NoiseProfileKey(val takeId: String, val rumbleHz: Double, val repairClicks: Boolean)
-    private data class TakeNoiseProfile(val profile: NoiseProfile?, val calibrated: Boolean)
-    private data class NoiseRenderKey(val source: NoiseProfileKey, val amount: Float)
+    private data class NoiseProfileKey(val takeId: String, val rumbleHz: Double)
+    private data class NoiseRenderKey(val takeId: String, val settings: CleanupSettings)
     private data class NoiseBlockKey(val render: NoiseRenderKey, val start: Long)
-    private val noiseProfiles = renderCache<NoiseProfileKey, TakeNoiseProfile>(24)
+    private val noiseProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
     private val roomProfiles = renderCache<NoiseProfileKey, NoiseProfile?>(24)
     private val noiseReducers = renderCache<NoiseRenderKey, SpectralNoiseReduction>(4)
-    private val noiseBlocks = renderCache<NoiseBlockKey, FloatArray>(8)
-    private val automaticSpeechMixes = renderCache<NoiseProfileKey, Float>(24)
-    private val speechEnhancement = lazy(LazyThreadSafetyMode.NONE) {
-        context?.let(DeepFilterEngine::open)?.let { SpeechEnhancement(it, checkActive) }
+    // Chunk paths and lengths identify immutable source PCM, including a replaced room-tone recording.
+    private val sourceKeys = mutableMapOf<String, String>()
+    private fun sourceKey(take: SourceTake) = sourceKeys.getOrPut(take.id) {
+        RenderDiskCache.digest(Json.encodeToString(take to take.roomToneTakeId?.let(files::find)))
     }
-    private val steadyBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
+    private val noiseDiskKeys = mutableMapOf<NoiseRenderKey, String>()
+    private val noiseBlocks = renderCache<NoiseBlockKey, FloatArray>(8)
     private val spans = book.timeline.spans
     private val starts = LongArray(spans.size + 1).apply {
         spans.forEachIndexed { index, span -> this[index + 1] = Math.addExact(this[index], span.frameCount) }
@@ -254,7 +319,6 @@ private class RenderSession(
         }
     }
     private val intermediate = ShortArray(AUDIO_BLOCK)
-    private val warmupBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
     private val outputBuffer by lazy(LazyThreadSafetyMode.NONE) { ShortArray(AUDIO_BLOCK) }
     private val sourceBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
     private val fadeBuffer by lazy(LazyThreadSafetyMode.NONE) { FloatArray(AUDIO_BLOCK) }
@@ -350,6 +414,9 @@ private class RenderSession(
 
     private fun base(start: Long, end: Long, raw: ((ShortArray, Int) -> Unit)? = null, emit: (FloatArray, Int) -> Unit) {
         var cursor = start
+        var lastSpan: TimelineSpan? = null
+        var lastCleanup: CleanupSettings? = null
+        var processor: VoiceProcessor? = null
         while (cursor < end) {
             val index = intervalAt(starts, cursor)
             val span = spans[index]
@@ -371,6 +438,7 @@ private class RenderSession(
                     raw(intermediate, count)
                     sourceFrame += count
                 }
+                processor = null
                 cursor = stop
                 continue
             }
@@ -379,42 +447,50 @@ private class RenderSession(
                 if (gain != 1f) for (i in 0 until count) samples[i] *= gain
                 emit(samples, count)
             }
-            if (span.playbackRate == 1.0) {
-                processVoice(span, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted) { from, to, sink ->
+            // Adjacent gain and mastering edits share both the source signal and its filter history.
+            val previous = lastSpan
+            val carry = processor.takeIf {
+                previous != null && span.continuesFrom(previous) && previous.voice == span.voice && lastCleanup == cleanup
+            }
+            processor = if (span.playbackRate == 1.0) {
+                processVoice(span, span.sourceStart + localStart, span.sourceStart + localEnd, adjusted, carry) { from, to, sink ->
                     source(take, from, to, sink, cleanSpan)
                 }
             } else {
                 // Gain and mastering boundaries must not restart the time stretcher.
                 if (tempoSpan < 0 || index !in tempoSpan..tempoLastSpan) {
-                    fun continuous(left: TimelineSpan, right: TimelineSpan) =
-                        left.takeId == right.takeId && left.sourceEnd == right.sourceStart &&
-                            left.playbackRate == right.playbackRate && left.processing == right.processing &&
-                            left.cleanupEnabled == right.cleanupEnabled
                     var first = index
                     var last = index
-                    while (first > 0 && continuous(spans[first - 1], spans[first])) first--
-                    while (last < spans.lastIndex && continuous(spans[last], spans[last + 1])) last++
+                    while (first > 0 && spans[first].continuesFrom(spans[first - 1])) first--
+                    while (last < spans.lastIndex && spans[last + 1].continuesFrom(spans[last])) last++
                     tempoSpan = first
                     tempoLastSpan = last
                     tempo = tempo(span.copy(sourceStart = spans[first].sourceStart, sourceEnd = spans[last].sourceEnd), take)
                 }
                 val offset = starts[index] - starts[tempoSpan]
-                processVoice(span, offset + localStart, offset + localEnd, adjusted, checkNotNull(tempo)::render)
+                processVoice(span, offset + localStart, offset + localEnd, adjusted, carry, checkNotNull(tempo)::render)
             }
+            lastSpan = span
+            lastCleanup = cleanup
             cursor = stop
         }
     }
 
+    private fun TimelineSpan.continuesFrom(previous: TimelineSpan) =
+        takeId == previous.takeId && sourceStart == previous.sourceEnd && playbackRate == previous.playbackRate &&
+            processing == previous.processing && cleanupEnabled == previous.cleanupEnabled
+
     private fun processVoice(span: TimelineSpan, start: Long, end: Long, emit: (FloatArray, Int) -> Unit,
-                             read: (Long, Long, (FloatArray, Int) -> Unit) -> Unit) {
+                             previous: VoiceProcessor? = null,
+                             read: (Long, Long, (FloatArray, Int) -> Unit) -> Unit): VoiceProcessor? {
         val settings = span.voice
         if (!cleaned || settings == null) {
             read(start, end, emit)
-            return
+            return null
         }
-        val processor = VoiceProcessor(settings)
+        val processor = previous ?: VoiceProcessor(settings)
         // Restore filter and detector history on seeks, including across gain-only boundaries.
-        var position = (start - 2L * SAMPLE_RATE).coerceAtLeast(0)
+        var position = if (previous == null) (start - 2L * SAMPLE_RATE).coerceAtLeast(0) else start
         read(position, end) { samples, count ->
             val skip = (start - position).coerceIn(0, count.toLong()).toInt()
             for (i in 0 until count) {
@@ -424,6 +500,7 @@ private class RenderSession(
             if (count > skip) emit(samples, count - skip)
             position += count
         }
+        return processor
     }
 
     fun source(
@@ -435,149 +512,201 @@ private class RenderSession(
     ) {
         if (start == end) return
         val settings = cleanup?.takeIf { cleanupEnabled }
-        val rumbleHz = settings?.rumbleHz ?: 0.0
-        val automatic = settings?.automatic == true || settings?.speechIsolation == true
-        val manual = settings?.noiseReduction?.toFloat() ?: 0f
-        val source = NoiseProfileKey(take.id, rumbleHz, repairClicks = automatic)
-        val measured = if (automatic || manual > 0f) noiseProfile(take, source) else null
-        val profile = measured?.profile
-        val amount = if (automatic) profile?.automaticAmount() ?: 0f else manual
-        val rumble = if (profile == null || amount == 0f) warmRumble(take, start, source) else null
-        fun readSteady(at: Long, samples: FloatArray, count: Int, filter: RumbleFilter? = rumble) {
-            if (profile != null && amount > 0f) readNoiseReduced(take, source, profile, amount, at, samples, count)
-            else readFiltered(take, at, samples, 0, count, filter, source.repairClicks)
+        if (settings != null && (settings.automatic || settings.speechIsolation || settings.noiseReduction > 0.0)) {
+            reduceNoise(take, settings, start, end, emit)
+            return
         }
+        filteredSource(take, start, end, settings?.rumbleHz ?: 0.0, 0f, emit)
+    }
 
-        val calibrated = measured?.calibrated == true
-        val estimatedMix = if (automatic && context != null && DenoiseNative.available) {
-            automaticSpeechMixes.getOrPut(source) {
-                automaticSpeechIsolationMix(take.frameCount, calibrated) { at, samples ->
-                    val probeRumble = if (profile == null || amount == 0f) warmRumble(take, at, source) else null
-                    readSteady(at, samples, samples.size, probeRumble)
-                }
-            }
-        } else 0f
-        val modelMix = if (settings?.speechIsolation == true) maxOf(estimatedMix, speechIsolationMix(calibrated))
-            else estimatedMix
-        if (modelMix > 0f) {
-            speechEnhancement.value?.let { enhancement ->
-                val steady = steadyBuffer
-                var position = start
-                enhancement.render(take, rumbleHz, start, end, sourceBuffer, reader = { from ->
-                    val modelRumble = warmRumble(take, from, source)
-                    val read: (Long, FloatArray, Int) -> Unit = { at, samples, count ->
-                        readFiltered(take, at, samples, 0, count, modelRumble, source.repairClicks)
-                    }
-                    read
-                }) { samples, count ->
-                    readSteady(position, steady, count)
-                    for (i in 0 until count) {
-                        val isolated = samples[i]
-                        samples[i] = if (isolated.isFinite()) steady[i] + modelMix * (isolated - steady[i]) else steady[i]
-                    }
-                    emit(samples, count)
-                    position += count
-                }
-                return
-            }
-        }
+    private fun filteredSource(
+        take: SourceTake, start: Long, end: Long, rumbleHz: Double, clickAmount: Float, emit: (FloatArray, Int) -> Unit,
+    ) {
+        val rumble = warmRumble(take, start, rumbleHz, clickAmount)
         val values = sourceBuffer
         var cursor = start
         while (cursor < end) {
             val count = minOf(AUDIO_BLOCK.toLong(), end - cursor).toInt()
-            readSteady(cursor, values, count)
+            readFiltered(take, cursor, values, 0, count, rumble, clickAmount)
             emit(values, count)
             cursor += count
         }
     }
 
-    private fun readNoiseReduced(
-        take: SourceTake, source: NoiseProfileKey, profile: NoiseProfile, amount: Float,
-        start: Long, values: FloatArray, frames: Int,
+    private fun reduceNoise(
+        take: SourceTake, settings: CleanupSettings,
+        start: Long, end: Long, emit: (FloatArray, Int) -> Unit,
     ) {
-        val key = NoiseRenderKey(source, amount)
-        val reducer = noiseReducers.getOrPut(key) { SpectralNoiseReduction(profile, amount) }
-        var written = 0
-        while (written < frames) {
+        val key = NoiseRenderKey(take.id, settings)
+        val prefix = disk?.let {
+            noiseDiskKeys.getOrPut(key) { "$NOISE_CACHE_VERSION-" + sourceKey(take) + "-" + RenderDiskCache.digest(Json.encodeToString(settings)) }
+        }
+        val values = sourceBuffer
+        var cursor = start
+        while (cursor < end) {
             checkActive()
-            val cursor = start + written
             val blockStart = cursor / NOISE_RENDER_BLOCK * NOISE_RENDER_BLOCK
             val block = noiseBlocks.getOrPut(NoiseBlockKey(key, blockStart)) {
                 val count = minOf(NOISE_RENDER_BLOCK.toLong(), take.frameCount - blockStart).toInt()
-                reducer.render(blockStart, count, take.frameCount, read = { from, samples, offset, length ->
-                    readFiltered(take, from, samples, offset, length, warmRumble(take, from, source), source.repairClicks)
-                }, checkActive = checkActive)
+                val fileKey = "$prefix-$blockStart"
+                if (prefix != null) disk.read(fileKey, 1, count * 4)?.let { bytes ->
+                    if (bytes.size == 1 && bytes[0] == 0.toByte()) return@getOrPut FloatArray(count)
+                    if (bytes.size == count * 4) {
+                        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                        return@getOrPut FloatArray(count).also { samples -> buffer.get(samples) }
+                    }
+                }
+                val result = renderNoiseBlock(take, key, blockStart, count)
+                if (prefix != null) {
+                    val bytes = if (result.all { it == 0f }) byteArrayOf(0) else {
+                        val buffer = ByteBuffer.allocate(count * 4).order(ByteOrder.LITTLE_ENDIAN)
+                        buffer.asFloatBuffer().put(result)
+                        buffer.array()
+                    }
+                    disk.write(fileKey, bytes)
+                }
+                result
             }
             val offset = (cursor - blockStart).toInt()
-            val count = minOf(frames - written, block.size - offset)
-            block.copyInto(values, written, offset, offset + count)
-            written += count
+            val count = minOf(AUDIO_BLOCK.toLong(), end - cursor, (block.size - offset).toLong()).toInt()
+            block.copyInto(values, 0, offset, offset + count)
+            emit(values, count)
+            cursor += count
         }
     }
 
-    private fun noiseProfile(take: SourceTake, source: NoiseProfileKey): TakeNoiseProfile =
-        noiseProfiles.getOrPut(source) {
-            val room = take.roomToneTakeId?.let(files::find)?.takeIf { it.frameCount > 0L }
-            val measured = room?.let { measureRoomProfile(it, source.copy(takeId = it.id)) }
-            if (measured == null) TakeNoiseProfile(inferNoiseProfile(take, source), calibrated = false)
-            else {
-                val starts = roomProbeStarts(take.frameCount)
-                val profile = measureNoiseWindows(take, source, ROOM_PROBE_FRAMES, starts, retainSteadyAudio = true)
-                    .alignRoomProfile(measured, checkActive)
-                TakeNoiseProfile(profile, calibrated = true)
+    private fun renderNoiseBlock(take: SourceTake, key: NoiseRenderKey, blockStart: Long, count: Int): FloatArray {
+        val settings = key.settings
+        val automatic = settings.automatic || settings.speechIsolation
+        val clickAmount = if (automatic) 1f else settings.noiseReduction.toFloat()
+        val profile = noiseProfile(take, settings.rumbleHz)
+        val amount = if (automatic) profile?.automaticAmount() ?: 0f else settings.noiseReduction.toFloat()
+        val reducer = if (profile != null && amount > 0f) noiseReducers.getOrPut(key) {
+            SpectralNoiseReduction(profile, amount, automatic)
+        } else null
+        fun steady(from: Long, frames: Int): FloatArray {
+            fun read(at: Long, samples: FloatArray, offset: Int, length: Int) {
+                val rumble = warmRumble(take, at, settings.rumbleHz, clickAmount)
+                readFiltered(take, at, samples, offset, length, rumble, clickAmount)
+            }
+            return reducer?.render(from, frames, take.frameCount, ::read, checkActive)
+                ?: FloatArray(frames).also { read(from, it, 0, frames) }
+        }
+        val result = steady(blockStart, count)
+        if (automatic && context != null && DenoiseNative.available) {
+            val calibrated = profile?.source == NoiseProfileSource.ROOM_TONE
+            val mix = speechMixes.getOrPut(NoiseProfileKey(take.id, settings.rumbleHz)) {
+                automaticSpeechIsolationMix(take.frameCount, calibrated) { from, samples ->
+                    steady(from, samples.size).copyInto(samples)
+                }
+            }
+            val strength = if (settings.speechIsolation) maxOf(mix, speechIsolationMix(calibrated)) else mix
+            if (strength > 0f) {
+                var offset = 0
+                speechEnhancement.value?.render(take, settings.rumbleHz, blockStart, blockStart + count,
+                    sourceBuffer, reader = { from ->
+                        val rumble = warmRumble(take, from, settings.rumbleHz, clickAmount)
+                        val read: (Long, FloatArray, Int) -> Unit = { at, samples, size ->
+                            readFiltered(take, at, samples, 0, size, rumble, clickAmount)
+                        }
+                        read
+                    }) { samples, size ->
+                    for (i in 0 until size) {
+                        val isolated = samples[i]
+                        if (isolated.isFinite()) result[offset + i] += strength * (isolated - result[offset + i])
+                    }
+                    offset += size
+                }
             }
         }
+        return result
+    }
 
-    private fun measureRoomProfile(room: SourceTake, key: NoiseProfileKey): NoiseProfile? {
+    private fun noiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
+        val key = NoiseProfileKey(take.id, rumbleHz)
+        if (key in noiseProfiles) return noiseProfiles[key]
+        val room = take.roomToneTakeId?.let(files::find)?.takeIf { it.frameCount > 0L }
+        val shared = SourceNoiseKey(take, room, rumbleHz)
+        synchronized(sharedProfiles) {
+            if (shared in sharedProfiles) return sharedProfiles[shared].also { noiseProfiles[key] = it }
+        }
+        val diskKey = disk?.let { "profile-$NOISE_PROFILE_VERSION-" + sourceKey(take) + "-" + rumbleHz.toBits() }
+        val profile = diskKey?.let { disk.readNoiseProfile(it) } ?: measureNoiseProfile(take, room, rumbleHz)?.also {
+            if (diskKey != null) disk.writeNoiseProfile(diskKey, it)
+        }
+        synchronized(sharedProfiles) { sharedProfiles[shared] = profile }
+        noiseProfiles[key] = profile
+        return profile
+    }
+
+    private fun measureNoiseProfile(take: SourceTake, room: SourceTake?, rumbleHz: Double): NoiseProfile? {
+        val reference = room?.let {
+            try { measureRoomProfile(it, rumbleHz) } catch (_: java.io.IOException) { null }
+        }
+        val starts = roomProbeStarts(take.frameCount)
+        if (reference != null || starts.size >= 6) {
+            val measurement = NoiseProfileMeasurement(retainSteadyAudio = true,
+                detectGatedNoise = reference?.quietEnoughForGate != false)
+            measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, starts, measurement)
+            measurement.gatedProfile(reference?.referenceLevel)?.let { return it }
+            val fallback = if (reference == null) measurement.confirmedQuietProfile(checkActive)
+                else measurement.alignRoomProfile(reference, checkActive)
+            if (measurement.hasGateEvidence(reference?.referenceLevel)) {
+                // Sparse syllables can fall between the first probes. Check the gaps once,
+                // keeping every observation independent and the work bounded on long books.
+                val extra = starts.zipWithNext().mapNotNull { (a, b) ->
+                    if (b - a >= 2L * ROOM_PROBE_FRAMES) a + (b - a) / 2 else null
+                }
+                if (extra.isNotEmpty()) {
+                    measureNoiseWindows(take, rumbleHz, ROOM_PROBE_FRAMES, extra, measurement)
+                    measurement.gatedProfile(reference?.referenceLevel)?.let { return it }
+                }
+            }
+            if (fallback != null) return fallback
+        }
+        return inferNoiseProfile(take, rumbleHz)
+    }
+
+    private fun measureRoomProfile(room: SourceTake, rumbleHz: Double): NoiseProfile? {
+        val key = NoiseProfileKey(room.id, rumbleHz)
         if (key in roomProfiles) return roomProfiles[key]
         val length = minOf(room.frameCount, 15L * SAMPLE_RATE).toInt()
         val samples = FloatArray(length)
-        val rumble = warmRumble(room, 0L, key)
-        try {
-            readFiltered(room, 0L, samples, 0, length, rumble, key.repairClicks)
-        } catch (_: IOException) {
-            // Room tone is optional. A missing or truncated sample can be replaced by take analysis.
-            roomProfiles[key] = null
-            return null
-        }
+        val rumble = rumbleHz.takeIf { it > 0.0 }?.let(::RumbleFilter)
+        readFiltered(room, 0L, samples, 0, length, rumble, 1f)
         return measureRoomNoise(samples, checkActive).also { roomProfiles[key] = it }
     }
 
-    private fun inferNoiseProfile(take: SourceTake, source: NoiseProfileKey): NoiseProfile? {
+    private fun inferNoiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
         if (take.frameCount == 0L) return null
-        val probes = roomProbeStarts(take.frameCount)
-        if (probes.size >= 6) {
-            val confirmed = measureNoiseWindows(take, source, ROOM_PROBE_FRAMES, probes, retainSteadyAudio = true)
-                .confirmedQuietProfile(checkActive)
-            if (confirmed != null) return confirmed
-        }
         val length = minOf(take.frameCount, NOISE_PROFILE_GROUP.toLong()).toInt()
         val last = take.frameCount - length
         val windows = (take.frameCount / length).coerceIn(1, 20).toInt()
         val starts = List(windows) { last / maxOf(1, windows - 1) * it }
-        return measureNoiseWindows(take, source, length, starts).profile(inferred = true)
+        return measureNoiseWindows(take, rumbleHz, length, starts).profile(inferred = true)
     }
 
     private fun measureNoiseWindows(
-        take: SourceTake, source: NoiseProfileKey, length: Int, starts: List<Long>,
-        retainSteadyAudio: Boolean = false,
+        take: SourceTake, rumbleHz: Double, length: Int, starts: List<Long>,
+        measurement: NoiseProfileMeasurement = NoiseProfileMeasurement(),
     ): NoiseProfileMeasurement {
-        val measurement = NoiseProfileMeasurement(retainSteadyAudio)
         val values = FloatArray(length)
         for (start in starts) {
-            readFiltered(take, start, values, 0, length, warmRumble(take, start, source), source.repairClicks)
+            readFiltered(take, start, values, 0, length, warmRumble(take, start, rumbleHz, 1f), 1f)
             measurement.add(values, length)
         }
         return measurement
     }
 
-    private fun warmRumble(take: SourceTake, start: Long, source: NoiseProfileKey): RumbleFilter? {
-        if (source.rumbleHz == 0.0) return null
-        val filter = RumbleFilter(source.rumbleHz)
+    private fun warmRumble(take: SourceTake, start: Long, hz: Double, clickAmount: Float = 0f): RumbleFilter? {
+        if (hz == 0.0) return null
+        val filter = RumbleFilter(hz)
         var cursor = (start - SAMPLE_RATE / 2L).coerceAtLeast(0)
         while (cursor < start) {
+            checkActive()
             val count = minOf(AUDIO_BLOCK.toLong(), start - cursor).toInt()
-            readFiltered(take, cursor, warmupBuffer, 0, count, filter, source.repairClicks)
+            readInput(take, cursor, count, clickAmount)
+            for (index in 0 until count) filter.process(normalized(intermediate[index]).toDouble())
             cursor += count
         }
         return filter
@@ -585,33 +714,24 @@ private class RenderSession(
 
     private fun readFiltered(
         take: SourceTake, start: Long, values: FloatArray, offset: Int, count: Int, rumble: RumbleFilter?,
-        deClick: Boolean,
+        clickAmount: Float = 0f,
     ) {
-        val blockSize = if (deClick) AUDIO_BLOCK - 2 * CLICK_REPAIR_CONTEXT else AUDIO_BLOCK
         var done = 0
         while (done < count) {
             checkActive()
-            val frames = minOf(blockSize, count - done)
-            val at = start + done
-            val out = offset + done
-            if (deClick) {
-                val before = minOf(CLICK_REPAIR_CONTEXT.toLong(), at).toInt()
-                val after = minOf(CLICK_REPAIR_CONTEXT.toLong(), take.frameCount - at - frames).toInt()
-                val valid = before + frames + after
-                files.read(take, at - before, intermediate, valid)
-                repairClicks(intermediate, valid, before, frames, values, out)
-                if (rumble != null) for (i in out until out + frames) {
-                    values[i] = rumble.process(values[i].toDouble()).toFloat()
-                }
-            } else {
-                files.read(take, at, intermediate, frames)
-                for (i in 0 until frames) {
-                    val value = normalized(intermediate[i])
-                    values[out + i] = rumble?.process(value.toDouble())?.toFloat() ?: value
-                }
+            val frames = minOf(AUDIO_BLOCK, count - done)
+            readInput(take, start + done, frames, clickAmount)
+            for (index in 0 until frames) {
+                val value = normalized(intermediate[index])
+                values[offset + done + index] = rumble?.process(value.toDouble())?.toFloat() ?: value
             }
             done += frames
         }
+    }
+
+    private fun readInput(take: SourceTake, start: Long, frames: Int, clickAmount: Float) {
+        if (clickAmount > 0f) clickRepair.read(files, take, start, intermediate, frames, clickAmount)
+        else files.read(take, start, intermediate, frames)
     }
 
     private fun tempo(span: TimelineSpan, take: SourceTake): Tempo {
@@ -624,6 +744,15 @@ private class RenderSession(
             // A high-pass filter can overshoot before Sonic's PCM16 conversion.
             inputScale = if (cleanSpan) 0.5f else 1f,
             inputBuffer = tempoInput,
+            checkActive = checkActive,
+            disk = disk,
+            cacheKey = disk?.let {
+                val settings = cleanup.takeIf { cleanSpan }
+                val prefix = if (settings.reducesNoise()) "tempo-$NOISE_CACHE_VERSION-" else "tempo-"
+                prefix + sourceKey(take) + "-" + RenderDiskCache.digest(
+                    "${span.sourceStart}:${span.sourceEnd}:${span.playbackRate}:" +
+                        Json.encodeToString(settings))
+            },
         ) { from, to, sink ->
             source(take, span.sourceStart + from, span.sourceStart + to, sink, cleanSpan)
         }
@@ -696,7 +825,7 @@ private class RenderSession(
                 source(take, from, to, sink, span.cleanupEnabled != false)
             }
         } else {
-            processVoice(span, first, last, collect, tempo(handleSpan, take)::render)
+            processVoice(span, first, last, collect, read = tempo(handleSpan, take)::render)
         }
         return result
     }

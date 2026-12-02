@@ -10,10 +10,10 @@ import java.nio.ByteOrder
 internal const val AUDIO_BLOCK = 4096
 
 /** Reads logical take frames across immutable PCM16-LE chunk files. */
-internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
+internal class PcmFiles(filesDir: File, takes: List<SourceTake>, maxReadFrames: Int = AUDIO_BLOCK) : Closeable {
     private val root = filesDir.canonicalFile.toPath()
     private val takesById = takes.associate { it.id to TakeLayout(it) }
-    private val bytes = ByteArray(AUDIO_BLOCK * 2)
+    private val bytes = ByteArray(maxReadFrames * 2)
     private val shorts = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     private var openPath: String? = null
     private var openFile: RandomAccessFile? = null
@@ -25,7 +25,7 @@ internal class PcmFiles(filesDir: File, takes: List<SourceTake>) : Closeable {
     }
 
     fun read(take: SourceTake, start: Long, target: ShortArray, count: Int, targetOffset: Int = 0) {
-        require(start >= 0 && count in 0..AUDIO_BLOCK && targetOffset in 0..target.size - count)
+        require(start >= 0 && count in 0..shorts.capacity() && targetOffset in 0..target.size - count)
         val starts = takesById.getValue(take.id).starts
         require(start <= starts.last() - count)
         if (count == 0) return

@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -31,6 +33,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.narratr.data.ProjectSnapshot
@@ -179,30 +186,30 @@ internal fun OverlappingTakeDialog(overlaps: List<TakeRegion>, onDismiss: () -> 
 internal fun TimeDialog(title: String, position: Long, duration: Long, onDismiss: () -> Unit, onConfirm: (Long) -> Unit) {
     val initialFrame = rememberSaveable { position }
     val initialText = clock(initialFrame, true)
-    var timestamp by rememberSaveable { mutableStateOf(initialText) }
-    val input = if (timestamp == initialText) initialFrame else parseClock(timestamp)
+    var timestamp by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(initialText, selection = TextRange(0, initialText.length)))
+    }
+    val input = if (timestamp.text == initialText) initialFrame else parseClock(timestamp.text)
     val frame = input?.takeIf { it in 0..duration }
+    val invalid = timestamp.text.isNotBlank() && frame == null
+    val field = remember { FocusRequester() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = { TimestampField(timestamp, { timestamp = it }, "Book time", duration) },
+        text = {
+            OutlinedTextField(timestamp, onValueChange = { timestamp = it },
+                modifier = Modifier.fillMaxWidth().focusRequester(field),
+                label = { Text("Book time") }, singleLine = true, isError = invalid,
+                supportingText = {
+                    Text(if (invalid) "Enter a time from 0:00 to ${clock(duration, true)}."
+                        else "Enter seconds or a timestamp, such as 1:23:45.")
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { frame?.let(onConfirm) }))
+            LaunchedEffect(Unit) { field.requestFocus() }
+        },
         confirmButton = { TextButton(onClick = { frame?.let(onConfirm) }, enabled = frame != null) { Text("Go") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
-private fun TimestampField(value: String, onChange: (String) -> Unit, label: String, duration: Long) {
-    val frame = parseClock(value)
-    val invalid = value.isNotBlank() && (frame == null || frame > duration)
-    OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        label = { Text(label) },
-        isError = invalid,
-        supportingText = if (invalid) ({ Text("Enter a time from 0:00 to ${clock(duration, true)}.") }) else null,
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
     )
 }
 
@@ -239,6 +246,7 @@ internal fun EffectPlaybackButtons(
         }
     }
     if (listening?.preparing == true) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (playing && listening?.estimatedLevel == true) Text("Preview uses estimated loudness", style = MaterialTheme.typography.labelSmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(onClick = { toggle(true) }) {
             Text(if (playing && adjusted) "Stop" else "Play with effect")

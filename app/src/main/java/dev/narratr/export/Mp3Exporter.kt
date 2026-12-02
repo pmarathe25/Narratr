@@ -2,7 +2,9 @@ package dev.narratr.export
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -27,6 +29,7 @@ class Mp3Exporter(context: Context) {
     ): List<Uri> {
         val resolver = appContext.contentResolver
         val uris = mutableListOf<Uri>()
+        val disposable = mutableListOf<Uri>()
         try {
             return withContext(Dispatchers.IO) {
                 val exportContext = currentCoroutineContext()
@@ -47,17 +50,32 @@ class Mp3Exporter(context: Context) {
                             resolver, checkNotNull(treeRoot), "audio/mpeg", checkNotNull(name),
                         ) ?: throw IOException("Could not create $name in the selected folder.")
                     }
-                    uris.add(uri)
-                    val output = resolver.openOutputStream(uri, "wt")
-                        ?: throw IOException("Could not open the selected export destination.")
-                    output.use {
-                        file.inputStream().use { input ->
-                            while (true) {
-                                exportContext.ensureActive()
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                output.write(buffer, 0, count)
+                    // A picker can return an existing document. Only remove confirmed empty picker files on failure.
+                    val emptyPickerFile = destination is ExportDestination.WholeBook && destination.createdByPicker &&
+                        runCatching {
+                            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                                it.moveToFirst() && !it.isNull(0) && it.getLong(0) == 0L
                             }
+                        }.getOrNull() == true
+                    if (destination is ExportDestination.Sections || emptyPickerFile) disposable += uri
+                    uris.add(uri)
+                    exportContext.ensureActive()
+                    val descriptor = resolver.openFileDescriptor(uri, "wt")
+                        ?: throw IOException("Could not open the selected export destination.")
+                    ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
+                        try {
+                            file.inputStream().use { input ->
+                                while (true) {
+                                    exportContext.ensureActive()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    output.write(buffer, 0, count)
+                                }
+                            }
+                        } catch (failure: Exception) {
+                            // Providers using a reliable pipe can abandon the incomplete replacement.
+                            runCatching { descriptor.closeWithError("MP3 export interrupted") }
+                            throw failure
                         }
                     }
                 }
@@ -65,12 +83,8 @@ class Mp3Exporter(context: Context) {
             }
         } catch (error: Exception) {
             withContext(NonCancellable + Dispatchers.IO) {
-                val incomplete = when (destination) {
-                    is ExportDestination.Sections -> uris.asReversed()
-                    is ExportDestination.WholeBook -> if (destination.createdByPicker) listOf(destination.uri) else emptyList()
-                }
                 var deletionFailed = false
-                for (uri in incomplete) {
+                for (uri in disposable.asReversed()) {
                     try {
                         if (!DocumentsContract.deleteDocument(resolver, uri)) {
                             throw IOException("Could not remove an incomplete export.")

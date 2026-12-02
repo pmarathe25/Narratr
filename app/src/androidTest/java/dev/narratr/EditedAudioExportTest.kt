@@ -17,6 +17,25 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class EditedAudioExportTest {
+    @Test fun failedPreparationPreservesAnExistingPickerDocument() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val output = File.createTempFile("previous-export", ".mp3", context.cacheDir)
+        try {
+            val previous = byteArrayOf(1, 2, 3)
+            output.writeBytes(previous)
+            val problem = java.io.IOException("Missing source chunk")
+            val failure = runCatching {
+                Mp3Exporter(context).export(ExportDestination.WholeBook(Uri.fromFile(output), createdByPicker = true), 1) {
+                    throw problem
+                }
+            }.exceptionOrNull()
+            assertSame(problem, failure)
+            assertArrayEquals(previous, output.readBytes())
+        } finally {
+            output.delete()
+        }
+    }
+
     @Test
     fun editedPassageAcrossChunkAndSectionRendersAtRecordedPitchInBothMp3Modes() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

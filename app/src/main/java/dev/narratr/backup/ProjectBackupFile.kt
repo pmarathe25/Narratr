@@ -6,6 +6,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.syncDirectory
 import dev.narratr.data.validateSnapshot
 import dev.narratr.data.withoutLegacyCutVersions
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +76,9 @@ internal suspend fun restoreBackupAudio(
         val copy = project.copy(takes = project.takes.map { take ->
             take.copy(chunks = take.chunks.map { it.copy(relativePath = paths.getValue(it.relativePath)) })
         })
+        syncDirectory(directory)
+        syncDirectory(checkNotNull(directory.parentFile))
+        syncDirectory(context.filesDir)
         beforeCommit()
         currentCoroutineContext().ensureActive()
         return withContext(NonCancellable) {

@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import dev.narratr.audio.AudioRenderer
+import dev.narratr.data.coalesced
 import dev.narratr.data.CleanupSettings
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
@@ -127,14 +128,22 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<WindowKey, FloatArray>?): Boolean = size > 12
     }
 
-    fun key(book: ProjectSnapshot, start: Long, end: Long): WindowKey {
+    fun key(book: ProjectSnapshot, start: Long, end: Long) =
+        WindowKey(source(book, end - start > EXACT_PEAK_WINDOW), start, end)
+
+    fun source(book: ProjectSnapshot, overview: Boolean): Source {
         val timeline = book.timeline
+        if (overview) {
+            val spans = timeline.spans.map {
+                TimelineSpan(it.takeId, it.sourceStart, it.sourceEnd, rate = it.playbackRate, gainDb = it.gainDb)
+            }.coalesced()
+            return Source(book.id, spans, emptyList(), null, emptyList(), book.takes)
+        }
         val legacy = timeline.effects == null
         val sections = if (legacy && timeline.sections.any { it.cleanup != null }) {
             timeline.sections.map { it.frame to it.cleanup }
         } else emptyList()
-        val source = Source(book.id, timeline.spans, timeline.joins, timeline.cleanup.takeIf { legacy }, sections, book.takes)
-        return WindowKey(source, start, end)
+        return Source(book.id, timeline.spans, timeline.joins, timeline.cleanup.takeIf { legacy }, sections, book.takes)
     }
 
     suspend fun load(book: ProjectSnapshot, key: WindowKey): FloatArray {
@@ -145,7 +154,8 @@ internal class WaveformCache(private val renderer: AudioRenderer) {
         val peaks = withContext(Dispatchers.Default) {
             val scope = currentCoroutineContext()
             if (end - start > EXACT_PEAK_WINDOW) {
-                return@withContext renderer.waveformOverview(book, start, end, PEAK_COUNT) { scope.ensureActive() }
+                val overview = book.copy(timeline = book.timeline.copy(spans = key.source.spans))
+                return@withContext renderer.waveformOverview(overview, start, end, PEAK_COUNT) { scope.ensureActive() }
             }
             val result = FloatArray(PEAK_COUNT)
             val duration = end - start
@@ -224,7 +234,10 @@ internal fun Waveform(
     val savedStart = if (following) (visibleSavedEnd - length).coerceAtLeast(0)
         else (bucket - padding).coerceIn(0L, savedLimit)
     val savedEnd = if (following) visibleSavedEnd else minOf(savedLimit, bucket + length + 2 * padding)
-    val key = remember(book, savedStart, savedEnd) { cache.key(book, savedStart, savedEnd) }
+    val overview = savedEnd - savedStart > EXACT_PEAK_WINDOW
+    val source = remember(book.id, book.takes, book.timeline.spans, book.timeline.joins, book.timeline.cleanup,
+        book.timeline.sections, book.timeline.effects == null, overview) { cache.source(book, overview) }
+    val key = remember(source, savedStart, savedEnd) { WaveformCache.WindowKey(source, savedStart, savedEnd) }
     var wave by remember(key.source) { mutableStateOf<WaveformData?>(null) }
     var failed by remember(key) { mutableStateOf(false) }
     LaunchedEffect(key) {

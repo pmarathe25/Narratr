@@ -95,6 +95,7 @@ import dev.narratr.data.Section
 import dev.narratr.data.SourcePosition
 import dev.narratr.data.SourceTake
 import dev.narratr.data.TakeRegion
+import dev.narratr.data.sectionIndexAt
 import dev.narratr.data.TimelineLayout
 import dev.narratr.data.crossingTakeRegions
 import dev.narratr.data.intervals
@@ -135,6 +136,7 @@ private val PassageSaver = Saver<EffectScope?, String>(
     restore = { Json.decodeFromString(EffectScope.serializer(), it) },
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Editor(
     book: ProjectSnapshot,
@@ -210,9 +212,10 @@ internal fun Editor(
             section.frame < (book.timeline.sections.getOrNull(i + 1)?.frame ?: bookDuration)
         }
     }
-    val sectionAtPlayhead = timeline.sections.lastOrNull { it.frame <= position }
+    val sectionIndex = timeline.sections.sectionIndexAt(position)
+    val sectionAtPlayhead = timeline.sections.getOrNull(sectionIndex)
     val target = sectionAtPlayhead.takeIf { tab == ScopeTab.Section }
-    val targetEnd = target?.let { timeline.sections.getOrNull(timeline.sections.indexOf(it) + 1)?.frame } ?: bookDuration
+    val targetEnd = target?.let { timeline.sections.getOrNull(sectionIndex + 1)?.frame } ?: bookDuration
     val targetRange = Selection(target?.frame ?: 0, targetEnd)
     val passageEffects = remember(timeline.spans, timeline.effects, timeline.sections, timeline.cleanup) {
         timeline.effectRack().filter { it.scope.passage.isNotEmpty() }.groupBy { it.scope }
@@ -540,9 +543,10 @@ internal fun Editor(
         else crossingSwitch = TakeSwitch(regionId, versionId, overlaps)
     }
 
-    val currentSection = sections.lastOrNull { it.frame <= position }
+    val currentSectionIndex = sections.sectionIndexAt(position)
+    val currentSection = sections.getOrNull(currentSectionIndex)
     val sectionControls: @Composable () -> Unit = {
-        ScopeList("Section list", sections.size, sections.indexOfFirst { it.id == currentSection?.id }) { index ->
+        ScopeList("Section list", sections.size, currentSectionIndex) { index ->
             val section = sections[index]
             ScopeRow(section.title, clock(section.frame), section.id == currentSection?.id,
                 markerNumber = section.markerNumber, onChoose = { goToMarker(section.frame) }) {
@@ -611,6 +615,7 @@ internal fun Editor(
                             live?.mode == CaptureMode.Retake -> "Replacement"
                             live != null -> "Recording"
                             playing?.preparing == true -> "Preparing playback"
+                            playing?.estimatedLevel == true -> "Playing · estimated loudness"
                             playing != null -> "Playing"
                             total == 0L && regions.isNotEmpty() -> "No active audio"
                             total == 0L -> "Ready to record"
@@ -629,7 +634,7 @@ internal fun Editor(
                             if (live == null) {
                                 val colors = IconButtonDefaults.iconButtonColors(contentColor = MeterInk,
                                     disabledContentColor = MeterMuted.copy(alpha = .42f))
-                                IconButton(enabled = canEdit && total > 0 && sections.none { it.frame == position },
+                                IconButton(enabled = canEdit && total > 0 && currentSection?.frame != position,
                                     colors = colors, onClick = {
                                         val frame = position
                                         model.action { model.repository.addSection(id, frame = frame) }
@@ -656,11 +661,16 @@ internal fun Editor(
                             onCutSelection = { selectedRange?.let(::cutSelectedAudio) },
                             onOverlay = ::showOverlay,
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(clock(position, true).dropLast(2), Modifier.clickable(enabled = total > 0, onClickLabel = "Go to time") { tool = Tool.GoTo }
-                                .semantics { contentDescription = "Go to time" }.padding(vertical = 4.dp),
-                                color = MeterInk, style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum", fontSize = 38.sp))
-                            Spacer(Modifier.weight(1f))
+                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                            itemVerticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = total > 0, role = Role.Button,
+                                onClickLabel = "Go to time") { tool = Tool.GoTo }
+                                .semantics { contentDescription = "Go to time" }.heightIn(min = 48.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(clock(position, true).dropLast(2), color = MeterInk,
+                                    style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum", fontSize = 38.sp))
+                                if (total > 0) Icon(Icons.Default.Edit, null, Modifier.size(16.dp), tint = MeterMuted)
+                            }
                             Column(horizontalAlignment = Alignment.End) {
                                 if (status != null) Text(status, color = if (live != null) MeterLive else MeterMuted,
                                     style = MaterialTheme.typography.labelMedium)
@@ -713,6 +723,10 @@ internal fun Editor(
             }
             if (live == null) item {
                 EffectRack(book, effectScope, effectsRange, scopeLabel, canEdit, model,
+                    onOpenAtPlayhead = {
+                        if (playing != null) seek(position)
+                        position
+                    },
                     onChange = { effect, remove -> updateEffect { model.repository.changeEffect(id, effect, remove) } },
                 ) {
                     Column {
@@ -766,6 +780,7 @@ internal fun Editor(
 
     when (tool) {
         Tool.GoTo -> TimeDialog("Go to time", position, total, ::closeTool) {
+            if (selectedRange != null && it !in selectedRange.start until selectedRange.end) clearSelection()
             seek(it, true)
             closeTool()
         }

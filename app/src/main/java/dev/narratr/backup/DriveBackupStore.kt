@@ -211,7 +211,7 @@ internal class DriveBackupStore(
             if (missingAudio.isNotEmpty()) throw DriveBackupDataException("A backup audio file is missing.")
         }
 
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        val buffer = ByteArray(64 * 1024)
         return restoreBackupAudio(context, project, beforeCommit = { verifyFolder(folder) },
             keepProjectId = projectId != null, repository = repository) { path, target ->
             val audio = manifest.audio.getValue(path)
@@ -219,17 +219,16 @@ internal class DriveBackupStore(
             var total = 0L
             drive.download(audio.id) { input ->
                 target.outputStream().use { fileOutput ->
-                    val output = fileOutput.buffered()
+                    val scope = currentCoroutineContext()
                     while (true) {
-                        currentCoroutineContext().ensureActive()
+                        scope.ensureActive()
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
                         if (total > audio.bytes) throw DriveBackupDataException("A backup audio file changed size.")
-                        output.write(buffer, 0, count)
+                        fileOutput.write(buffer, 0, count)
                         hash.update(buffer, 0, count)
                     }
-                    output.flush()
                     fileOutput.fd.sync()
                 }
             }
@@ -256,7 +255,7 @@ internal class DriveBackupStore(
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create the backup journal.")
         val journal = UploadJournal(directory)
         var project = journal.plan() ?: current
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        val buffer = ByteArray(64 * 1024)
         snapshot@ while (true) {
             val key = journal.savePlan(project)
             val currentBackup = drive.files(folder.id, KIND to SNAPSHOT, PROJECT to projectId).toList()
@@ -408,9 +407,10 @@ internal class DriveBackupStore(
 
     private suspend fun hashFile(file: File, buffer: ByteArray): String {
         val hash = sha256()
+        val scope = currentCoroutineContext()
         file.inputStream().use { source ->
             while (true) {
-                currentCoroutineContext().ensureActive()
+                scope.ensureActive()
                 val count = source.read(buffer)
                 if (count < 0) break
                 hash.update(buffer, 0, count)

@@ -21,6 +21,75 @@ class EffectRackTest {
         assertEquals(listOf(true, false, true), auto.spans.map { it.processing?.automatic })
     }
 
+    @Test fun gainEditsKeepThePlayheadCrossfadeAndSectionOnTheSecondOccurrence() {
+        val clip = TimelineSpan("voice", 0, 100)
+        val second = SourcePosition("voice", 30)
+        val original = TimelineState(spans = listOf(clip, clip),
+            sections = listOf(Section("intro", "Intro", 0), Section("repeat", "Repeat", 130)),
+            joins = listOf(TimelineJoin(140, 4)), sectionPositions = mapOf("repeat" to second),
+            listeningFrame = 130, listeningPosition = second, effects = emptyList())
+        val effect = AudioEffect(EffectKind.GAIN, EffectScope(passage = listOf(SourceRange("voice", 25, 40))), 3.0)
+        val edited = original.changeEffect(effect)
+        for (state in listOf(edited, edited.changeEffect(effect, remove = true))) {
+            assertEquals(original.listeningFrame, state.listeningFrame)
+            assertEquals(original.sections, state.sections)
+            assertEquals(original.joins, state.joins)
+            assertEquals(original.sectionPositions, state.sectionPositions)
+            assertEquals(130L, TimelineLayout(state.spans).mapFrame(TimelineLayout(original.spans), 130L))
+        }
+    }
+
+    @Test fun compiledGainMatchesSourceAndSectionPrecedenceAtEveryFrame() {
+        val random = kotlin.random.Random(839)
+        val sources = listOf("first", "second")
+        val spans = List(20) {
+            val from = random.nextLong(45)
+            TimelineSpan(sources.random(random), from, from + random.nextLong(1, 35))
+        }
+        val sections = listOf(Section("a", "A", 0), Section("b", "B", 62), Section("c", "C", 150))
+        val effects = buildList {
+            add(AudioEffect(EffectKind.GAIN, EffectScope(), -2.0))
+            for (i in 0 until 40) {
+                val parts = List(3) {
+                    val from = random.nextLong(80)
+                    SourceRange(sources.random(random), from, from + random.nextLong(1, 16))
+                }
+                add(AudioEffect(EffectKind.GAIN, EffectScope(passage = parts), random.nextInt(-3, 4).toDouble(), enabled = i % 4 != 0))
+            }
+            add(AudioEffect(EffectKind.GAIN, EffectScope("b"), 2.0))
+        }
+        val state = TimelineState(spans = spans, sections = sections, effects = effects)
+        val resolved = state.resolveRack()
+        val before = TimelineLayout(spans)
+        val after = TimelineLayout(resolved.spans)
+        assertEquals(before.duration, after.duration)
+        val precedence = effects.sortedBy { it.scope.priority }
+        for (frame in 0 until before.duration) {
+            val source = requireNotNull(before.anchorAt(frame))
+            val section = sections.last { it.frame <= frame }
+            val expected = precedence.last { (_, scope) ->
+                (scope.sectionId == null || scope.sectionId == section.id) &&
+                    (scope.passage.isEmpty() || scope.passage.any { it.takeId == source.takeId && source.sourceFrame in it.from until it.until })
+            }
+            val piece = after.intersecting(frame, frame + 1).single()
+            assertEquals("gain at frame $frame", if (expected.enabled) expected.value else 0.0, piece.span.gainDb, 0.0)
+        }
+    }
+
+    @Test fun repeatingVisibleAudioDoesNotEraseAnOverrideOnMissingSourceAudio() {
+        val scope = EffectScope(passage = listOf(SourceRange("voice", 0, 100)))
+        val sectionGain = AudioEffect(EffectKind.GAIN, EffectScope("intro"), 3.0)
+        val local = sectionGain.copy(scope = scope)
+        val half = TimelineSpan("voice", 0, 50)
+        val state = TimelineState(spans = listOf(half, half), sections = listOf(
+            Section("intro", "Intro", 0), Section("next", "Next", 100),
+        ), effects = listOf(sectionGain, local))
+        val restored = state.resolveRack()
+        assertTrue(local in restored.effectRack())
+        val returned = restored.copy(spans = restored.spans + TimelineSpan("voice", 50, 100)).resolveRack()
+        assertEquals(3.0, returned.spans.last().gainDb, 0.0)
+    }
+
     @Test fun passageExtentsCountOverlappingSourceRangesOnlyOnce() {
         val layout = TimelineLayout(listOf(TimelineSpan("voice", 0, 100)))
         val scope = EffectScope(passage = listOf(
@@ -31,6 +100,23 @@ class EffectRackTest {
         ))
         assertEquals(listOf(FrameInterval(10, 60), FrameInterval(80, 90)), layout.intervals(scope, emptyList()))
         assertTrue(layout.intervals(EffectScope("deleted"), listOf(Section("intro", "Intro", 0))).isEmpty())
+    }
+
+    @Test fun sourceIndexRetainsRepeatedAudioAndAnchorsOnEitherSideOfCuts() {
+        val ordered = listOf(TimelineSpan("a", 20, 40), TimelineSpan("b", 10, 15), TimelineSpan("a", 50, 70))
+        val reordered = ordered + TimelineSpan("a", 10, 35)
+        for (spans in listOf(ordered, reordered)) {
+            val layout = TimelineLayout(spans)
+            for (frame in 0L..75) {
+                val anchor = SourcePosition("a", frame)
+                assertEquals(spans.frameOf(anchor), layout.frameOf(anchor))
+            }
+        }
+        val passage = EffectScope(passage = listOf(SourceRange("a", 25, 30)))
+        assertEquals(listOf(FrameInterval(5, 10), FrameInterval(60, 65)), TimelineLayout(reordered).intervals(passage, emptyList()))
+        val sections = listOf(Section("a", "A", 0), Section("b", "B", 50), Section("c", "C", 50))
+        assertEquals(0, sections.sectionIndexAt(49))
+        assertEquals(2, sections.sectionIndexAt(50))
     }
 
     @Test fun onlyCommittedPassageEffectsCreateSelectionMarkersAndUndoEntries() {

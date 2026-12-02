@@ -2,6 +2,7 @@ package dev.narratr.audio
 
 import androidx.annotation.Keep
 import dev.narratr.data.SAMPLE_RATE
+import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -21,7 +22,29 @@ data class MasteringProfile internal constructor(
     internal val gain: Float,
     internal val useLimiter: Boolean,
     internal val correction: Float,
+    internal val estimated: Boolean = false,
 )
+
+// Fixed binary fields also preserve the negative infinity used for silence.
+private const val PROFILE_BYTES = 3 * Double.SIZE_BYTES + 2 * Float.SIZE_BYTES + 2
+
+internal fun RenderDiskCache.readProfile(key: String): MasteringProfile? =
+    read(key, PROFILE_BYTES)?.let { bytes ->
+        with(ByteBuffer.wrap(bytes)) {
+            MasteringProfile(
+                sourceLufs = double, outputLufs = double, outputPeakDbtp = double,
+                gain = float, useLimiter = get() != 0.toByte(), correction = float, estimated = get() != 0.toByte(),
+            )
+        }
+    }
+
+internal fun RenderDiskCache.writeProfile(key: String, profile: MasteringProfile) {
+    val buffer = ByteBuffer.allocate(PROFILE_BYTES)
+    buffer.putDouble(profile.sourceLufs).putDouble(profile.outputLufs).putDouble(profile.outputPeakDbtp)
+        .putFloat(profile.gain).put(if (profile.useLimiter) 1 else 0).putFloat(profile.correction)
+        .put(if (profile.estimated) 1 else 0)
+    write(key, buffer.array())
+}
 
 internal fun measureMastering(targetLufs: Double = -19.0, render: ((FloatArray, Int) -> Unit) -> Unit): MasteringProfile {
     val original = measure(render)

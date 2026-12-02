@@ -202,7 +202,8 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
             cursor = end
         }
     }
-    private val byTake by lazy(LazyThreadSafetyMode.NONE) { placed.groupBy { it.span.takeId } }
+    internal val sourceIndex by lazy(LazyThreadSafetyMode.PUBLICATION) { SourceSpanIndex(placed) }
+
     val duration: Long = placed.lastOrNull()?.end ?: 0L
 
     private fun firstEndingAfter(frame: Long): Int {
@@ -229,19 +230,16 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
         )
     }
 
-    fun frameOf(anchor: SourcePosition?): Long? {
-        anchor ?: return null
-        val takeSpans = byTake[anchor.takeId].orEmpty()
-        val position = takeSpans.firstOrNull { anchor.sourceFrame in it.span.sourceStart until it.span.sourceEnd }
-            ?: takeSpans.lastOrNull { anchor.sourceFrame == it.span.sourceEnd }
-            ?: return null
-        return position.start + position.span.anchoredOffset(anchor)
-    }
+    fun frameOf(anchor: SourcePosition?): Long? = anchor?.let { sourceIndex.frameOf(it) }
 
     fun mapFrame(from: TimelineLayout, frame: Long): Long = when (frame) {
         0L -> 0L
         from.duration -> duration
-        else -> frameOf(from.anchorAt(frame)) ?: frame.coerceIn(0L, duration)
+        else -> {
+            val anchor = from.anchorAt(frame)
+            if (frame in 0 until duration && anchor == anchorAt(frame)) frame
+            else frameOf(anchor) ?: frame.coerceIn(0L, duration)
+        }
     }
 
     fun snapToSourceFrame(frame: Long): Long {
@@ -284,6 +282,61 @@ internal class TimelineLayout(val spans: List<TimelineSpan>) {
     }
 
     data class PlacedSpan(val span: TimelineSpan, val start: Long, val end: Long)
+}
+
+/** Source lookups also work on the pieces produced by splitting a timeline at section boundaries. */
+internal class SourceSpanIndex(placed: List<TimelineLayout.PlacedSpan>) {
+    private val byTake = placed.groupBy { it.span.takeId }.mapValues { TakeSpans(it.value) }
+
+    private class TakeSpans(val pieces: List<TimelineLayout.PlacedSpan>) {
+        // Repeated or reordered source material keeps its original timeline-order tie breaking.
+        val ordered = (1 until pieces.size).all { pieces[it - 1].span.sourceEnd <= pieces[it].span.sourceStart }
+
+        val sourceOrder = if (ordered) pieces else pieces.sortedBy { it.span.sourceStart }
+        private val furthestEnds = if (ordered) null else LongArray(pieces.size).apply {
+            var end = 0L
+            for (i in indices) {
+                end = maxOf(end, sourceOrder[i].span.sourceEnd)
+                this[i] = end
+            }
+        }
+
+        fun firstEndingAfter(source: Long): Int {
+            var low = 0
+            var high = pieces.size
+            while (low < high) {
+                val middle = low + (high - low) / 2
+                val end = furthestEnds?.get(middle) ?: pieces[middle].span.sourceEnd
+                if (end <= source) low = middle + 1 else high = middle
+            }
+            return low
+        }
+    }
+
+    /** Visit every occurrence, in increasing source order even when the timeline repeats a take. */
+    fun forSourceRange(range: SourceRange, visit: (TimelineLayout.PlacedSpan) -> Unit) {
+        val take = byTake[range.takeId] ?: return
+        val first = take.firstEndingAfter(range.from)
+        for (i in first until take.sourceOrder.size) {
+            val piece = take.sourceOrder[i]
+            if (piece.span.sourceStart >= range.until) break
+            if (piece.span.sourceEnd > range.from) visit(piece)
+        }
+    }
+
+    fun frameOf(anchor: SourcePosition): Long? {
+        val take = byTake[anchor.takeId] ?: return null
+        val frame = anchor.sourceFrame
+        val position = if (take.ordered) {
+            val i = take.firstEndingAfter(frame)
+            take.pieces.getOrNull(i)?.takeIf { frame >= it.span.sourceStart }
+                ?: take.pieces.getOrNull(i - 1)?.takeIf { frame == it.span.sourceEnd }
+        } else {
+            take.pieces.firstOrNull { frame in it.span.sourceStart until it.span.sourceEnd }
+                ?: take.pieces.lastOrNull { frame == it.span.sourceEnd }
+        } ?: return null
+        return position.start + position.span.anchoredOffset(anchor)
+    }
 }
 
 /** Resolve one anchor without building an index for a historical edit. */

@@ -37,6 +37,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
@@ -73,6 +75,69 @@ import org.junit.Test
 
 class StudioWorkflowTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun replacingAnEffectPreviewPlaysTheNewExcerptAndLeavesEditsUnchanged() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val model = StudioModel(app)
+        val frames = 4L * SAMPLE_RATE
+        val audio = File.createTempFile("effect-preview-", ".pcm", app.filesDir)
+        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk(audio.name, frames)), finished = true)
+        val book = ProjectSnapshot("preview", "Preview", listOf(take),
+            TimelineState(spans = listOf(TimelineSpan(take.id, 0, frames)), effects = emptyList()))
+        val gain = AudioEffect(EffectKind.GAIN, EffectScope(), 2.0)
+        val start = SAMPLE_RATE.toLong()
+        try {
+            audio.writeBytes(ByteArray((frames * 2).toInt()))
+            compose.runOnUiThread {
+                model.previewEffect(book, gain, Selection(0, start))
+                assertTrue(model.listening.value?.preparing == true)
+                model.stopPlayback()
+                assertEquals(null, model.listening.value)
+                model.previewEffect(book, gain.copy(enabled = false), Selection(start, frames))
+            }
+            val playing = runBlocking { withTimeout(20_000) {
+                model.listening.first { it?.preview == true && !it.preparing }
+            } }
+            assertTrue(requireNotNull(playing).frame >= start)
+            assertTrue(book.timeline.effects.orEmpty().isEmpty())
+            assertTrue(book.undo.isEmpty())
+        } finally {
+            compose.runOnUiThread { model.stopPlayback() }
+            audio.delete()
+        }
+    }
+
+    @Test fun searchKeepsTheQueryWhenReturningFromAnAudiobook() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val model = StudioModel(app)
+        val series = "Night journey ${UUID.randomUUID()}"
+        val books = runBlocking { (1..8).map { model.repository.createProject("$series · $it") } }
+        val book = books.first()
+        val title = book.title
+        try {
+            compose.setContent { NarratrApp(model) }
+            val search = compose.onNodeWithContentDescription("Search audiobooks")
+            compose.waitUntil(10_000) { runCatching { search.fetchSemanticsNode() }.isSuccess }
+            search.performClick()
+            val field = compose.onNode(hasSetTextAction())
+            field.performTextInput("no such title ${book.id}")
+            compose.onNodeWithText("No matching audiobooks").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Clear search").performClick()
+            field.performTextReplacement("  NIGHT journey  ")
+            field.performImeAction()
+            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(title))
+            compose.onNodeWithText(title).performClick()
+            val backToLibrary = compose.onNodeWithContentDescription("Audiobooks")
+            compose.waitUntil(15_000) { runCatching { backToLibrary.fetchSemanticsNode() }.isSuccess }
+            backToLibrary.performClick()
+            compose.waitUntil(15_000) { runCatching { compose.onNodeWithText(title).assertIsDisplayed() }.isSuccess }
+            compose.onNodeWithText("  NIGHT journey  ").assertExists()
+            compose.onNodeWithContentDescription("Close search").performClick()
+            search.assertIsDisplayed()
+        } finally {
+            runBlocking { books.forEach { model.repository.deleteProject(it.id) } }
+        }
+    }
 
     @Test fun libraryLongPressConfirmsDeletionAndCancelKeepsTheProject() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
@@ -182,6 +247,22 @@ class StudioWorkflowTest {
         }
     }
 
+    @Test fun goToTimeAcceptsAnHourTimestampAndRejectsInputPastTheEnd() {
+        val hour = 3600L * SAMPLE_RATE
+        var confirmed: Long? = null
+        compose.setContent {
+            TimeDialog("Go to time", hour / 2, hour * 2, {}) { confirmed = it }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextInput("2:00:01")
+        compose.onNodeWithText("Go").assertIsNotEnabled()
+        field.performImeAction()
+        assertEquals(null, confirmed)
+        field.performTextReplacement("1:23:45.5")
+        field.performImeAction()
+        compose.runOnIdle { assertEquals(5025L * SAMPLE_RATE + SAMPLE_RATE / 2, confirmed) }
+    }
+
     @Test fun jumpingToSectionMovesThePlayheadWithoutScrollingTheView() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val model = StudioModel(app)
@@ -215,8 +296,9 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Section").performScrollTo().performClick()
         compose.onNode(isDialog()).assertDoesNotExist()
         val inSections = hasAnyAncestor(hasContentDescription("Section list"))
-        compose.onNodeWithContentDescription("Section list").performScrollToNode(hasText("Target chapter"))
-        val destination = compose.onNode(inSections and hasText("Target chapter")).performScrollTo()
+        // On short screens the nested section list itself can be below the outer viewport.
+        compose.onNodeWithContentDescription("Section list").performScrollTo().performScrollToNode(hasText("Target chapter"))
+        val destination = compose.onNode(inSections and hasText("Target chapter")).performScrollTo().assertIsDisplayed()
         val rowBounds = destination.fetchSemanticsNode().boundsInRoot
         destination.performClick().assertIsSelected()
         assertEquals(rowBounds, destination.fetchSemanticsNode().boundsInRoot)
@@ -257,6 +339,9 @@ class StudioWorkflowTest {
         compose.onNodeWithText("0:35.0").assertExists()
         val inSections = hasAnyAncestor(hasContentDescription("Section list"))
         compose.onNode(inSections and hasText("Chapter two")).assertIsSelected()
+        compose.onNodeWithText("Normalization").performScrollTo().performClick()
+        compose.onNodeWithText("Preview from 0:35.0").assertExists()
+        compose.onNodeWithText("Cancel").performClick()
         compose.onNode(inSections and hasText("Opening")).performScrollTo().performClick()
         list.performScrollToNode(hasContentDescription("Section list"))
         compose.onNode(inSections and hasContentDescription("Rename Opening")).performClick()
@@ -267,11 +352,19 @@ class StudioWorkflowTest {
         compose.onNodeWithText("Loudness").performClick()
         compose.onNode(hasText("Opening") and hasAnyAncestor(isDialog())).assertExists()
         compose.onNodeWithText("+3.0 dB").assertExists()
+        compose.onNodeWithText("Preview from 0:00.0").assertExists()
         compose.onNodeWithText("Cancel").performClick()
         compose.onNodeWithText("Add effect").performScrollTo().performClick()
         compose.onNodeWithText("Noise reduction").performClick()
         compose.onNode(hasText("Auto") and hasAnyAncestor(isDialog())).assertIsSelected()
         compose.onNodeWithText("Speech isolation").performScrollTo().performClick().assertIsSelected()
+        val manual = compose.onNodeWithText("Manual")
+        manual.performScrollTo().performClick().assertIsSelected()
+        compose.onNodeWithContentDescription("Noise reduction").performSemanticsAction(SemanticsActions.SetProgress) { it(.73f) }
+        compose.onNodeWithText("73%").assertExists()
+        compose.onNode(hasText("Auto") and hasAnyAncestor(isDialog())).performScrollTo().performClick().assertIsSelected()
+        manual.performScrollTo().performClick().assertIsSelected()
+        compose.onNodeWithText("73%").assertExists()
         compose.onNodeWithText("Play with effect").assertExists()
         compose.onNodeWithText("Play without effect").assertExists()
         compose.onNodeWithText("Cancel").performClick()
@@ -411,7 +504,7 @@ class StudioWorkflowTest {
         val scope = mutableStateOf(chapter)
         compose.setContent {
             NarratrTheme {
-                EffectRack(book.value, scope.value, Selection(0, length), "First chapter", true, model,
+                EffectRack(book.value, scope.value, Selection(0, length), "First chapter", true, model, onOpenAtPlayhead = { 0L },
                     onChange = { effect, remove -> book.value = book.value.copy(timeline = book.value.timeline.changeEffect(effect, remove)) },
                     scopeControls = {})
             }

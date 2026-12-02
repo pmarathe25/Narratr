@@ -20,6 +20,21 @@ class RetakesTest {
         return prepared.keepVersion(id, prepared.pendingRetakes.getValue(id), 0.0, 0, true)
     }
 
+    @Test fun restoreRejectsCyclicTakeGroupsAndInvalidNormalizationReferences() {
+        val take = SourceTake("voice", TakeKind.RECORDING, listOf(PcmChunk("voice.pcm", 500)), finished = true)
+        val span = TimelineSpan(take.id, 0, 500)
+        val version = TakeVersion(ORIGINAL_TAKE_VERSION, listOf(span))
+        val group = TakeGroup("first", listOf(version))
+        val child = group.copy(id = "next", parent = TakeParent("first", version.id))
+        val state = TimelineState(spans = listOf(span), sections = listOf(Section("s", "Section", 0)))
+        val book = ProjectSnapshot("p", "Nested takes", listOf(take), state, takeGroups = listOf(group, child))
+        validateSnapshot(book)
+        assertTrue(runCatching { validateSnapshot(book.copy(takeGroups = listOf(
+            group.copy(parent = TakeParent("next", version.id)), child))) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { validateSnapshot(book.copy(timeline = state.copy(
+            effects = emptyList(), spans = listOf(span.copy(normalizationIndex = 7))))) }.exceptionOrNull() is IllegalArgumentException)
+    }
+
     @Test fun wholeBookCutCreatesNoTakeAndUndoRetainsTheOriginalEdits() {
         val marked = TimelineLayout(original.spans).passage(150, 250)
         val timeline = original.changeEffect(AudioEffect(EffectKind.GAIN, marked, -3.0))

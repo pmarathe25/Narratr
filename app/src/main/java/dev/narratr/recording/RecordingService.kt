@@ -52,7 +52,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -722,20 +721,6 @@ class RecordingService : Service() {
                 val draft = repository.getProject(projectId)?.takes?.firstOrNull { it.id == takeId } ?: return@withLock
                 require(draft.finished && draft.kind != TakeKind.RECORDING) { "Select a finished draft to discard." }
                 repository.discardTake(projectId, takeId)
-
-                try {
-                    val paths = draft.chunks.map { it.relativePath }.toSet()
-                    val directory = CaptureJournal.ownedFinishedDirectory(context.filesDir, takeId, paths) ?: return@withLock
-                    val shared = repository.referencesAudio(paths)
-                    if (!shared) {
-                        for (path in paths) File(directory, path.substringAfterLast('/')).delete()
-                        if (!directory.delete()) Log.w(TAG, "Could not remove discarded replacement $takeId")
-                    }
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: Exception) {
-                    Log.w(TAG, "Could not clean up discarded replacement $takeId", failure)
-                }
             }
         }
 

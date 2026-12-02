@@ -14,6 +14,7 @@ import dev.narratr.data.TakeKind
 import dev.narratr.data.TimelineEditor
 import dev.narratr.data.TimelineJoin
 import dev.narratr.data.TimelineSpan
+import dev.narratr.data.VoiceSettings
 import dev.narratr.data.TimelineState
 import dev.narratr.data.changeEffect
 import dev.narratr.data.effectRack
@@ -25,6 +26,7 @@ import dev.narratr.data.previewTake
 import dev.narratr.data.ORIGINAL_TAKE_VERSION
 import java.io.File
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.sin
@@ -78,6 +80,121 @@ class AudioRendererTest {
         assertArrayEquals(expected, rendered(renderer, book.copy(takes = listOf(linked, room))))
         File(temporary.root, "room.pcm").writeBytes(ByteArray(64))
         assertArrayEquals(expected, rendered(renderer, book.copy(takes = listOf(linked, room))))
+    }
+
+    @Test
+    fun seekingAndComparingEffectsNearTheEndOfTwoHoursHasBoundedPreparation() {
+        val frames = 2 * 3600L * SAMPLE_RATE
+        val file = temporary.newFile("two-hours.pcm")
+        val start = frames - SAMPLE_RATE
+        RandomAccessFile(file, "rw").use {
+            it.setLength(frames * 2)
+            it.seek(start * 2)
+            repeat(4096) { _ -> it.writeShort(0x0008) } // 2048 in little-endian PCM
+        }
+        val take = SourceTake("long", TakeKind.RECORDING, listOf(PcmChunk(file.name, frames)), finished = true)
+        val book = ProjectSnapshot("p", "Two hours", listOf(take), TimelineState(spans = listOf(TimelineSpan(take.id, 0, frames))))
+        val disk = temporary.newFolder("cache")
+        fun audition(project: ProjectSnapshot): Pair<Int, ShortArray> {
+            var checks = 0
+            var preparation = -1
+            val samples = mutableListOf<Short>()
+            AudioRenderer(temporary.root, disk).renderMastered(project,
+                { assertTrue("Preparation grew with file length", ++checks < 200) }, { preparation = checks },
+                start, start + 4096, playback = true) { data, count ->
+                for (i in 0 until count) samples += data[i]
+            }
+            assertEquals(4096, samples.size)
+            return preparation to samples.toShortArray()
+        }
+        val (cold, original) = audition(book)
+        assertTrue(cold > 0)
+        assertEquals(2048, original[1000].toInt())
+        val compressor = AudioEffect(EffectKind.COMPRESSOR, EffectScope(), 1.0)
+        val edited = book.copy(timeline = book.timeline.changeEffect(compressor))
+        assertTrue(audition(edited).first > 0)
+        val (warm, undo) = audition(book)
+        assertEquals(0, warm)
+        assertArrayEquals(original, undo)
+    }
+
+    @Test
+    fun sampledPlaybackCannotSupplyAnExportProfileAndExactMeasurementSurvivesReopen() {
+        val frames = 61L * SAMPLE_RATE
+        val file = temporary.newFile("mostly-quiet.pcm")
+        RandomAccessFile(file, "rw").use {
+            it.setLength(frames * 2)
+            val head = ByteArray(2 * SAMPLE_RATE)
+            java.nio.ByteBuffer.wrap(head).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                .put(ShortArray(SAMPLE_RATE) { tone(it, 380, 4200) })
+            it.write(head)
+        }
+        val take = SourceTake("t", TakeKind.RECORDING, listOf(PcmChunk(file.name, frames)), finished = true)
+        val book = ProjectSnapshot("p", "Levels", listOf(take), TimelineState(spans = listOf(TimelineSpan(take.id, 0, frames))))
+        val disk = temporary.newFolder("profiles")
+        fun excerpt(playback: Boolean): Pair<Int, ShortArray> {
+            var reads = 0
+            var before = -1
+            val pcm = mutableListOf<Short>()
+            AudioRenderer(temporary.root, disk).renderMastered(book, { reads++ }, { before = reads },
+                end = 4096, playback = playback) { data, count -> for (i in 0 until count) pcm += data[i] }
+            return before to pcm.toShortArray()
+        }
+        val (sampledReads, estimate) = excerpt(true)
+        val (exactReads, exact) = excerpt(false)
+        assertTrue(exactReads > sampledReads)
+        assertTrue(!exact.contentEquals(estimate))
+        val (warmReads, listen) = excerpt(true)
+        assertEquals(0, warmReads)
+        assertArrayEquals(exact, listen)
+    }
+
+    @Test
+    fun cachedCleanupAndTempoAreReusableAcrossEditsAndRecoverFromEvictionOrCorruption() {
+        val take = source(temporary.root, "speech", 4 * SAMPLE_RATE) { tone(it, 400, 1200) }
+        val state = TimelineState(spans = listOf(TimelineSpan(take.id, 0, take.frameCount, rate = 1.2)),
+            cleanup = CleanupSettings(80.0, .6), normalizationLufs = null)
+        val book = ProjectSnapshot("p", "Cache", listOf(take), state)
+        val disk = temporary.newFolder("renders")
+        fun excerpt(project: ProjectSnapshot): Pair<Int, ShortArray> {
+            var checks = 0
+            val result = mutableListOf<Short>()
+            AudioRenderer(temporary.root, disk).render(project, SAMPLE_RATE.toLong(), SAMPLE_RATE + 1024L,
+                checkActive = { checks++ }) { samples, count -> for (i in 0 until count) result += samples[i] }
+            return checks to result.toShortArray()
+        }
+        val (cold, original) = excerpt(book)
+        val (warm, cached) = excerpt(book)
+        assertArrayEquals(original, cached)
+        assertTrue(warm < cold)
+        val gain = book.copy(timeline = state.copy(spans = state.spans.map { it.copy(gainDb = -6.0) }))
+        val (gainReads, adjusted) = excerpt(gain)
+        assertEquals(warm, gainReads)
+        assertEquals(-6.0, 10 * log10(energy(adjusted) / energy(original)), .05)
+        val replaced = book.copy(takes = listOf(source(temporary.root, "other", 4 * SAMPLE_RATE) {
+            tone(it, 250, 3400)
+        }.copy(id = take.id)))
+        val expected = rendered(AudioRenderer(temporary.root), replaced, SAMPLE_RATE.toLong(), SAMPLE_RATE + 1024L)
+        assertTrue(!original.contentEquals(expected))
+        assertArrayEquals(expected, excerpt(replaced).second)
+        // Damage complete entries without changing their length.
+        disk.walk().filter { it.isFile }.forEach { file ->
+            RandomAccessFile(file, "rw").use { entry ->
+                val last = entry.length() - 1
+                entry.seek(last)
+                val byte = entry.read()
+                entry.seek(last)
+                entry.write(byte xor 255)
+            }
+        }
+        val (rebuilt, repaired) = excerpt(book)
+        assertTrue(rebuilt > warm)
+        assertArrayEquals(original, repaired)
+        val openSession = RenderDiskCache(disk, book.id)
+        RenderDiskCache(disk, book.id).removeProject()
+        openSession.write("stale", byteArrayOf(1))
+        assertTrue(disk.walk().none { it.isFile })
+        assertArrayEquals(original, excerpt(book).second)
     }
 
     @Test
@@ -367,6 +484,223 @@ class AudioRendererTest {
     }
 
     @Test
+    fun reopenedBookReusesTheMeasuredNoiseProfileAtANewPositionAndStrength() {
+        val root = temporary.root
+        val disk = temporary.newFolder("cache")
+        val random = Random(731)
+        fun background(i: Int) = tone(i, 910, 1050) + random.nextInt(-300, 301)
+        val room = source(root, "room", 2 * SAMPLE_RATE, TakeKind.ROOM_TONE) { background(it).toShort() }
+        val take = source(root, "narration", 3 * SAMPLE_RATE) { (tone(it, 230, 2400) + background(it)).toShort() }
+            .copy(roomToneTakeId = room.id)
+        val state = TimelineState(spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(80.0, 0.7))
+        val book = ProjectSnapshot("p", "Profile reuse", listOf(room, take), state)
+        rendered(AudioRenderer(root, disk), book, 0, 512)
+        val edited = book.copy(timeline = state.copy(cleanup = CleanupSettings(80.0, automatic = true)))
+        fun excerpt(renderer: AudioRenderer, project: ProjectSnapshot): Pair<ShortArray, Int> {
+            val samples = ShortArray(1024)
+            var offset = 0
+            var checks = 0
+            renderer.render(project, 2L * SAMPLE_RATE, 2L * SAMPLE_RATE + samples.size, checkActive = { checks++ }) { pcm, size ->
+                pcm.copyInto(samples, offset, 0, size)
+                offset += size
+            }
+            assertEquals(samples.size, offset)
+            return samples to checks
+        }
+        val (expected, cold) = excerpt(AudioRenderer(root), edited)
+        val (output, warm) = excerpt(AudioRenderer(root, disk), edited)
+        assertArrayEquals(expected, output)
+        assertTrue("New strength and passage should reuse calibration ($warm vs $cold)", warm < cold)
+        val newRoom = source(root, "other-room", 2 * SAMPLE_RATE, TakeKind.ROOM_TONE) { 0 }
+        val swapped = edited.copy(takes = listOf(take, newRoom.copy(id = room.id)))
+        val changed = excerpt(AudioRenderer(root, disk), swapped).first
+        assertTrue(!changed.contentEquals(output))
+        assertArrayEquals(excerpt(AudioRenderer(root), swapped).first, changed)
+    }
+
+    @Test
+    fun adjacentVoiceEditsKeepSeekAndExportInAgreement() {
+        val voice = VoiceSettings(compression = .8, deEssing = .5)
+        val take = source(temporary.root, "voice-edits", 4 * SAMPLE_RATE) {
+            tone(it, 300, 11000 + 6000 * ((it / 4600) % 2))
+        }
+        val other = source(temporary.root, "second-voice", 4 * SAMPLE_RATE) { tone(it, 3000, 2000) }
+        val stride = SAMPLE_RATE / 4L
+        val spans = List(16) { i ->
+            TimelineSpan(if (i == 10) other.id else take.id, i * stride, (i + 1) * stride,
+                gainDb = if (i % 2 == 0) -3.0 else 1.0, voice = if (i == 13) null else voice)
+        }
+        for (rate in listOf(1.0, 1.25)) {
+            val book = ProjectSnapshot("p", "Voice", listOf(take, other), TimelineState(spans = spans.map { it.copy(rate = rate) }))
+            val renderer = AudioRenderer(temporary.root)
+            val full = rendered(renderer, book)
+            val step = book.timeline.spans.first().frameCount.toInt()
+            for (index in 1 until spans.size) {
+                val start = index * step + 7
+                assertArrayEquals(full.copyOfRange(start, start + 128), rendered(renderer, book, start.toLong(), start + 128L))
+            }
+        }
+    }
+
+    @Test
+    fun cachedDigitalSilenceLeavesSurroundingAudioIntact() {
+        val random = Random(132)
+        val room = source(temporary.root, "room-silence", SAMPLE_RATE, TakeKind.ROOM_TONE) { random.nextInt(-300, 301).toShort() }
+        val take = source(temporary.root, "pauses", 5 * NOISE_RENDER_BLOCK) { i ->
+            if (i < NOISE_RENDER_BLOCK || i >= 4 * NOISE_RENDER_BLOCK) tone(i, 415, 4000) else 0
+        }.copy(roomToneTakeId = room.id)
+        val book = ProjectSnapshot("p", "Pauses", listOf(room, take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), cleanup = CleanupSettings(noiseReduction = .75)))
+        val disk = temporary.newFolder("pause-cache")
+        val expected = rendered(AudioRenderer(temporary.root), book)
+        assertArrayEquals(expected, rendered(AudioRenderer(temporary.root, disk), book))
+        assertTrue(disk.walk().any { it.isFile && it.length() == 5L })
+        assertTrue(expected.copyOfRange(2 * NOISE_RENDER_BLOCK, 3 * NOISE_RENDER_BLOCK).all { it == 0.toShort() })
+        assertArrayEquals(expected, rendered(AudioRenderer(temporary.root, disk), book))
+    }
+
+    @Test
+    fun staticBurstsAtChunkBoundariesAreRepairedWithoutErasingTonalTransients() {
+        val random = Random(15021)
+        val clean = ShortArray(3 * AUDIO_BLOCK) { i ->
+            (tone(i, 211, 1800) + if (i in 2000 until 2080) tone(i, 12000, 8000).toInt() else 0).toShort()
+        }
+        val start = AUDIO_BLOCK - 48
+        val end = start + 98
+        val damaged = clean.copyOf()
+        for (i in start until end) damaged[i] = (clean[i] + random.nextInt(-14000, 14001)).toShort()
+        val first = source(temporary.root, "burst1", AUDIO_BLOCK) { damaged[it] }
+        val second = source(temporary.root, "burst2", damaged.size - AUDIO_BLOCK) { damaged[AUDIO_BLOCK + it] }
+        val take = first.copy(chunks = first.chunks + second.chunks)
+        PcmFiles(temporary.root, listOf(take), MicClickRepair.INPUT_CAPACITY).use { files ->
+            val repair = MicClickRepair()
+            fun read(from: Int, length: Int, strength: Float = 1f) = ShortArray(length).also {
+                repair.read(files, take, from.toLong(), it, length, strength)
+            }
+            val whole = ShortArray(clean.size)
+            for (i in clean.indices step AUDIO_BLOCK) read(i, AUDIO_BLOCK).copyInto(whole, i)
+            fun error(data: ShortArray) = (start until end).sumOf { i ->
+                val delta = data[i].toDouble() - clean[i]
+                delta * delta
+            }
+            assertTrue("Static burst residual error", error(whole) < 0.12 * error(damaged))
+            assertArrayEquals(clean.copyOfRange(1900, 2200), whole.copyOfRange(1900, 2200))
+            for (from in start - 12 until end + 12) {
+                assertArrayEquals(whole.copyOfRange(from, from + 19), read(from, 19))
+            }
+            val half = read(start, end - start, 0.5f)
+            for (i in half.indices) assertTrue(kotlin.math.abs(half[i] * 2 - whole[start + i] - damaged[start + i]) <= 2)
+        }
+    }
+
+    @Test
+    fun steadyTrebleHissFallsDuringGapsWithoutTakingTheQuietVoiceWithIt() {
+        val random = Random(391)
+        var low = 0.0
+        val duration = 4 * SAMPLE_RATE
+        val voice = ShortArray(duration)
+        val take = source(temporary.root, "treble-hiss", duration) { i ->
+            val n = random.nextInt(-1400, 1401)
+            low += 0.24 * (n - low)
+            if (i % SAMPLE_RATE > SAMPLE_RATE / 2) {
+                voice[i] = (tone(i, 227, 1100) + tone(i, 681, 500)).toShort()
+            }
+            (voice[i] + n - 0.85 * low).toInt().toShort()
+        }
+        val book = ProjectSnapshot("hiss", "Quiet speech", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), cleanup = CleanupSettings(automatic = true)))
+        val renderer = AudioRenderer(temporary.root)
+        val raw = rendered(renderer, book, cleaned = false)
+        val clean = rendered(renderer, book)
+        val quiet = 3000 until SAMPLE_RATE / 2 - 3000
+        val hissRatio = quiet.sumOf { clean[it].toDouble() * clean[it] } /
+            quiet.sumOf { raw[it].toDouble() * raw[it] }
+        val speechLevel = clean.indices.sumOf { clean[it].toDouble() * voice[it] } / voice.sumOf { it.toDouble() * it }
+        assertTrue("Residual hiss power $hissRatio", hissRatio < 0.075)
+        assertTrue("Quiet voice level $speechLevel", speechLevel in 0.92..1.08)
+    }
+
+    @Test
+    fun suppressionFollowsBroadbandStaticSurgesAndPreservesSibilants() {
+        val random = Random(829)
+        val room = source(temporary.root, "hiss", 2 * SAMPLE_RATE, TakeKind.ROOM_TONE) { random.nextInt(-700, 701).toShort() }
+        val length = 4 * SAMPLE_RATE
+        val consonants = ShortArray(length)
+        val clean = ShortArray(length)
+        var last = 0
+        val mic = source(temporary.root, "surges", length) { i ->
+            val phase = i % 24000
+            val breath = random.nextInt(-1700, 1701)
+            if (phase in 12000 until 15200) consonants[i] = (breath - last).toShort()
+            last = breath
+            clean[i] = (tone(i, 193, 1300) + consonants[i]).toShort()
+            val level = if (phase in 2700 until 5600) 5 else 1
+            (clean[i] + level * random.nextInt(-700, 701)).toShort()
+        }.copy(roomToneTakeId = room.id)
+        val book = ProjectSnapshot("static", "Bursts", listOf(room, mic), TimelineState(
+            spans = listOf(TimelineSpan(mic.id, 0, mic.frameCount)), cleanup = CleanupSettings(automatic = true)))
+        val renderer = AudioRenderer(temporary.root)
+        val raw = rendered(renderer, book, cleaned = false)
+        val output = rendered(renderer, book)
+        fun surgeError(data: ShortArray) = data.indices.sumOf { i ->
+            val delta = if (i % 24000 in 2700 until 5600) data[i].toDouble() - clean[i] else 0.0
+            delta * delta
+        }
+        val residual = surgeError(output) / surgeError(raw)
+        val projection = consonants.indices.sumOf { (output[it] - tone(it, 193, 1300)).toDouble() * consonants[it] } /
+            consonants.sumOf { it.toDouble() * it }
+        val surgeFrames = clean.indices.filter { it % 24000 in 2700 until 5600 }
+        val voiceLevel = surgeFrames.sumOf { output[it] * clean[it].toDouble() } /
+            surgeFrames.sumOf { clean[it].toDouble() * clean[it] }
+        assertTrue("Sustained voice should survive the surge, level $voiceLevel", voiceLevel in 0.90..1.10)
+        assertTrue("Static surge residual $residual", residual < 0.17)
+        assertTrue("Sibilant level $projection", projection in 0.84..1.07)
+        val from = NOISE_RENDER_BLOCK.toLong() - 191
+        assertArrayEquals(output.copyOfRange(from.toInt(), from.toInt() + 4096), rendered(renderer, book, from, from + 4096))
+    }
+
+    @Test
+    fun cleanupRepairsIsolatedClicksAcrossFilesBlocksAndSeeks() {
+        val root = temporary.root
+        val seam = AUDIO_BLOCK
+        val clean = ShortArray(NOISE_RENDER_BLOCK + 256) { i ->
+            when (i) {
+                in 900..946 -> (800 * (i - 923)).toShort() // A click here lands on a steep slope.
+                in 1400..1499 -> 12000 // A sustained, sharp onset.
+                in 2000..2500 -> tone(i, 7800, 6000) // A short burst of high-frequency content.
+                else -> tone(i, 220, 1800)
+            }
+        }
+        val noisy = clean.copyOf()
+        val clicks = listOf(501..501, 921..927, seam - 2..seam + 4, NOISE_RENDER_BLOCK - 3..NOISE_RENDER_BLOCK + 4)
+        for (range in clicks) for (i in range) {
+            noisy[i] = (noisy[i] + if (i == 501 || i in 921..927 || i % 2 == 0) 15000 else -12000).toShort()
+        }
+        val room = source(root, "quiet", AUDIO_BLOCK, TakeKind.ROOM_TONE) { 0 }
+        val first = source(root, "part1", seam) { noisy[it] }
+        val second = source(root, "part2", noisy.size - seam) { noisy[seam + it] }
+        val voice = first.copy(chunks = first.chunks + second.chunks, roomToneTakeId = room.id)
+        val state = TimelineState(spans = listOf(TimelineSpan(voice.id, 0, voice.frameCount)),
+            cleanup = CleanupSettings(automatic = true))
+        val book = ProjectSnapshot("p", "Clicks", listOf(room, voice), state)
+        val renderer = AudioRenderer(root)
+        val output = rendered(renderer, book)
+        val half = rendered(renderer, book.copy(timeline = state.copy(cleanup = CleanupSettings(noiseReduction = 0.5))))
+        for (i in clean.indices) {
+            if (clicks.any { i in it }) {
+                assertEquals("auto at $i", clean[i].toDouble(), output[i].toDouble(), 18.0)
+                assertEquals("manual at $i", (clean[i] + noisy[i]) / 2.0, half[i].toDouble(), 10.0)
+            } else assertEquals("undamaged frame $i", clean[i], output[i])
+        }
+        for (range in clicks) {
+            val start = range.last.toLong()
+            assertArrayEquals(output.copyOfRange(range.last, range.last + 20), rendered(renderer, book, start, start + 20))
+        }
+        assertArrayEquals(noisy, rendered(renderer, book, cleaned = false))
+    }
+
+    @Test
     fun roomToneReducesSteadyBackgroundWithoutMutatingSource() {
         val root = temporary.root
         val room = source(root, "room", SAMPLE_RATE, TakeKind.ROOM_TONE) { tone(it, 180, 800) }
@@ -490,6 +824,172 @@ class AudioRendererTest {
             assertEquals(range.size, offset)
             assertArrayEquals(range, playbackOrExport)
         }
+    }
+
+    @Test
+    fun micGainChangesDuringATakeDoNotBringBackHissOrBuryQuietSpeech() {
+        val length = 6 * SAMPLE_RATE
+        val random = Random(405)
+        var lowPass = 0.0
+        fun micNoise(): Double {
+            lowPass += 0.32 * (random.nextInt(-1500, 1501) - lowPass)
+            return lowPass
+        }
+        val room = source(temporary.root, "preamp", 2 * SAMPLE_RATE, TakeKind.ROOM_TONE) { micNoise().toInt().toShort() }
+        val speech = ShortArray(length) { frame ->
+            if (frame / SAMPLE_RATE != 1 && frame / SAMPLE_RATE != 4) 0 else {
+                val envelope = 0.65 + 0.35 * sin(2 * PI * 3 * frame / SAMPLE_RATE)
+                ((tone(frame, 179, 1250) + tone(frame, 537, 620) + tone(frame, 1253, 240)) * envelope).toInt().toShort()
+            }
+        }
+        val mic = source(temporary.root, "mic-agc", length) { frame ->
+            val gain = if (frame < 3 * SAMPLE_RATE) 1 else 3
+            (speech[frame] + micNoise() * gain).toInt().toShort()
+        }
+        val renderer = AudioRenderer(temporary.root)
+        for (calibration in listOf(room.id, null)) {
+            val take = mic.copy(roomToneTakeId = calibration)
+            val book = ProjectSnapshot("agc", "Changing hiss", listOf(room, take), TimelineState(
+                spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+                cleanup = CleanupSettings(automatic = true), normalizationLufs = null))
+            val raw = rendered(renderer, book, cleaned = false)
+            val clean = rendered(renderer, book)
+            val pause = 5 * SAMPLE_RATE + 2400 until length - 2400
+            val spoken = 4 * SAMPLE_RATE + 2400 until 5 * SAMPLE_RATE - 2400
+            fun error(data: ShortArray, range: IntRange) = range.sumOf {
+                val delta = data[it].toDouble() - speech[it]
+                delta * delta
+            }
+            val pauseRatio = error(clean, pause) / error(raw, pause)
+            val speechRatio = error(clean, spoken) / error(raw, spoken)
+            val projection = spoken.sumOf { clean[it].toDouble() * speech[it] } /
+                spoken.sumOf { speech[it].toDouble() * speech[it] }
+            assertTrue("Raised hiss in pause, room=$calibration, power ratio=$pauseRatio", pauseRatio < 0.30)
+            assertTrue("Raised hiss under speech, room=$calibration, error ratio=$speechRatio", speechRatio < 0.45)
+            assertTrue("Quiet speech level, room=$calibration, projection=$projection", kotlin.math.abs(20 * log10(projection)) < 1.0)
+            val seek = 6L * NOISE_RENDER_BLOCK - 197
+            assertArrayEquals(clean.copyOfRange(seek.toInt(), seek.toInt() + 4096), rendered(renderer, book, seek, seek + 4096))
+        }
+    }
+
+    @Test
+    fun mutedPhonePausesDoNotHideHissUnderSyllables() {
+        val random = Random(1649)
+        val length = 12 * SAMPLE_RATE
+        val vowel = ShortArray(length)
+        var hiss = 0.0
+        var phase = 0.0
+        val mic = source(temporary.root, "gated-phone", length) { i ->
+            val t = i.toDouble() / SAMPLE_RATE
+            val inPhrase = i % 62400 < 35520
+            val syllable = i % 11040
+            phase += 2 * PI * (171 + 21 * sin(2 * PI * 3.1 * t)) / SAMPLE_RATE
+            if (inPhrase && syllable < 6000) {
+                val envelope = sin(PI * syllable / 6000)
+                vowel[i] = (envelope * (3600 * sin(phase) + 1500 * sin(3 * phase) + 660 * sin(7 * phase))).toInt().toShort()
+            }
+            hiss += 0.36 * (random.nextInt(-3300, 3301) - hiss)
+            (vowel[i] + if (inPhrase) hiss else hiss * 0.015).toInt().toShort()
+        }
+        val room = source(temporary.root, "gated-room", SAMPLE_RATE, TakeKind.ROOM_TONE) { 0 }
+        val comfort = source(temporary.root, "comfort-noise", SAMPLE_RATE, TakeKind.ROOM_TONE) { random.nextInt(-18, 19).toShort() }
+        for (roomId in listOf(room.id, comfort.id, null)) {
+            val take = mic.copy(roomToneTakeId = roomId)
+            val book = ProjectSnapshot("phone", "Phrases", listOf(room, comfort, take), TimelineState(
+                spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+                cleanup = CleanupSettings(automatic = true), normalizationLufs = null))
+            val cache = File(temporary.root, "gated-cache")
+            val renderer = AudioRenderer(temporary.root, cache)
+            val raw = rendered(renderer, book, cleaned = false)
+            val clean = rendered(renderer, book)
+            var inputError = 0.0
+            var outputError = 0.0
+            var speechPower = 0.0
+            var projection = 0.0
+            for (i in vowel.indices) if (vowel[i] != 0.toShort()) {
+                val target = vowel[i].toDouble()
+                inputError += (raw[i] - target) * (raw[i] - target)
+                outputError += (clean[i] - target) * (clean[i] - target)
+                speechPower += target * target
+                projection += clean[i] * target
+            }
+            assertTrue("Noise under syllables, room=$roomId: ${outputError / inputError}", outputError < 0.65 * inputError)
+            assertTrue("Speech level, room=$roomId: ${projection / speechPower}", projection / speechPower in 0.92..1.08)
+            val start = 4L * NOISE_RENDER_BLOCK - 795
+            assertArrayEquals(clean.copyOfRange(start.toInt(), start.toInt() + 3000), rendered(renderer, book, start, start + 3000))
+            assertArrayEquals(clean.copyOfRange(start.toInt(), start.toInt() + 3000),
+                rendered(AudioRenderer(temporary.root, cache), book, start, start + 3000))
+        }
+    }
+
+    @Test
+    fun recurringBreathySoundsSeparatedFromCleanVowelsAreNotAMicNoiseFloor() {
+        val measurement = NoiseProfileMeasurement(detectGatedNoise = true)
+        val random = Random(910)
+        repeat(8) { probe ->
+            measurement.add(FloatArray(ROOM_PROBE_FRAMES), ROOM_PROBE_FRAMES)
+            val phrase = FloatArray(ROOM_PROBE_FRAMES) { i ->
+                if (i < ROOM_PROBE_FRAMES / 2) random.nextDouble(-0.05, 0.05).toFloat()
+                else (0.16 * sin(2 * PI * (147 + probe * 9) * i / SAMPLE_RATE)).toFloat()
+            }
+            measurement.add(phrase, phrase.size)
+        }
+        assertNull(measurement.gatedProfile())
+    }
+
+    @Test
+    fun continuousNarrationCanRevealDiffuseMicHissWithoutAQuietSample() {
+        val length = 6 * SAMPLE_RATE
+        val random = Random(1085)
+        var phase = 0.0
+        var lastBreath = 0.0
+        val consonants = ShortArray(length)
+        val target = ShortArray(length) { frame ->
+            val t = frame.toDouble() / SAMPLE_RATE
+            phase += (165 + 33 * sin(2 * PI * t)) * 2 * PI / SAMPLE_RATE
+            val breath = random.nextDouble(-800.0, 800.0)
+            if (frame % SAMPLE_RATE in 18000 until 25500) consonants[frame] = (breath - lastBreath).toInt().toShort()
+            lastBreath = breath
+            val level = 1.0 + 0.12 * sin(2 * PI * 3.8 * t)
+            ((1400 * sin(phase) + 700 * sin(3 * phase) + 420 * sin(7 * phase)) * level + consonants[frame]).toInt().toShort()
+        }
+        val take = source(temporary.root, "constant-narration", length) { (target[it] + random.nextInt(-1750, 1751)).toShort() }
+        val book = ProjectSnapshot("speech", "Continuous narration", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(automatic = true), normalizationLufs = null))
+        val renderer = AudioRenderer(temporary.root)
+        val clean = rendered(renderer, book)
+        val raw = rendered(renderer, book, cleaned = false)
+        fun error(data: ShortArray) = data.indices.sumOf { i ->
+            val delta = data[i].toDouble() - target[i]
+            delta * delta
+        }
+        fun projection(signal: ShortArray) = signal.indices.sumOf { clean[it].toDouble() * signal[it] } /
+            signal.indices.sumOf { signal[it].toDouble() * signal[it] }
+        val residual = error(clean) / error(raw)
+        val consonantLevel = projection(consonants)
+        assertTrue("Steady hiss under continuous speech, error ratio=$residual", residual < 0.50)
+        assertTrue("Voiced narration should retain its level", projection(target) > 0.90)
+        assertTrue("Brief unvoiced sounds should survive, projection=$consonantLevel", consonantLevel > 0.70)
+    }
+
+    @Test
+    fun electronicWhineIsSuppressedUnderANearbyHighFrequencyComponent() {
+        val length = 2 * SAMPLE_RATE
+        val room = source(temporary.root, "whine", length, TakeKind.ROOM_TONE) { tone(it, 6317, 1300) }
+        val wanted = ShortArray(length) { (tone(it, 253, 1800) + tone(it, 6329, 600)).toShort() }
+        val take = source(temporary.root, "headset", length) { (wanted[it] + tone(it + 931, 6317, 1300)).toShort() }
+            .copy(roomToneTakeId = room.id)
+        val book = ProjectSnapshot("usb", "Whine", listOf(room, take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), cleanup = CleanupSettings(automatic = true)))
+        val clean = rendered(AudioRenderer(temporary.root), book)
+        val interior = SAMPLE_RATE / 2 until length - SAMPLE_RATE / 2
+        fun amplitude(hz: Int, offset: Int) = interior.sumOf { clean[it] * sin(2 * PI * hz * (it + offset) / SAMPLE_RATE) } *
+            2 / interior.count()
+        val whine = amplitude(6317, 931)
+        val neighbor = amplitude(6329, 0)
+        assertTrue("Residual whine amplitude $whine", kotlin.math.abs(whine) < 130)
+        assertTrue("Nearby high-frequency amplitude $neighbor", neighbor in 550.0..630.0)
     }
 
     @Test

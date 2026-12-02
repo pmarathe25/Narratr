@@ -6,8 +6,9 @@ import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import dev.narratr.data.SAMPLE_RATE
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
-private const val TEMPO_WINDOW = 12L * SAMPLE_RATE
+private const val TEMPO_WINDOW = 2L * SAMPLE_RATE
 private const val TEMPO_FADE = SAMPLE_RATE / 100
 private const val TEMPO_CONTEXT = SAMPLE_RATE / 10
 
@@ -24,6 +25,9 @@ internal class Tempo(
     private val sourceAt: (Long) -> Long,
     private val inputScale: Float,
     private val inputBuffer: ByteBuffer,
+    private val checkActive: () -> Unit = {},
+    private val disk: RenderDiskCache? = null,
+    private val cacheKey: String? = null,
     private val read: (Long, Long, (FloatArray, Int) -> Unit) -> Unit,
 ) {
     private var previous: Window? = null
@@ -37,6 +41,7 @@ internal class Tempo(
     fun render(start: Long, end: Long, emit: (FloatArray, Int) -> Unit) {
         var position = start
         while (position < end) {
+            checkActive()
             val block = position / TEMPO_WINDOW
             val window = window(block)
             val blockStart = block * TEMPO_WINDOW
@@ -75,6 +80,18 @@ internal class Tempo(
         val expected = (end - start).toInt()
         var samples = previous?.samples?.takeIf { it.size >= expected + AUDIO_BLOCK }
             ?: ShortArray(expected + AUDIO_BLOCK)
+        fun rememberWindow(size: Int) = Window(index, start, expected, samples, size, 1f / inputScale).also {
+            previous = current
+            current = it
+        }
+        val key = "$cacheKey-$index"
+        if (cacheKey != null) disk?.read(key, 2, samples.size * 2)?.let { bytes ->
+            if (bytes.size % 2 == 0) {
+                val size = bytes.size / 2
+                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples, 0, size)
+                return rememberWindow(size)
+            }
+        }
         var size = 0
         processor.flush()
         val active = processor.isActive
@@ -108,10 +125,12 @@ internal class Tempo(
                 size = 1
             }
         }
-        return Window(index, start, expected, samples, size, 1f / inputScale).also {
-            previous = current
-            current = it
+        if (cacheKey != null) {
+            val bytes = ByteBuffer.allocate(size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            bytes.asShortBuffer().put(samples, 0, size)
+            disk?.write(key, bytes.array())
         }
+        return rememberWindow(size)
     }
 
     private fun sourceBoundary(frame: Long): Long =

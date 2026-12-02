@@ -23,6 +23,9 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
         .build()
     @Volatile private var worker: Thread? = null
 
+    @Volatile internal var estimatedLevel = false
+        private set
+
     @Synchronized
     fun start(
         book: ProjectSnapshot,
@@ -117,7 +120,8 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                     .setSampleRate(SAMPLE_RATE)
                     .build(),
             )
-            .setBufferSizeInBytes(maxOf(minimum, AUDIO_BLOCK * 2))
+            // Keep a few blocks queued while the next cleanup or tempo window is being rendered.
+            .setBufferSizeInBytes(maxOf(minimum, 4 * AUDIO_BLOCK * Short.SIZE_BYTES))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         try {
@@ -145,16 +149,18 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                     lastReported = frame
                 }
             }
-            fun ready() {
-                track.play()
-                onReady()
-                onPosition(start)
-            }
+            var started = false
             val write: (ShortArray, Int) -> Unit = { samples, count ->
                 var offset = 0
                 var stallStart: Long? = null
                 while (offset < count) {
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    if (!started) {
+                        track.play()
+                        started = true
+                        onReady()
+                        onPosition(start)
+                    }
                     val amount = track.write(samples, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING)
                     check(amount >= 0) { "Audio output failed ($amount)" }
                     offset += amount
@@ -172,10 +178,12 @@ class TimelinePlayback(context: Context, private val renderer: AudioRenderer) {
                     }
                 }
             }
-            if (cleaned) renderer.renderMastered(book, { if (Thread.interrupted()) throw InterruptedException() },
-                onMeasured = ::ready, start = start, end = end, emit = write)
-            else {
-                ready()
+            estimatedLevel = false
+            if (cleaned) {
+                renderer.renderMastered(book, { if (Thread.interrupted()) throw InterruptedException() },
+                    onMeasured = {}, start = start, end = end, playback = true,
+                    onListeningEstimate = { estimatedLevel = it }, emit = write)
+            } else {
                 renderer.render(book, start, end, cleaned = false, emit = write)
             }
             check(written == audibleFrames) { "Playback could not read the full audio range" }

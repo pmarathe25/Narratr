@@ -85,11 +85,10 @@ internal fun ScopeBar(active: ScopeTab, enabled: Boolean, hasAudio: Boolean, has
 
 @Composable
 internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selection, scopeLabel: String,
-                        enabled: Boolean, model: StudioModel, onChange: (AudioEffect, Boolean) -> Unit,
+                        enabled: Boolean, model: StudioModel, onOpenAtPlayhead: () -> Long, onChange: (AudioEffect, Boolean) -> Unit,
                         scopeControls: @Composable () -> Unit) {
     val rack = remember(book.timeline.effects, book.timeline.spans, book.timeline.sections, book.timeline.cleanup,
         book.timeline.normalizationLufs) { book.timeline.effectRack() }
-    val local = rack.filter { it.scope == scope }
     val visible = remember(rack, book.timeline.spans, book.timeline.sections, scope) {
         scope?.let { book.timeline.effectsFor(it) }.orEmpty()
     }
@@ -97,6 +96,16 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
 
     var adding by remember(scope) { mutableStateOf(false) }
     var detail by rememberSaveable(scope) { mutableStateOf<EffectKind?>(null) }
+    var previewStart by rememberSaveable(scope) { mutableLongStateOf(range.start) }
+    fun openEffect(kind: EffectKind) {
+        val playhead = onOpenAtPlayhead()
+        previewStart = when {
+            playhead in range.start until range.end -> playhead
+            playhead == range.end -> maxOf(range.start, range.end - EFFECT_PREVIEW_FRAMES)
+            else -> range.start
+        }
+        detail = kind
+    }
     val available = controls.keys - visible.keys
     val editable = enabled && scope != null
     Column(Modifier.fillMaxWidth().padding(top = 14.dp).clip(RoundedCornerShape(16.dp)).background(Panel)) {
@@ -114,7 +123,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     available.forEach { kind ->
                         val control = controls.getValue(kind)
                         DropdownMenuItem(text = { Text(control.label) }, leadingIcon = { Glyph(control.icon) },
-                            onClick = { adding = false; detail = kind })
+                            onClick = { adding = false; openEffect(kind) })
                     }
                 }
             }
@@ -137,7 +146,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
             val readout = if (setting.mixed) "Mixed" else fx.readout()
             Row(Modifier.fillMaxWidth().padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).clickable(enabled = editable, role = Role.Button, onClickLabel = "Adjust ${control.label}") {
-                    detail = fx.kind
+                    openEffect(fx.kind)
                 }.heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                     Glyph(control.icon, tint = if (fx.enabled) Accent else Muted)
@@ -163,7 +172,7 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
     val kind = detail ?: return
     if (scope == null || !enabled) return
     val control = controls.getValue(kind)
-    val existing = local.find { it.kind == kind }
+    val existing = remember(rack, scope, kind) { rack.find { it.kind == kind && it.scope == scope } }
     val inherited = visible[kind]?.effect
     var value by rememberSaveable(kind, scope) { mutableDoubleStateOf(inherited?.value ?: control.initial) }
     var gains by rememberSaveable(kind, scope) { mutableStateOf((inherited?.eqBandsDb ?: FLAT_EQ_BANDS_DB).toDoubleArray()) }
@@ -188,19 +197,22 @@ internal fun EffectRack(book: ProjectSnapshot, scope: EffectScope?, range: Selec
                     }
                 }
                 if (kind == EffectKind.NOISE) {
-                    NoiseModes(value) { value = it }
+                    var manualStrength by rememberSaveable(scope) { mutableDoubleStateOf(if (value < 0) .5 else value) }
+                    NoiseModes(value) { choice ->
+                        if (value >= 0) manualStrength = value
+                        value = if (choice >= 0) manualStrength else choice
+                    }
                 }
                 if (kind != EffectKind.EQUALIZER && (value >= 0 || kind != EffectKind.NOISE)) Slider(
                     value = value.toFloat().coerceIn(control.min, control.max),
                     onValueChange = { value = ((it.toDouble() / control.step).roundToInt() * control.step.toDouble() * 100).roundToInt() / 100.0 },
                     valueRange = control.min..control.max, modifier = Modifier.semantics { contentDescription = control.label })
-                if (range.length > 0) EffectPlaybackButtons(model, effect) { adjusted ->
-                    val edit = book.timeline.changeEffect(effect.copy(enabled = adjusted))
-                    val before = TimelineLayout(book.timeline.spans)
-                    val after = TimelineLayout(edit.spans)
-                    val from = after.mapFrame(before, range.start)
-                    val to = minOf(after.mapFrame(before, range.end), from + SAMPLE_RATE * 20L)
-                    model.play(book.copy(timeline = edit), from, to, cleaned = true, preview = true)
+                if (range.length > 0) {
+                    val start = previewStart.coerceIn(range.start, range.end - 1)
+                    Text("Preview from ${clock(start, true).dropLast(2)}", style = MaterialTheme.typography.labelMedium, color = Muted)
+                    EffectPlaybackButtons(model, effect) { adjusted ->
+                        model.previewEffect(book, effect.copy(enabled = adjusted), Selection(start, range.end))
+                    }
                 }
                 if (existing != null) TextButton(onClick = { close(); onChange(existing, true) }) {
                     val resetLabel = when {

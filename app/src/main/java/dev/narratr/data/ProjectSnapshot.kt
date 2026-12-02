@@ -150,8 +150,9 @@ data class TimelineState(
         require(normalizationLufs == null || normalizationLufs in -24.0..-14.0) { "Invalid normalization target" }
     }
 
-    val durationFrames: Long
-        get() = spans.fold(0L) { frames, span -> Math.addExact(frames, span.frameCount) }
+    val durationFrames: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        spans.fold(0L) { frames, span -> Math.addExact(frames, span.frameCount) }
+    }
 }
 
 @Serializable

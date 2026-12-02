@@ -1,6 +1,7 @@
 package dev.narratr.audio
 
 import dev.narratr.data.SAMPLE_RATE
+import kotlinx.serialization.Serializable
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
@@ -13,6 +14,7 @@ private const val TONE_HOP = TONE_FFT_SIZE / 2
 private val toneFft = NoiseFft(TONE_FFT_SIZE)
 internal const val STEADY_TONE_RADIUS = 12288
 
+@Serializable
 internal data class SteadyTone(val radiansPerFrame: Double, val amplitude: Double)
 
 /** Find narrow peaks that stay present at a similar level throughout room tone. */
@@ -62,7 +64,7 @@ private fun findSteadyTones(
     val neighbors = FloatArray(18)
     val tones = mutableListOf<SteadyTone>()
     val firstBin = 13 // About 38 Hz at 48 kHz.
-    val lastBin = 3800 * TONE_FFT_SIZE / SAMPLE_RATE
+    val lastBin = 20_000 * TONE_FFT_SIZE / SAMPLE_RATE
     for (bin in firstBin..lastBin) {
         val peak = median[bin]
         if (peak <= median[bin - 1] || peak <= median[bin + 1] || peak * peak <= minimumPower) continue

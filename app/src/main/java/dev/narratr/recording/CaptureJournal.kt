@@ -1,19 +1,19 @@
 package dev.narratr.recording
 
-import android.system.Os
-import android.system.OsConstants
 import android.util.AtomicFile
 import dev.narratr.data.PcmChunk
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.Section
 import dev.narratr.data.TakeKind
+import dev.narratr.data.syncDirectory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.file.Files
 import java.util.Locale
 import java.util.UUID
 
@@ -107,7 +107,7 @@ internal class CaptureJournal private constructor(
             stopMessage = stopMessage ?: failure.localizedMessage ?: "The recording file could not be saved."
             closeOutput()
         }
-        update(metadata.copy(completed = true, message = stopMessage))
+        update(metadata.copy(completed = true, message = stopMessage, savedFrames = capturedFrames))
     }
 
     fun closeOutput() {
@@ -131,10 +131,20 @@ internal class CaptureJournal private constructor(
         }
 
         // The partial file may contain complete frames written just before a process or storage failure.
-        directory.listFiles().orEmpty().filter { it.name.matches(partPattern) }.sortedBy(File::getName)
+        listChunks().filter { it.name.matches(partPattern) }.sortedBy(File::getName)
             .forEach { promote(it) }
-        val files = directory.listFiles().orEmpty().filter { it.name.matches(pcmPattern) }.sortedBy(File::getName)
-        val frames = files.sumOf { it.length() / 2 }
+        val files = listChunks().filter { it.name.matches(pcmPattern) }.sortedBy(File::getName)
+        val chunks = files.mapIndexed { index, file ->
+            val bytes = Files.size(file.toPath())
+            if (file.nameWithoutExtension.toLong() != index.toLong() || bytes <= 0 || bytes % 2 != 0L) {
+                throw IOException("A recording chunk is missing or incomplete.")
+            }
+            PcmChunk("recordings/$takeId/${file.name}", bytes / 2)
+        }
+        val frames = chunks.sumOf { it.frameCount }
+        if (frames < (metadata.savedFrames ?: 0L)) {
+            throw IOException("The recording is shorter than its saved journal.")
+        }
         val message = metadata.message ?: if (!metadata.completed) "Recording stopped unexpectedly." else null
         val project = repository.getProject(projectId)
         if (project == null) {
@@ -154,7 +164,6 @@ internal class CaptureJournal private constructor(
         }
 
         repository.beginTake(projectId, takeId, metadata.mode.takeKind)
-        val chunks = files.map { PcmChunk("recordings/$takeId/${it.name}", it.length() / 2) }
         val sections = metadata.cues.map { Section(id = it.id, title = it.title, frame = it.frame.coerceAtMost(frames)) }
         repository.commitTake(
             projectId, takeId, chunks, sections,
@@ -173,10 +182,15 @@ internal class CaptureJournal private constructor(
         )
     }
 
+    private fun listChunks(): Array<File> = directory.listFiles() ?: if (Files.notExists(directory.toPath())) {
+        // Replaying an already-acknowledged empty take is valid.
+        emptyArray()
+    } else throw IOException("Could not read the recording directory.")
+
     private fun chunkFile(index: Long, suffix: String) = File(directory, "%012d.%s".format(Locale.ROOT, index, suffix))
 
     private fun promote(part: File, alreadySynced: Boolean = false) {
-        val length = part.length()
+        val length = Files.size(part.toPath())
         val wholeFrames = length - length % 2
         if (wholeFrames == 0L) {
             if (!part.delete()) throw IOException("Could not remove an empty recording chunk.")
@@ -207,7 +221,7 @@ internal class CaptureJournal private constructor(
 
     private fun removeDirectory() {
         // Keep the journal until all audio is removed, so an incomplete cleanup can be retried.
-        directory.listFiles().orEmpty().filter { !it.name.startsWith("capture.json") }.forEach {
+        listChunks().filter { !it.name.startsWith("capture.json") }.forEach {
             if (!it.delete()) throw IOException("Could not remove a recording chunk.")
         }
         manifest.delete()
@@ -225,6 +239,7 @@ internal class CaptureJournal private constructor(
         val nextSectionNumber: Int,
         val cues: List<Cue> = emptyList(),
         val completed: Boolean = false,
+        val savedFrames: Long? = null,
         val message: String? = null,
         val discard: Boolean = false,
         val atomicRoomToneCommit: Boolean = true,
@@ -240,6 +255,7 @@ internal class CaptureJournal private constructor(
             put("startFrame", startFrame)
             put("nextSectionNumber", nextSectionNumber)
             put("completed", completed)
+            savedFrames?.let { put("savedFrames", it) }
             put("discard", discard)
             put("message", message)
             put("cues", JSONArray().apply {
@@ -271,6 +287,7 @@ internal class CaptureJournal private constructor(
                         Cue(cue.getString("id"), cue.getString("title"), cue.getLong("frame"))
                     },
                     completed = optBoolean("completed"),
+                    savedFrames = if (isNull("savedFrames")) null else getLong("savedFrames"),
                     message = if (isNull("message")) null else getString("message"),
                     discard = optBoolean("discard"),
                     atomicRoomToneCommit = optBoolean("atomicRoomToneCommit"),
@@ -304,27 +321,6 @@ internal class CaptureJournal private constructor(
             val metadata = Metadata.read(json)
             check(directory.name == metadata.takeId) { "Recording journal is in the wrong folder." }
             return CaptureJournal(directory, metadata)
-        }
-
-        /** Identify a finished local take's dedicated folder without following links or a pending journal. */
-        fun ownedFinishedDirectory(files: File, takeId: String, paths: Set<String>): File? {
-            if (paths.isEmpty() || runCatching { UUID.fromString(takeId).toString() }.getOrNull() != takeId) return null
-            val parent = File(files.canonicalFile, "recordings")
-            val directory = File(parent, takeId)
-            if (directory.canonicalFile != directory) return null
-            val children = directory.listFiles() ?: return null
-            if (children.any { !it.name.matches(pcmPattern) || it.canonicalFile != it || !it.isFile }) return null
-            val expected = children.map { "recordings/$takeId/${it.name}" }.toSet()
-            return directory.takeIf { expected == paths }
-        }
-
-        private fun syncDirectory(directory: File) {
-            val descriptor = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
-            try {
-                Os.fsync(descriptor)
-            } finally {
-                Os.close(descriptor)
-            }
         }
     }
 }

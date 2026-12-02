@@ -3,6 +3,7 @@ package dev.narratr.data
 import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
+import dev.narratr.audio.RenderDiskCache
 import dev.narratr.backup.DriveBackup
 import java.io.File
 import java.io.InputStream
@@ -11,10 +12,13 @@ import java.io.SequenceInputStream
 import java.lang.ref.WeakReference
 import java.util.Enumeration
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -32,15 +36,15 @@ class ProjectRepository internal constructor(
     @Volatile private var cachedSnapshot: CachedSnapshot? = null
 
     fun observeProjects(): Flow<List<ProjectSnapshot>> =
-        dao.observeProjects().distinctUntilChanged().map { listProjects() }.distinctUntilChanged()
+        dao.observeProjects().distinctUntilChanged().map { listProjects() }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
     internal fun observeProjectSummaries(): Flow<List<ProjectSummary>> = dao.observeProjects()
         .distinctUntilChanged()
         .map { rows -> rows.mapNotNull { it.summary() ?: backfillSummary(it.id) } }
-        .distinctUntilChanged()
+        .distinctUntilChanged().flowOn(Dispatchers.IO)
 
     fun observeProject(id: String): Flow<ProjectSnapshot?> =
-        dao.observeProject(id).distinctUntilChanged().map { getProject(id) }.distinctUntilChanged()
+        dao.observeProject(id).distinctUntilChanged().map { getProject(id) }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
     suspend fun listProjects(): List<ProjectSnapshot> = database.withTransaction {
         dao.projects().map { read(it) }
@@ -50,10 +54,6 @@ class ProjectRepository internal constructor(
 
     suspend fun getProject(id: String): ProjectSnapshot? = database.withTransaction {
         dao.project(id)?.let { read(it) }
-    }
-
-    internal suspend fun referencesAudio(paths: Set<String>): Boolean = database.withTransaction {
-        dao.projectIds().any { id -> readSnapshot(id).takes.any { take -> take.chunks.any { it.relativePath in paths } } }
     }
 
     private suspend fun backfillSummary(id: String): ProjectSummary? = database.withTransaction {
@@ -88,6 +88,7 @@ class ProjectRepository internal constructor(
             dao.recordDeletedProject(DeletedProject(id))
             dao.deleteProject(id)
         }
+        withContext(Dispatchers.IO) { RenderDiskCache(context.cacheDir, id).removeProject() }
         cleanupDeletedAudio()
     }
 
@@ -96,8 +97,10 @@ class ProjectRepository internal constructor(
         val pending = dao.pendingAudioPaths()
         if (pending.isEmpty()) return@withTransaction
         val unused = pending.toMutableSet()
-        for (remaining in dao.projectIds()) {
-            readSnapshot(remaining).takes.forEach { take -> take.chunks.forEach { unused.remove(it.relativePath) } }
+        for (remaining in dao.projects()) {
+            val saved = cachedSnapshot?.takeIf { it.id == remaining.id && it.updatedAt == remaining.updatedAt }?.project?.get()
+            val takes = saved?.takes ?: readSnapshot(remaining.id).takes
+            takes.forEach { take -> take.chunks.forEach { unused.remove(it.relativePath) } }
             if (unused.isEmpty()) break
         }
         val root = context.filesDir.canonicalFile
@@ -406,25 +409,35 @@ class ProjectRepository internal constructor(
             project.replaceTake(recording.copy(roomToneTakeId = roomToneTakeId))
         }
 
-    suspend fun discardTake(id: String, takeId: String): ProjectSnapshot = mutate(id, backup = true) { project ->
-        if (project.takes.none { it.id == takeId }) return@mutate project
-        require(project.takeGroups.none { group -> group.versions.any { version -> version.id == takeId || version.spans.any { it.takeId == takeId } } } &&
-            project.revisions.none { state -> takeId in state.deletedRetakes || state.spans.any { it.takeId == takeId } } &&
-            project.takes.none { it.roomToneTakeId == takeId }
-        ) { "The take is still used by this project" }
-        val pending = project.pendingRetakes - takeId
-        val groups = project.takeGroups.filter { it.versions.size > 1 || it.id in pending.values }
-        project.withTakeGroups(groups, pending).copy(
-            takes = project.takes.filterNot { it.id == takeId },
-            pendingSections = project.pendingSections.filterNot { it.takeId == takeId },
-        )
+    suspend fun discardTake(id: String, takeId: String): ProjectSnapshot {
+        var cleanup = false
+        val result = mutate(id, backup = true) { project ->
+            val take = project.takes.firstOrNull { it.id == takeId } ?: return@mutate project
+            require(project.takeGroups.none { group -> group.versions.any { version -> version.id == takeId || version.spans.any { it.takeId == takeId } } } &&
+                project.revisions.none { state -> takeId in state.deletedRetakes || state.spans.any { it.takeId == takeId } } &&
+                project.takes.none { it.roomToneTakeId == takeId }
+            ) { "The take is still used by this project" }
+            val paths = take.chunks.map { it.relativePath }.filter { projectAudioPath.matches(it) }
+            if (paths.isNotEmpty()) {
+                dao.queueAudioDeletions(paths.map(::PendingAudioDeletion))
+                cleanup = true
+            }
+            val pending = project.pendingRetakes - takeId
+            val groups = project.takeGroups.filter { it.versions.size > 1 || it.id in pending.values }
+            project.withTakeGroups(groups, pending).copy(
+                takes = project.takes.filterNot { it.id == takeId },
+                pendingSections = project.pendingSections.filterNot { it.takeId == takeId },
+            )
+        }
+        if (cleanup) cleanupDeletedAudio()
+        return result
     }
 
     private suspend fun mutate(
         id: String,
         backup: Boolean = false,
         backupOnReplay: Boolean = false,
-        operation: (ProjectSnapshot) -> ProjectSnapshot,
+        operation: suspend (ProjectSnapshot) -> ProjectSnapshot,
     ): ProjectSnapshot {
         val (project, updatedAt, changed) = database.withTransaction {
             val row = requireNotNull(dao.project(id)) { "Project no longer exists" }
@@ -441,7 +454,7 @@ class ProjectRepository internal constructor(
 
     private suspend fun read(row: ProjectRow): ProjectSnapshot {
         cachedSnapshot?.takeIf { it.id == row.id && it.updatedAt == row.updatedAt }?.project?.get()?.let { return it }
-        val snapshot = readSnapshot(row.id)
+        val snapshot = readSnapshot(row.id).withoutLegacyCutVersions().recoverTakeGroups().restoreEffectInheritance()
         val playheads = dao.playheads(row.id)
         var result = snapshot
         if (playheads.isNotEmpty()) {
@@ -490,7 +503,6 @@ class ProjectRepository internal constructor(
                 }
             }
             json.decodeFromStream(ProjectSnapshot.serializer(), SequenceInputStream(parts))
-                .withoutLegacyCutVersions().recoverTakeGroups().restoreEffectInheritance()
         }
     }
 
@@ -706,7 +718,17 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
     val pendingIds = mutableSetOf<String>()
     val groups = snapshot.takeGroups.associateBy { it.id }
     require(groups.size == snapshot.takeGroups.size && snapshot.pendingRetakes.values.all { it in groups }) { "Invalid retake groups" }
+    val verifiedParents = mutableSetOf<String>()
     for (group in snapshot.takeGroups) {
+        if (group.parent != null && group.id !in verifiedParents) {
+            val chain = mutableSetOf<String>()
+            var id: String? = group.id
+            while (id != null && id !in verifiedParents) {
+                require(chain.add(id)) { "Cyclic parent take" }
+                id = groups[id]?.parent?.regionId
+            }
+            verifiedParents += chain
+        }
         group.parent?.let { parent ->
             require(parent.regionId != group.id && groups[parent.regionId]?.versions?.any { it.id == parent.versionId } == true) {
                 "Invalid parent take"
@@ -721,7 +743,7 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
                 val source = takeById[span.takeId]
                 source != null && source.kind != TakeKind.ROOM_TONE && span.sourceEnd <= source.frameCount
             }) { "A take version has no source audio" }
-            val length = version.spans.sumOf { it.frameCount }
+            val length = version.spans.fold(0L) { total, span -> Math.addExact(total, span.frameCount) }
             require(version.joins.all { it.frame in 0..length }) { "Invalid take version crossfade" }
         }
     }
@@ -737,6 +759,11 @@ internal fun validateSnapshot(snapshot: ProjectSnapshot) {
             "Invalid deleted take version"
         }
         for (span in state.spans) {
+            if (state.effects != null && span.normalizationIndex != null) {
+                require(state.effects.getOrNull(span.normalizationIndex)?.kind == EffectKind.NORMALIZE) {
+                    "A timeline clip has an invalid normalization effect"
+                }
+            }
             val take = takeById[span.takeId]
             require(take != null && span.sourceEnd <= take.frameCount && take.kind != TakeKind.ROOM_TONE) {
                 "A timeline clip has no source audio"

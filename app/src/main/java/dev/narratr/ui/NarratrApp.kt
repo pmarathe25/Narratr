@@ -141,6 +141,7 @@ internal fun NarratrApp(model: StudioModel) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
             val id = selected
+            val libraryState = rememberSaveableStateHolder()
             key(id) {
                 val screenState = rememberSaveableStateHolder()
                 val openSettings = { settingsOpen = true }
@@ -150,7 +151,7 @@ internal fun NarratrApp(model: StudioModel) {
                 when {
                     settingsOpen -> GlobalSettings(model, onDrive = { driveOpen = true },
                         onBackupFiles = { backupFilesOpen = true }) { settingsOpen = false }
-                    id == null -> screenState.SaveableStateProvider("library") {
+                    id == null -> libraryState.SaveableStateProvider("library") {
                         val books by model.library.collectAsStateWithLifecycle(initialValue = null)
                         val exporting by model.exporting.collectAsStateWithLifecycle()
                         val importing by model.importing.collectAsStateWithLifecycle()

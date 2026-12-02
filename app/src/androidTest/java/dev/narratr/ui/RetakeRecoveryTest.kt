@@ -189,6 +189,7 @@ class RetakeRecoveryTest {
             undo.performClick()
             compose.waitUntil(15_000) { snapshot().durationFrames == frames }
             val takes = compose.onNodeWithText("Takes (1)")
+            compose.waitUntil(15_000) { runCatching { takes.fetchSemanticsNode() }.isSuccess }
             takes.performScrollTo().performClick()
             compose.onNodeWithContentDescription("Play Take 1").assertIsEnabled()
             compose.onNodeWithContentDescription("Crossfade for Take 1").assertIsEnabled()

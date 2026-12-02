@@ -19,6 +19,34 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RecordingRecoveryTest {
+    @Test fun aMissingFinalChunkLeavesTheJournalAvailableForRetry() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = ProjectRepository.open(context)
+        val project = repository.createProject("Retry missing chunk")
+        val id = UUID.randomUUID().toString()
+        val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, id, CaptureMode.Append), 1)
+        repository.beginTake(project.id, id, TakeKind.RECORDING)
+        repeat(2) {
+            journal.write(shortArrayOf(1, 2), 2, ByteArray(4))
+            journal.sealChunk()
+        }
+        journal.finish(null, false)
+        val finalChunk = File(journal.directory, "000000000001.pcm")
+        val held = File(journal.directory, "held")
+        assertTrue(finalChunk.renameTo(held))
+        try {
+            val failure = runCatching { CaptureJournal.read(journal.directory).publish(repository) }.exceptionOrNull()
+            assertTrue(failure is java.io.IOException)
+            assertTrue(File(journal.directory, "capture.json").isFile)
+            assertEquals(0L, repository.getProject(project.id)!!.durationFrames)
+        } finally {
+            check(held.renameTo(finalChunk))
+            CaptureJournal.read(journal.directory).publish(repository)
+        }
+        assertEquals(4L, repository.getProject(project.id)!!.durationFrames)
+        repository.deleteProject(project.id)
+    }
+
     @Test
     fun finishingAnEmptyRetakeKeepsTheOriginalAndAZeroDurationAlternative() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -149,6 +177,29 @@ class RecordingRecoveryTest {
         assertTrue(restored.takes.isEmpty())
         assertEquals(project.timeline, restored.timeline)
         assertFalse(journal.directory.exists())
+    }
+
+    @Test fun discardingARestoredDraftCleansItsChunkAndPreservesTheRestOfTheRestore() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = ProjectRepository.open(context)
+        val project = repository.createProject("Restored draft")
+        val folder = "takes/restored-${UUID.randomUUID()}"
+        val directory = File(context.filesDir, folder)
+        check(directory.mkdirs())
+        try {
+            for ((index, kind) in listOf(TakeKind.RECORDING, TakeKind.RETAKE).withIndex()) {
+                val path = "$folder/chunk-$index.pcm"
+                File(context.filesDir, path).writeBytes(byteArrayOf(3, 0))
+                repository.beginTake(project.id, "take-$index", kind)
+                repository.commitTake(project.id, "take-$index", listOf(PcmChunk(path, 1)), emptyList())
+            }
+            RecordingService.discardDraft(context, project.id, "take-1")
+            assertFalse(File(directory, "chunk-1.pcm").exists())
+            assertTrue(File(directory, "chunk-0.pcm").exists())
+        } finally {
+            repository.deleteProject(project.id)
+        }
+        assertFalse(directory.exists())
     }
 
     @Test

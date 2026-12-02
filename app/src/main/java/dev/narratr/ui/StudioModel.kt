@@ -7,6 +7,9 @@ import androidx.lifecycle.viewModelScope
 import dev.narratr.audio.AudioRenderer
 import dev.narratr.audio.TimelinePlayback
 import dev.narratr.audio.inspectRoomTone
+import dev.narratr.data.AudioEffect
+import dev.narratr.data.TimelineLayout
+import dev.narratr.data.changeEffect
 import dev.narratr.data.ProjectRepository
 import dev.narratr.data.ProjectSnapshot
 import dev.narratr.data.SAMPLE_RATE
@@ -29,6 +32,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal const val EFFECT_PREVIEW_FRAMES = SAMPLE_RATE * 20L
+
 internal class StudioModel(app: Application) : AndroidViewModel(app) {
     val repository = ProjectRepository.open(app)
     val renderer = AudioRenderer(app)
@@ -45,6 +50,7 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
 
     private val playbackEngine = TimelinePlayback(app, renderer)
     private var playbackGeneration = 0L
+    private var previewPreparation: Job? = null
     private val mutableListening = MutableStateFlow<PlaybackStatus?>(null)
     val listening = mutableListening.asStateFlow()
     private val mutableNotice = MutableStateFlow<String?>(null)
@@ -121,6 +127,32 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
         mutableNotice.value = message
     }
 
+    fun previewEffect(book: ProjectSnapshot, effect: AudioEffect, range: Selection) {
+        stopPlayback()
+        mutableListening.value = PlaybackStatus(book.id, range.start, preview = true, preparing = true)
+        previewPreparation = viewModelScope.launch {
+            try {
+                val (preview, excerpt) = withContext(Dispatchers.Default) {
+                    val edit = book.timeline.changeEffect(effect)
+                    val before = TimelineLayout(book.timeline.spans)
+                    val after = TimelineLayout(edit.spans)
+                    val start = after.mapFrame(before, range.start)
+                    val end = after.mapFrame(before, range.end)
+                    book.copy(timeline = edit) to Selection(start, start + (end - start).coerceIn(0, EFFECT_PREVIEW_FRAMES))
+                }
+                previewPreparation = null
+                play(preview, excerpt.start, excerpt.end, cleaned = true, preview = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                previewPreparation = null
+                mutableListening.value = null
+                report(failure.message ?: "Could not prepare the effect preview.")
+            }
+        }
+    }
+
     fun play(book: ProjectSnapshot, start: Long, end: Long, cleaned: Boolean, preview: Boolean, takePreview: TakePreview? = null) {
         stopPlayback()
         if (end <= start) return
@@ -143,7 +175,8 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
                 onPosition = { frame ->
                     viewModelScope.launch {
                         if (playbackGeneration == generation) {
-                            mutableListening.value = playback.copy(frame = frame, preparing = false)
+                            mutableListening.value = playback.copy(frame = frame, preparing = false,
+                                estimatedLevel = playbackEngine.estimatedLevel)
                             if (!preview && frame - lastSaved >= SAMPLE_RATE * 15L) {
                                 lastSaved = frame
                                 remember(book.id, frame)
@@ -169,6 +202,8 @@ internal class StudioModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopPlayback(savePosition: Boolean = true) {
+        previewPreparation?.cancel()
+        previewPreparation = null
         val active = mutableListening.value
         playbackGeneration++
         mutableListening.value = null
@@ -260,6 +295,7 @@ internal data class PlaybackStatus(
     val frame: Long,
     val preview: Boolean,
     val preparing: Boolean = false,
+    val estimatedLevel: Boolean = false,
     val takePreview: TakePreview? = null,
 )
 

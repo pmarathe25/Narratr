@@ -1,5 +1,6 @@
 package dev.narratr.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -20,20 +21,28 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +51,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -73,6 +86,30 @@ internal fun Library(
     val interrupted = capture.mode == CaptureMode.Append && capture.phase == CapturePhase.Interrupted
     val featuredId = activeId ?: capture.projectId.takeIf { interrupted }
     val ordered = remember(books, featuredId) { books.orEmpty().sortedBy { it.id != featuredId } }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val searchText = query.trim()
+    val matches = remember(ordered, searchText) {
+        if (searchText.isEmpty()) ordered else ordered.filter { it.title.contains(searchText, ignoreCase = true) }
+    }
+    val libraryScroll = rememberLazyListState()
+    val searchScroll = rememberLazyListState()
+    val field = remember { FocusRequester() }
+    var focusSearch by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    fun closeSearch() {
+        focus.clearFocus()
+        query = ""
+        searching = false
+        focusSearch = false
+    }
+    BackHandler(enabled = searching, onBack = ::closeSearch)
+    LaunchedEffect(searching, focusSearch) {
+        if (searching && focusSearch) {
+            field.requestFocus()
+            focusSearch = false
+        }
+    }
     books?.find { it.id == deletingId && it.id != activeId && it.id != exportingId }?.let { book ->
         ConfirmDialog("Delete audiobook?", "Delete “${book.title}” and its recordings from this device? This cannot be undone.",
             "Delete", { deletingId = null }) {
@@ -82,18 +119,44 @@ internal fun Library(
     }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 20.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(R.drawable.ic_narratr), null, Modifier.size(30.dp), tint = Color.Unspecified)
-            Spacer(Modifier.width(9.dp))
-            Text("Narratr", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = Paper)
-            IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
+            if (searching) {
+                IconButton(onClick = ::closeSearch) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close search") }
+                OutlinedTextField(query, onValueChange = {
+                    query = it
+                    searchScroll.requestScrollToItem(0)
+                }, modifier = Modifier.weight(1f).focusRequester(field), singleLine = true,
+                    label = { Text("Search audiobooks") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                    trailingIcon = if (query.isNotEmpty()) ({
+                        IconButton(onClick = {
+                            query = ""
+                            searchScroll.requestScrollToItem(0)
+                            field.requestFocus()
+                        }) { Icon(Icons.Default.Close, "Clear search") }
+                    }) else null)
+            } else {
+                Icon(painterResource(R.drawable.ic_narratr), null, Modifier.size(30.dp), tint = Color.Unspecified)
+                Spacer(Modifier.width(9.dp))
+                Text("Narratr", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = Paper)
+                if (!books.isNullOrEmpty()) IconButton(onClick = {
+                    focusSearch = true
+                    searching = true
+                }) { Icon(Icons.Default.Search, "Search audiobooks") }
+                IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
+            }
         }
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
-            item {
+        if (books == null) {
+            Column(Modifier.weight(1f)) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        } else LazyColumn(Modifier.weight(1f), state = if (searching) searchScroll else libraryScroll,
+            contentPadding = PaddingValues(bottom = 12.dp)) {
+            if (!searching) item {
                 Text("Audiobooks", Modifier.padding(top = 24.dp, bottom = 16.dp),
                     style = MaterialTheme.typography.displaySmall, color = Paper)
             }
-            if (books == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            else if (books.isEmpty()) item {
+            if (searching && matches.isEmpty()) item {
+                Text("No matching audiobooks", Modifier.padding(vertical = 20.dp), color = Muted)
+            } else if (books.isEmpty()) item {
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Panel)) {
                     TapeArtwork(Modifier.fillMaxWidth().aspectRatio(1.7f))
                     Column(Modifier.fillMaxWidth().padding(20.dp)) {
@@ -102,8 +165,8 @@ internal fun Library(
                     }
                 }
             }
-            itemsIndexed(ordered, key = { _, book -> book.id }) { index, book ->
-                val recent = index == 0
+            itemsIndexed(matches, key = { _, book -> book.id }) { index, book ->
+                val recent = book.id == ordered.firstOrNull()?.id && (!searching || book.id == featuredId)
                 val live = capture.takeIf { it.projectId == book.id && it.isActive }
                 val wasInterrupted = interrupted && capture.projectId == book.id
                 val canDelete = live == null && book.id != exportingId
@@ -154,10 +217,10 @@ internal fun Library(
                     }
                 }
                 if (recent) Spacer(Modifier.height(9.dp))
-                else if (index < ordered.lastIndex) HorizontalDivider(color = FineLine)
+                else if (index < matches.lastIndex) HorizontalDivider(color = FineLine)
             }
         }
-        if (books?.isEmpty() != true) LibraryActions(importing, onImport, onCreate)
+        if (searching || books?.isEmpty() != true) LibraryActions(importing, onImport, onCreate)
     }
 }
 

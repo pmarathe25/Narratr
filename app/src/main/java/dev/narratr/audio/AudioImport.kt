@@ -66,6 +66,10 @@ internal suspend fun importAudio(context: Context, uri: Uri, repository: Project
             check(files.all { chunk ->
                 File(folder, chunk.relativePath.substringAfterLast('/')).length() == chunk.frameCount * 2
             }) { "An imported audio chunk is missing or incomplete" }
+            syncDirectory(folder)
+            syncDirectory(checkNotNull(folder.parentFile))
+            syncDirectory(context.filesDir)
+            job.ensureActive()
             withContext(NonCancellable) {
                 repository.createProject(title, SourceTake(id, TakeKind.RECORDING, files, finished = true))
                     .also { published = true }
@@ -104,7 +108,7 @@ private class ImportChunks(private val directory: File, private val id: String) 
 
 private class HardwareDecoderFailure(cause: Exception) : IOException("Hardware audio decoder failed", cause)
 
-private class UnsupportedDecodedAudio : IllegalArgumentException("Unsupported decoded audio format")
+private class UnsupportedDecodedAudio(message: String = "Unsupported decoded audio format") : IllegalArgumentException(message)
 
 private fun findDecoder(format: MediaFormat, mime: String, matches: (MediaCodecInfo) -> Boolean): String? =
     MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
@@ -151,18 +155,21 @@ private fun decodeAudio(
         var convert: MonoConverter? = null
         while (true) {
             checkActive()
+            var fedInput = false
             if (!inputDone) {
-                val input = codec.dequeueInputBuffer(10_000)
+                val input = codec.dequeueInputBuffer(0)
                 if (input >= 0) {
                     val buffer = requireNotNull(codec.getInputBuffer(input))
                     val count = extractor.readSampleData(buffer, 0)
                     inputDone = count < 0
                     codec.queueInputBuffer(input, 0, count.coerceAtLeast(0), extractor.sampleTime.coerceAtLeast(0),
                         if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
+                    fedInput = true
                     if (!inputDone) extractor.advance()
                 }
             }
-            val index = codec.dequeueOutputBuffer(info, 10_000)
+            // Fill the decoder pipeline without a timed wait for each input packet.
+            val index = codec.dequeueOutputBuffer(info, if (fedInput) 0 else 10_000)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 convert?.finish()
                 convert = MonoConverter(codec.outputFormat, write)
@@ -196,46 +203,96 @@ private fun decodeAudio(
 
 @OptIn(UnstableApi::class)
 private class MonoConverter(format: MediaFormat, private val write: (ByteBuffer) -> Unit) {
-    private val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-    private val encoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-    private val mono = ByteBuffer.allocateDirect(AUDIO_BLOCK * 2).order(ByteOrder.nativeOrder())
     private val sonic = SonicAudioProcessor().apply {
         setOutputSampleRateHz(SAMPLE_RATE)
         configure(AudioProcessor.AudioFormat(format.getInteger(MediaFormat.KEY_SAMPLE_RATE), 1, C.ENCODING_PCM_16BIT))
         flush()
     }
-    init {
-        if (channels <= 0 || (encoding != AudioFormat.ENCODING_PCM_FLOAT && encoding != AudioFormat.ENCODING_PCM_16BIT)) {
-            throw UnsupportedDecodedAudio()
-        }
+    private val downmix = PcmDownmix(format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+        format.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)) { mono ->
+        if (sonic.isActive) {
+            sonic.queueInput(mono)
+            write(sonic.output)
+        } else write(mono)
     }
-    fun accept(input: ByteBuffer) {
-        if (channels == 1 && encoding == AudioFormat.ENCODING_PCM_16BIT && !sonic.isActive && input.remaining() % 2 == 0) {
-            write(input)
-            return
-        }
-        val frameBytes = channels * if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-        while (input.remaining() >= frameBytes) {
-            mono.clear()
-            repeat(minOf(AUDIO_BLOCK, input.remaining() / frameBytes)) {
-                var sum = 0.0
-                repeat(channels) {
-                    sum += if (encoding == AudioFormat.ENCODING_PCM_FLOAT) input.float * 32768.0 else input.short.toDouble()
-                }
-                mono.putShort((sum / channels).toInt().coerceIn(-32768, 32767).toShort())
-            }
-            mono.flip()
-            if (sonic.isActive) {
-                sonic.queueInput(mono)
-                write(sonic.output)
-            } else write(mono)
-        }
-    }
+
+    fun accept(input: ByteBuffer) = downmix.accept(input)
+
     fun finish() {
+        downmix.finish()
         if (sonic.isActive) {
             sonic.queueEndOfStream()
             write(sonic.output)
         }
         sonic.reset()
+    }
+}
+
+/** Decoder output buffers can split interleaved frames at any byte. */
+internal class PcmDownmix(private val channels: Int, private val encoding: Int, private val emit: (ByteBuffer) -> Unit) {
+    private val sampleBytes = when (encoding) {
+        AudioFormat.ENCODING_PCM_8BIT -> 1
+        AudioFormat.ENCODING_PCM_16BIT -> 2
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+        AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_32BIT -> 4
+        else -> throw UnsupportedDecodedAudio()
+    }
+    init {
+        if (channels <= 0) throw UnsupportedDecodedAudio()
+    }
+
+    private val frameBytes = Math.multiplyExact(channels, sampleBytes)
+    private val partial = ByteBuffer.allocate(frameBytes).order(ByteOrder.LITTLE_ENDIAN)
+    private val mono = ByteBuffer.allocateDirect(AUDIO_BLOCK * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+    fun accept(input: ByteBuffer) {
+        input.order(ByteOrder.LITTLE_ENDIAN)
+        val limit = input.limit()
+        if (partial.position() != 0) {
+            input.limit(input.position() + minOf(partial.remaining(), input.remaining()))
+            partial.put(input)
+            input.limit(limit)
+            if (partial.hasRemaining()) return
+            partial.flip()
+            downmixFrames(partial)
+            partial.clear()
+        }
+        val trailing = input.remaining() % frameBytes
+        input.limit(limit - trailing)
+        if (input.hasRemaining()) downmixFrames(input)
+        input.limit(limit)
+        partial.put(input)
+    }
+
+    private fun downmixFrames(input: ByteBuffer) {
+        if (channels == 1 && encoding == AudioFormat.ENCODING_PCM_16BIT) {
+            emit(input)
+            return
+        }
+        while (input.hasRemaining()) {
+            mono.clear()
+            repeat(minOf(AUDIO_BLOCK, input.remaining() / frameBytes)) {
+                var sum = 0.0
+                repeat(channels) {
+                    sum += when (encoding) {
+                        AudioFormat.ENCODING_PCM_8BIT -> (((input.get().toInt() and 255) - 128) * 256).toDouble()
+                        AudioFormat.ENCODING_PCM_16BIT -> input.short.toDouble()
+                        AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                            val low = input.short.toInt() and 0xffff
+                            ((input.get().toInt() shl 16) or low) / 256.0
+                        }
+                        AudioFormat.ENCODING_PCM_32BIT -> input.int / 65536.0
+                        else -> input.float * 32768.0
+                    }
+                }
+                mono.putShort((sum / channels).toInt().coerceIn(-32768, 32767).toShort())
+            }
+            mono.flip()
+            emit(mono)
+        }
+    }
+
+    fun finish() {
+        if (partial.position() != 0) throw UnsupportedDecodedAudio("Decoded audio ended inside a sample frame")
     }
 }
