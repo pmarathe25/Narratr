@@ -65,6 +65,7 @@ import dev.narratr.R
 import dev.narratr.backup.DriveBackupDialog
 import dev.narratr.backup.BackupFilesDialog
 import dev.narratr.data.ProjectSnapshot
+import dev.narratr.data.SAMPLE_RATE
 import dev.narratr.data.TakeKind
 import dev.narratr.export.ExportDestination
 import dev.narratr.export.wholeBookMp3Name
@@ -72,6 +73,12 @@ import dev.narratr.recording.CaptureMode
 import dev.narratr.recording.CapturePhase
 import dev.narratr.recording.CaptureState
 import dev.narratr.recording.RecordingService
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+private val libraryCapture = RecordingService.state.distinctUntilChanged { old, new ->
+    old.projectId == new.projectId && old.mode == new.mode && old.phase == new.phase &&
+        old.capturedFrames / SAMPLE_RATE == new.capturedFrames / SAMPLE_RATE
+}
 
 internal val CaptureRequestSaver = Saver<CaptureMode?, String>(
     save = { mode ->
@@ -95,7 +102,6 @@ internal val CaptureRequestSaver = Saver<CaptureMode?, String>(
 internal fun NarratrApp(model: StudioModel) {
     val selected by model.projectId.collectAsStateWithLifecycle()
     val notice by model.notice.collectAsStateWithLifecycle()
-    val capture by RecordingService.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var driveOpen by rememberSaveable(selected) { mutableStateOf(false) }
     var backupFilesOpen by rememberSaveable(selected) { mutableStateOf(false) }
@@ -155,6 +161,7 @@ internal fun NarratrApp(model: StudioModel) {
                         val books by model.library.collectAsStateWithLifecycle(initialValue = null)
                         val exporting by model.exporting.collectAsStateWithLifecycle()
                         val importing by model.importing.collectAsStateWithLifecycle()
+                        val capture by libraryCapture.collectAsStateWithLifecycle(initialValue = RecordingService.state.value)
                         Library(
                             books, capture, exporting?.projectId,
                             onDelete = model::deleteProject,
@@ -168,6 +175,7 @@ internal fun NarratrApp(model: StudioModel) {
                         BackHandler { model.open(null) }
                         if (book == null) Text("Opening project…", Modifier.padding(24.dp), color = Muted)
                         else screenState.SaveableStateProvider("studio") {
+                            val capture by RecordingService.state.collectAsStateWithLifecycle()
                             Editor(book, capture, model, { model.open(null) }, openSettings, ::chooseExport)
                         }
                     }

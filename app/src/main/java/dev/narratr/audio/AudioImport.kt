@@ -8,6 +8,7 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -15,6 +16,7 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import dev.narratr.data.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,9 +33,18 @@ import java.util.UUID
 /** Decode from a read-only document into the same immutable PCM format as microphone takes. */
 internal suspend fun importAudio(context: Context, uri: Uri, repository: ProjectRepository): ProjectSnapshot =
     withContext(Dispatchers.IO) {
-        val title = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        }?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() } ?: "Imported audio"
+        val displayName = try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                val column = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (column >= 0 && it.moveToFirst()) it.getString(column) else null
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: RuntimeException) {
+            null // Some document providers allow reads but do not implement metadata queries.
+        }
+        val name = displayName ?: uri.lastPathSegment?.takeIf { uri.scheme == "file" }
+        val title = name?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() } ?: "Imported audio"
         val id = UUID.randomUUID().toString()
         val stage = File(context.cacheDir, "import-$id")
         check(stage.mkdir()) { "Could not prepare the import" }
@@ -41,19 +52,19 @@ internal suspend fun importAudio(context: Context, uri: Uri, repository: Project
         var published = false
         try {
             val job = currentCoroutineContext()
-            fun decode(preferSoftware: Boolean) = ImportChunks(stage, id).use { chunks ->
-                decodeAudio(context, uri, { job.ensureActive() }, preferSoftware, chunks::write)
+            fun decode(retryTrack: Int? = null) = ImportChunks(stage, id).use { chunks ->
+                decodeAudio(context, uri, { job.ensureActive() }, retryTrack, chunks::write)
                 chunks.close()
                 chunks.files
             }
             val files = try {
-                decode(preferSoftware = false)
+                decode()
             } catch (hardware: HardwareDecoderFailure) {
                 job.ensureActive()
                 // Start from the original document and discard every chunk from the first decoder.
                 check(stage.deleteRecursively() && stage.mkdir()) { "Could not restart the import" }
                 try {
-                    decode(preferSoftware = true)
+                    decode(hardware.track)
                 } catch (error: Exception) {
                     error.addSuppressed(hardware)
                     throw error
@@ -106,53 +117,62 @@ private class ImportChunks(private val directory: File, private val id: String) 
     }
 }
 
-private class HardwareDecoderFailure(cause: Exception) : IOException("Hardware audio decoder failed", cause)
+private class HardwareDecoderFailure(val track: Int, cause: Exception) : IOException("Hardware audio decoder failed", cause)
 
 private class UnsupportedDecodedAudio(message: String = "Unsupported decoded audio format") : IllegalArgumentException(message)
 
-private fun findDecoder(format: MediaFormat, mime: String, matches: (MediaCodecInfo) -> Boolean): String? =
-    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
-        if (info.isEncoder || info.isAlias || !matches(info)) return@firstOrNull false
-        val type = info.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) } ?: return@firstOrNull false
-        info.getCapabilitiesForType(type).isFormatSupported(format)
-    }?.name
-
 @OptIn(UnstableApi::class)
 private fun decodeAudio(
-    context: Context, uri: Uri, checkActive: () -> Unit, preferSoftware: Boolean, write: (ByteBuffer) -> Unit,
+    context: Context, uri: Uri, checkActive: () -> Unit, retryTrack: Int?, write: (ByteBuffer) -> Unit,
 ) {
     val extractor = MediaExtractor()
     var decoder: MediaCodec? = null
+    var track = -1
     var hardware = false
     try {
         extractor.setDataSource(context, uri, null)
-        val track = (0 until extractor.trackCount).firstOrNull {
-            extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-        } ?: error("No supported audio track in this file")
+        val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder && !it.isAlias }
+        val tracks = if (retryTrack == null) 0 until extractor.trackCount else retryTrack..retryTrack
+        var selected: MediaCodecInfo? = null
+        for (index in tracks) {
+            val format = extractor.getTrackFormat(index)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+            if (!mime.startsWith("audio/")) continue
+            val compatible = codecs.filter { codec ->
+                val type = codec.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) }
+                type != null && codec.getCapabilitiesForType(type).isFormatSupported(format)
+            }
+            selected = when {
+                retryTrack != null -> compatible.firstOrNull { it.isSoftwareOnly }
+                mime == MediaFormat.MIMETYPE_AUDIO_RAW -> compatible.firstOrNull()
+                else -> compatible.firstOrNull { it.isHardwareAccelerated } ?: compatible.firstOrNull()
+            }
+            if (selected != null) {
+                track = index
+                break
+            }
+        }
+        val codecInfo = selected ?: throw IOException(if (retryTrack == null) "No supported audio track in this file"
+            else "No software decoder is available for this audio track")
         extractor.selectTrack(track)
         val format = extractor.getTrackFormat(track)
-        val mime = requireNotNull(format.getString(MediaFormat.KEY_MIME))
-        val name = when {
-            preferSoftware -> findDecoder(format, mime) { it.isSoftwareOnly }
-            mime != MediaFormat.MIMETYPE_AUDIO_RAW -> findDecoder(format, mime) { it.isHardwareAccelerated }
-            else -> null
-        }
-        hardware = name != null && !preferSoftware
+        hardware = codecInfo.isHardwareAccelerated
         val codec = try {
-            (name?.let(MediaCodec::createByCodecName) ?: MediaCodec.createDecoderByType(mime)).also {
+            MediaCodec.createByCodecName(codecInfo.name).also {
                 decoder = it
                 it.configure(format, null, null, 0)
                 it.start()
             }
         } catch (error: Exception) {
             if (hardware && (error is IOException || error is IllegalArgumentException || error is IllegalStateException)) {
-                throw HardwareDecoderFailure(error)
+                throw HardwareDecoderFailure(track, error)
             }
             throw error
         }
         var inputDone = false
         val info = MediaCodec.BufferInfo()
         var convert: MonoConverter? = null
+        var waitingSince = 0L
         while (true) {
             checkActive()
             var fedInput = false
@@ -184,13 +204,24 @@ private fun decodeAudio(
                 codec.releaseOutputBuffer(index, false)
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
             }
+            if (fedInput || index >= 0 || index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                waitingSince = 0L
+            } else {
+                val now = SystemClock.elapsedRealtime()
+                if (waitingSince == 0L) waitingSince = now
+                if (now - waitingSince >= 30_000L) {
+                    val failure = IOException("Audio decoder stopped responding")
+                    if (hardware) throw HardwareDecoderFailure(track, failure)
+                    throw failure
+                }
+            }
         }
         convert?.finish()
     } catch (error: MediaCodec.CodecException) {
-        if (hardware) throw HardwareDecoderFailure(error)
+        if (hardware) throw HardwareDecoderFailure(track, error)
         throw error
     } catch (error: UnsupportedDecodedAudio) {
-        if (hardware) throw HardwareDecoderFailure(error)
+        if (hardware) throw HardwareDecoderFailure(track, error)
         throw error
     } finally {
         try {

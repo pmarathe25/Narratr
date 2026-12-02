@@ -30,6 +30,16 @@ class Mp3Exporter(context: Context) {
         val resolver = appContext.contentResolver
         val uris = mutableListOf<Uri>()
         val disposable = mutableListOf<Uri>()
+        val pickerUri = (destination as? ExportDestination.WholeBook)?.takeIf { it.createdByPicker }?.uri
+        var pickerOpened = false
+        fun isEmpty(uri: Uri): Boolean = try {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                val size = it.getColumnIndex(OpenableColumns.SIZE)
+                size >= 0 && it.moveToFirst() && !it.isNull(size) && it.getLong(size) == 0L
+            } == true
+        } catch (_: RuntimeException) {
+            false
+        }
         try {
             return withContext(Dispatchers.IO) {
                 val exportContext = currentCoroutineContext()
@@ -50,18 +60,16 @@ class Mp3Exporter(context: Context) {
                             resolver, checkNotNull(treeRoot), "audio/mpeg", checkNotNull(name),
                         ) ?: throw IOException("Could not create $name in the selected folder.")
                     }
-                    // A picker can return an existing document. Only remove confirmed empty picker files on failure.
-                    val emptyPickerFile = destination is ExportDestination.WholeBook && destination.createdByPicker &&
-                        runCatching {
-                            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
-                                it.moveToFirst() && !it.isNull(0) && it.getLong(0) == 0L
-                            }
-                        }.getOrNull() == true
-                    if (destination is ExportDestination.Sections || emptyPickerFile) disposable += uri
+                    if (destination is ExportDestination.Sections) disposable += uri
                     uris.add(uri)
                     exportContext.ensureActive()
+                    val removePartial = uri == pickerUri && isEmpty(uri)
                     val descriptor = resolver.openFileDescriptor(uri, "wt")
                         ?: throw IOException("Could not open the selected export destination.")
+                    if (uri == pickerUri) {
+                        pickerOpened = true
+                        if (removePartial) disposable += uri
+                    }
                     ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
                         try {
                             file.inputStream().use { input ->
@@ -83,6 +91,8 @@ class Mp3Exporter(context: Context) {
             }
         } catch (error: Exception) {
             withContext(NonCancellable + Dispatchers.IO) {
+                // Rendering may have failed before the picker-created document was ever opened.
+                if (!pickerOpened && pickerUri != null && isEmpty(pickerUri)) disposable += pickerUri
                 var deletionFailed = false
                 for (uri in disposable.asReversed()) {
                     try {

@@ -567,11 +567,15 @@ private class RenderSession(
                 }
                 result
             }
-            val offset = (cursor - blockStart).toInt()
-            val count = minOf(AUDIO_BLOCK.toLong(), end - cursor, (block.size - offset).toLong()).toInt()
-            block.copyInto(values, 0, offset, offset + count)
-            emit(values, count)
-            cursor += count
+            val blockEnd = minOf(end, blockStart + block.size)
+            while (cursor < blockEnd) {
+                checkActive()
+                val offset = (cursor - blockStart).toInt()
+                val count = minOf(AUDIO_BLOCK.toLong(), blockEnd - cursor).toInt()
+                block.copyInto(values, 0, offset, offset + count)
+                emit(values, count)
+                cursor += count
+            }
         }
     }
 
@@ -662,7 +666,10 @@ private class RenderSession(
                     measurement.gatedProfile(reference?.referenceLevel)?.let { return it }
                 }
             }
-            if (fallback != null && fallback.referenceLevel >= 1e-10f) return fallback
+            if (fallback != null) {
+                if (fallback.referenceLevel >= 1e-10f) return fallback
+                return inferNoiseProfile(take, rumbleHz, requireDiffuse = true) ?: fallback
+            }
         }
         return inferNoiseProfile(take, rumbleHz)
     }
@@ -677,13 +684,13 @@ private class RenderSession(
         return measureRoomNoise(samples, checkActive).also { roomProfiles[key] = it }
     }
 
-    private fun inferNoiseProfile(take: SourceTake, rumbleHz: Double): NoiseProfile? {
+    private fun inferNoiseProfile(take: SourceTake, rumbleHz: Double, requireDiffuse: Boolean = false): NoiseProfile? {
         if (take.frameCount == 0L) return null
         val length = minOf(take.frameCount, NOISE_PROFILE_GROUP.toLong()).toInt()
         val last = take.frameCount - length
         val windows = (take.frameCount / length).coerceIn(1, 20).toInt()
         val starts = List(windows) { last / maxOf(1, windows - 1) * it }
-        return measureNoiseWindows(take, rumbleHz, length, starts).profile(inferred = true)
+        return measureNoiseWindows(take, rumbleHz, length, starts).profile(inferred = true, requireDiffuse = requireDiffuse)
     }
 
     private fun measureNoiseWindows(

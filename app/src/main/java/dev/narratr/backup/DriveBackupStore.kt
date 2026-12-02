@@ -133,17 +133,24 @@ internal class DriveBackupStore(
     suspend fun recoverMissing(folder: DriveFolder, network: Network?, repository: ProjectRepository = ProjectRepository.open(context)) = withContext(Dispatchers.IO) {
         val drive = connect(folder, network)
         var unreadableBackup: DriveBackupDataException? = null
-        for (backup in backupsIn(drive, folder).distinctBy { it.projectId }) {
-            if (!repository.canRecoverProject(backup.projectId)) continue
-            verifyFolder(folder)
-            try {
-                restore(drive, folder, backup.id, backup.projectId, repository)
-            } catch (error: DriveBackupDataException) {
-                unreadableBackup = error
-            } catch (error: DriveHttpException) {
-                if (error.status != 404) throw error
-                unreadableBackup = DriveBackupDataException("A backup file is missing.", error)
+        for ((projectId, copies) in backupsIn(drive, folder).groupBy { it.projectId }) {
+            if (!repository.canRecoverProject(projectId)) continue
+            var failure: DriveBackupDataException? = null
+            for (backup in copies) {
+                verifyFolder(folder)
+                try {
+                    restore(drive, folder, backup.id, projectId, repository)
+                    failure = null
+                    break
+                } catch (error: DriveBackupDataException) {
+                    failure = error
+                    if (error is NewerBackupFormat) break
+                } catch (error: DriveHttpException) {
+                    if (error.status != 404) throw error
+                    failure = DriveBackupDataException("A backup file is missing.", error)
+                }
             }
+            if (failure != null) unreadableBackup = failure
         }
         unreadableBackup?.let { throw it }
     }
@@ -179,7 +186,7 @@ internal class DriveBackupStore(
             }
             decoded
         }
-        if (manifest.version != FORMAT_VERSION) throw DriveBackupDataException("This backup needs a newer version of Narratr.")
+        if (manifest.version != FORMAT_VERSION) throw NewerBackupFormat()
         if (projectId != null && manifest.project.id != projectId) {
             throw DriveBackupDataException("This backup does not match the audiobook listed in Drive.")
         }
@@ -526,7 +533,8 @@ private class ManifestInput(
 internal class DriveAccountNameRequired(val accountId: String) : Exception()
 
 internal class DriveSelectionChanged : Exception("The selected Drive folder changed.")
-internal class DriveBackupDataException(message: String, cause: Throwable? = null) : IOException(message, cause)
+internal open class DriveBackupDataException(message: String, cause: Throwable? = null) : IOException(message, cause)
+private class NewerBackupFormat : DriveBackupDataException("This backup needs a newer version of Narratr.")
 
 @Serializable
 private data class BackupManifest(val version: Int, val project: ProjectSnapshot, val audio: Map<String, BackupAudio>)

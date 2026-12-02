@@ -422,8 +422,11 @@ class DriveRecoveryTest {
         val database = Room.inMemoryDatabaseBuilder(target, ProjectDatabase::class.java).build()
         try {
             val freshLibrary = ProjectRepository(target, database)
+            val broken = fake.addDamagedNewerCopy(newBackup.id)
+            assertEquals(broken, freshStore.list(reselected).first().id)
             freshStore.recoverMissing(reselected, network = null, repository = freshLibrary)
             val recovered = checkNotNull(freshLibrary.getProject(original.id))
+            fake.trash(broken)
             assertEquals(source.title, recovered.title)
             assertEquals(source.timeline, recovered.timeline)
             assertEquals(source.undo, recovered.undo)
@@ -486,6 +489,15 @@ class DriveRecoveryTest {
         var omitFirstAudioInNextListing = false
         var largeFileSessionCount = 0
         val largeFileUploadOffsets = mutableListOf<Long>()
+
+        fun addDamagedNewerCopy(id: String): String {
+            val original = files.getValue(id)
+            val copy = "damaged-$id"
+            val metadata = JSONObject(original.metadata.toString()).put("id", copy)
+                .put("modifiedTime", "2026-11-28T18:00:00.000Z")
+            files[copy] = Published(metadata, byteArrayOf(0))
+            return copy
+        }
 
         fun trash(id: String) {
             files.getValue(id).metadata.put("trashed", true)

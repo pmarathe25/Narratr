@@ -1,5 +1,6 @@
 package dev.narratr.audio
 
+import dev.narratr.data.SAMPLE_RATE
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
@@ -211,7 +212,7 @@ internal class NoiseProfileMeasurement(private val retainSteadyAudio: Boolean = 
         }
     }
 
-    fun profile(inferred: Boolean): NoiseProfile? {
+    fun profile(inferred: Boolean, requireDiffuse: Boolean = false): NoiseProfile? {
         if (groups.isEmpty()) return null
         val selected = if (inferred) groups.sortedBy { it.sum() }.take(maxOf(1, groups.size / 4)) else groups
         val power = medianSpectrum(selected)
@@ -219,18 +220,18 @@ internal class NoiseProfileMeasurement(private val retainSteadyAudio: Boolean = 
             // Keep uncertain energy and individual voice harmonics out of the noise estimate.
             val scale = minOf(1f, 0.000025f / power.sum().coerceAtLeast(1e-12f))
             for (bin in power.indices) power[bin] = minOf(power[bin] * scale, 0.0000015f)
-            addPersistentHiss(power)
+            if (!addPersistentHiss(power) && requireDiffuse) return null
         }
         return NoiseProfile(power, if (inferred) NoiseProfileSource.ESTIMATED else NoiseProfileSource.ROOM_TONE)
     }
 
     /** Recover a broadband floor even when every probe contains speech. */
-    private fun addPersistentHiss(power: FloatArray) {
+    private fun addPersistentHiss(power: FloatArray): Boolean {
         val floor = FloatArray(BINS)
         // A microphone noise gate can output digital zero between phrases while
         // still recording hiss under speech. Muted windows carry no floor evidence.
         val audible = groups.filter { group -> group.any { it > 0f } }
-        if (audible.size < 6) return
+        if (audible.size < 6) return false
         // 16 bins cover 375 Hz. Leave the lowest band, containing voice fundamentals
         // and mains hum, to the conservative estimator and the separate tone detector.
         val band = FloatArray(16)
@@ -256,9 +257,16 @@ internal class NoiseProfileMeasurement(private val retainSteadyAudio: Boolean = 
                 }
             }
         }
-        if (supported >= 4) {
-            for (bin in power.indices) power[bin] = maxOf(power[bin], floor[bin])
+        if (supported < 4) return false
+        // Unverified windows may also contain soft unvoiced consonants.
+        val gated = audible.size <= groups.size / 2
+        for (bin in power.indices) {
+            // Sibilants occupy the upper bands. Leave extra room there when all we have is speech.
+            val hz = bin * SAMPLE_RATE.toFloat() / FFT_SIZE
+            val fraction = if (gated) 0.85f else 0.9f - 0.28f * ((hz - 4000f) / 4000f).coerceIn(0f, 1f)
+            power[bin] = maxOf(power[bin], fraction * floor[bin])
         }
+        return true
     }
 
     /** A repeatable noise floor in the gaps lets us avoid cutting a loud estimate down to the fallback cap. */
@@ -633,18 +641,20 @@ private class NoiseSpectrum(private val broadband: BroadbandNoiseLevel? = null) 
         private set
 
     fun analyze(samples: FloatArray, offset: Int, validStart: Int, validEnd: Int) {
-        real.fill(0f)
-        imaginary.fill(0f)
         val first = (validStart - offset).coerceIn(0, FFT_SIZE)
         val end = (validEnd - offset).coerceIn(first, FFT_SIZE)
         val windowPower = noiseFft.windowEnergy[end] - noiseFft.windowEnergy[first]
         coverage = windowPower / noiseFft.windowEnergy.last()
+        imaginary.fill(0f)
         if (first == end) {
+            real.fill(0f)
             relativeLevel = 1f
             burstLevel = 1f
             power.fill(0f)
             return
         }
+        if (first > 0) real.fill(0f, 0, first)
+        if (end < FFT_SIZE) real.fill(0f, end, FFT_SIZE)
         for (index in first until end) real[index] = samples[offset + index] * noiseFft.window[index]
         noiseFft.transform(real, imaginary, inverse = false)
         val scale = 2f / (FFT_SIZE * noiseFft.windowEnergy.last())

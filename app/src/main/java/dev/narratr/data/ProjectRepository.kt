@@ -673,11 +673,18 @@ private fun ProjectSnapshot.publishSections(takeId: String): ProjectSnapshot {
 
     fun publish(state: TimelineState): TimelineState {
         val layout = TimelineLayout(state.spans)
-        return ready.fold(state) { current, pendingSection ->
-            val anchor = SourcePosition(takeId, pendingSection.section.frame.coerceAtMost(count))
-            val frame = layout.frameOf(anchor) ?: layout.duration
-            current.withSection(pendingSection.section.copy(frame = frame), if (count == 0L) null else anchor)
-        }.resolveRack()
+        val sections = state.sections.numberedSections().toMutableList()
+        val positions = state.sectionPositions.toMutableMap()
+        var highestNumber = sections.maxOfOrNull { it.markerNumber } ?: 0
+        for ((_, section) in ready) {
+            val anchor = SourcePosition(takeId, section.frame.coerceAtMost(count))
+            val number = section.markerNumber.takeIf { it > 0 } ?: (highestNumber + 1)
+            highestNumber = maxOf(highestNumber, number)
+            sections += section.copy(frame = layout.frameOf(anchor) ?: layout.duration, markerNumber = number)
+            if (count > 0L) positions[section.id] = anchor
+        }
+        sections.sortBy { it.frame }
+        return state.copy(sections = sections, sectionPositions = positions).resolveRack()
     }
 
     return copy(

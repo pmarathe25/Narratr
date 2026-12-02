@@ -85,7 +85,11 @@ internal fun Library(
     val activeId = capture.projectId.takeIf { capture.isActive }
     val interrupted = capture.mode == CaptureMode.Append && capture.phase == CapturePhase.Interrupted
     val featuredId = activeId ?: capture.projectId.takeIf { interrupted }
-    val ordered = remember(books, featuredId) { books.orEmpty().sortedBy { it.id != featuredId } }
+    val ordered = remember(books, featuredId) {
+        val all = books.orEmpty()
+        val featured = if (featuredId == null) -1 else all.indexOfFirst { it.id == featuredId }
+        if (featured <= 0) all else all.toMutableList().apply { add(0, removeAt(featured)) }
+    }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val searchText = query.trim()
@@ -110,7 +114,7 @@ internal fun Library(
             focusSearch = false
         }
     }
-    books?.find { it.id == deletingId && it.id != activeId && it.id != exportingId }?.let { book ->
+    deletingId?.takeUnless { it == activeId || it == exportingId }?.let { id -> books?.find { it.id == id } }?.let { book ->
         ConfirmDialog("Delete audiobook?", "Delete “${book.title}” and its recordings from this device? This cannot be undone.",
             "Delete", { deletingId = null }) {
             deletingId = null

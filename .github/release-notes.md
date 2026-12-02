@@ -1,11 +1,11 @@
 ## Changes
 
-- Long recordings reuse processed passages when you revisit an effect setting. Playback can start near the end of a book using an estimated loudness level while MP3 export uses a full measurement.
-- Noise reduction follows changes in microphone hiss, suppresses bursts of broadband static, and repairs short crackles. It can learn from quiet gaps even when a phone mutes the microphone between phrases. Auto, Manual, and Speech isolation are available for playback, previews, and export.
-- Place the playhead on a noisy passage to compare up to 20 seconds with and without an effect from the same timestamp. Switch between noise-reduction modes without losing your manual strength while the dialog is open.
-- Search audiobooks by title and return to the same results and scroll position. Tap the timeline clock to jump directly to an hour, minute, and second.
-- Recording recovery and backup restoration now flush audio files and their directory entries before saving the project references.
+- Automatic cleanup reduces persistent microphone hiss during continuous narration and when the microphone mutes between phrases. It leaves extra headroom in the upper frequencies to preserve soft consonants.
+- Long recording sessions reuse waveform data as the take grows. Recovering a batch of chapter markers now sorts them once per edit revision and preserves their original numbering.
+- Playback and MP3 export do less repeated work when reading cleaned audio. The library updates its recording timer once per second and keeps the active audiobook at the top.
+- Import finds the first audio track the device can decode and tolerates missing file metadata. If a hardware decoder stalls, Narratr retries the same track with a software decoder when one is available.
+- Canceling or failing a whole-book export during preparation now cleans up the empty document created by the Android file picker. Drive recovery can use an older intact copy when the newest backup of a missing book is damaged.
 
 ## Installation
 
-Install the universal APK over Narratr 1.7.13, or choose the APK for your device’s architecture. Existing projects and recordings carry forward. Use the included `SHA256SUMS` to verify your download.
+Install the universal APK over Narratr 1.8.0, or choose the APK for your device’s architecture. Use the included `SHA256SUMS` to verify your download.

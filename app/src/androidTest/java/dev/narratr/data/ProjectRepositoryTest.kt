@@ -345,6 +345,25 @@ class ProjectRepositoryTest {
     }
 
     @Test
+    fun recoveredMarkerBatchKeepsInsertionNumbersAndTiesInEveryRevision() = runBlocking {
+        val repository = ProjectRepository.open(InstrumentationRegistry.getInstrumentation().targetContext)
+        val book = repository.createProject("Recovered chapters")
+        repository.beginTake(book.id, "first", TakeKind.RECORDING)
+        repository.commitTake(book.id, "first", listOf(PcmChunk("audio/base.pcm", 200)), emptyList())
+        repository.applyTempo(book.id, 0, 200, 0.5)
+        repository.beginTake(book.id, "second", TakeKind.RECORDING)
+        val markers = listOf(Section("late", "Later", 100), Section("early", "Earlier", 25, markerNumber = 7),
+            Section("tie", "At the same time", 25))
+        val restored = repository.commitTake(book.id, "second", listOf(PcmChunk("audio/next.pcm", 200)), markers)
+        for (state in listOf(restored.timeline, repository.undo(book.id).timeline)) {
+            val added = state.sections.filter { it.id in setOf("late", "early", "tie") }
+            assertEquals(listOf("early", "tie", "late"), added.map { it.id })
+            assertEquals(listOf(7, 8, 2), added.map { it.markerNumber })
+            assertEquals(listOf(25L, 25L, 100L), added.map { state.sectionPositions.getValue(it.id).sourceFrame })
+        }
+    }
+
+    @Test
     fun restoredRecordingRemainsEditableAndCaptureReplayCannotDuplicateASection() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val repository = ProjectRepository.open(context)
