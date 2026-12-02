@@ -195,8 +195,6 @@ struct Df3 {
   float enhanced[kBins][2];         // opt_concat_30: the spectrum to synthesize
   float output[kHop];               // enhanced_audio_frame
 
-  std::vector<std::pair<const char *, float *>> tensors;
-
   bool load(Reader &r) {
     auto conv = [&](Conv &c, size_t n, size_t bias) {
       c.w = r.take(n);
@@ -478,48 +476,6 @@ Df3 *df3_create(const void *weights, size_t size) {
     return nullptr;
   }
   m->reset();
-  m->tensors = {
-      {"erb_norm_state", m->erb_norm},
-      {"band_unit_norm_state", m->unit_norm},
-      {"analysis_mem", m->analysis_mem},
-      {"rolling_erb_buf", m->rolling_erb[0]},
-      {"rolling_feat_spec_buf", m->rolling_feat[0][0]},
-      {"rolling_c0_buf", m->rolling_c0[0][0]},
-      {"rolling_spec_buf_x", m->spec_x[0][0]},
-      {"rolling_spec_buf_y", m->spec_y[0][0]},
-      {"enc_hidden", m->enc_hidden},
-      {"/Mul_1_output_0", m->spec[0]},
-      {"/Gather_output_0", m->delayed[0]},
-      {"/Div_1_output_0", m->erb_feat},
-      {"/Div_2_output_0", m->feat[0]},
-      {"/enc/erb_conv0/2/Relu_output_0", m->e0[0]},
-      {"/enc/erb_conv1/3/Relu_output_0", m->e1[0]},
-      {"/enc/erb_conv2/Relu_output_0", m->e2[0]},
-      {"/enc/erb_conv3/3/Relu_output_0", m->e3[0]},
-      {"/enc/df_conv0/3/Relu_output_0", m->c0[0]},
-      {"/enc/df_conv1/Relu_output_0", m->c1[0]},
-      {"/enc/df_fc_emb/0/Reshape_1_output_0", m->df_emb},
-      {"/enc/combine/Add_output_0", m->combined},
-      {"/enc/emb_gru/linear_in/0/Reshape_1_output_0", m->gru_in},
-      {"/enc/emb_gru/linear_out/0/activation/Relu_output_0", m->emb},
-      {"synthesis_mem", m->synthesis_mem},
-      {"erb_dec_hidden", m->erb_hidden[0]},
-      {"df_dec_hidden", m->df_hidden[0]},
-      {"/df_dec/Transpose_output_0", m->df_conv[0]},
-      {"/erb_dec/emb_gru/linear_in/Reshape_1_output_0", m->erb_gru_in},
-      {"/df_dec/df_gru/linear_in/0/Reshape_1_output_0", m->df_gru_in},
-      {"/df_dec/df_skip/Reshape_1_output_0", m->skip},
-      {"/df_dec/Add_1_output_0", m->coefs[0]},
-      {"opt_matmul_68", m->df_spec[0]},
-      {"/erb_dec/Transpose_output_0", m->erb_dec_in[0]},
-      {"/erb_dec/Add_output_0", m->d3[0]},
-      {"/erb_dec/Add_1_output_0", m->d2[0]},
-      {"/erb_dec/Add_2_output_0", m->d1[0]},
-      {"/erb_dec/Add_3_output_0", m->d0[0]},
-      {"/erb_dec/conv0_out/2/Sigmoid_output_0", m->gains},
-      {"opt_concat_30", m->enhanced[0]},
-      {"enhanced_audio_frame", m->output},
-  };
   return m.release();
 }
 
@@ -528,11 +484,5 @@ void df3_destroy(Df3 *model) { delete model; }
 void df3_reset(Df3 *model) { model->reset(); }
 
 void df3_run(Df3 *model, const float *in, float *out) { model->run(in, out); }
-
-float *df3_tensor(Df3 *model, const char *name) {
-  for (auto &[n, p] : model->tensors)
-    if (!strcmp(n, name)) return p;
-  return nullptr;
-}
 
 } // extern "C"
