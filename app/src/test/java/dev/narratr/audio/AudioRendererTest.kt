@@ -1028,6 +1028,27 @@ class AudioRendererTest {
     }
 
     @Test
+    fun calibratedElectronicWhineIsRemovedBesideTreblyVoiceDetail() {
+        val root = temporary.root
+        val length = 2 * SAMPLE_RATE
+        val room = source(root, "whine", length, TakeKind.ROOM_TONE) { tone(it, 8000, 900) }
+        val clean = ShortArray(length) { (tone(it, 223, 3100) + tone(it, 8014, 660)).toShort() }
+        val take = source(root, "voice", length) { (clean[it] + tone(it + 17, 8000, 900)).toShort() }
+            .copy(roomToneTakeId = room.id)
+        val book = ProjectSnapshot("whine", "Electronic whine", listOf(room, take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), cleanup = CleanupSettings(automatic = true),
+        ))
+        val processed = rendered(AudioRenderer(root), book)
+        val interior = SAMPLE_RATE / 2 until length - SAMPLE_RATE / 2
+        val error = interior.sumOf {
+            val difference = processed[it].toDouble() - clean[it]
+            difference * difference
+        }
+        val originalNoise = interior.sumOf { tone(it + 17, 8000, 900).toDouble().let { x -> x * x } }
+        assertTrue("Residual power fraction was ${error / originalNoise}", error < 0.02 * originalNoise)
+    }
+
+    @Test
     fun roomToneLevelIsAlignedSeparatelyForTakesThatShareASample() {
         val root = temporary.root
         val length = 3 * SAMPLE_RATE
@@ -1068,6 +1089,101 @@ class AudioRendererTest {
             assertArrayEquals(output.copyOfRange(first + 921, first + length),
                 rendered(renderer, book, first + 921L, first + length.toLong()))
         }
+    }
+
+    @Test
+    fun denoisingPastTheSigned32BitFrameLimitMatchesAShortRenderAcrossAChunkBoundary() {
+        val root = temporary.root
+        val prefix = Int.MAX_VALUE + 1L // Over twelve hours at 48 kHz, aligned to the noise render block.
+        val random = Random(81)
+        val room = source(root, "room", SAMPLE_RATE, TakeKind.ROOM_TONE) { random.nextInt(-600, 601).toShort() }
+        val signal = source(root, "signal", NOISE_RENDER_BLOCK * 3) {
+            (tone(it, 247, 3800) + random.nextInt(-600, 601)).toShort()
+        }.copy(roomToneTakeId = room.id)
+        val split = NOISE_RENDER_BLOCK + 73
+        val pcm = File(root, "signal.pcm").readBytes()
+        RandomAccessFile(File(root, "long.pcm"), "rw").use {
+            it.seek(2 * prefix)
+            it.write(pcm, 0, 2 * split)
+        }
+        File(root, "tail.pcm").outputStream().use { it.write(pcm, 2 * split, pcm.size - 2 * split) }
+        val long = signal.copy(chunks = listOf(PcmChunk("long.pcm", prefix + split),
+            PcmChunk("tail.pcm", signal.frameCount - split)))
+        fun book(take: SourceTake) = ProjectSnapshot("book", "Late chapter", listOf(room, take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)),
+            cleanup = CleanupSettings(80.0, automatic = true), normalizationLufs = null,
+        ))
+        val renderer = AudioRenderer(root)
+        val expected = rendered(renderer, book(signal))
+        val start = split - 400
+        val actual = rendered(renderer, book(long), prefix + start)
+        assertArrayEquals(expected.copyOfRange(start, expected.size), actual)
+    }
+
+    @Test
+    fun persistentHissIsReducedDuringContinuousVoiceWithoutRoomTone() {
+        val frames = 4 * SAMPLE_RATE
+        val clean = ShortArray(frames) { frame ->
+            val envelope = 0.65 + 0.35 * sin(2 * PI * 3.4 * frame / SAMPLE_RATE)
+            ((tone(frame, 179, 4300) + tone(frame, 537, 1500) + tone(frame, 2685, 420)) * envelope).toInt().toShort()
+        }
+        val random = Random(187)
+        val take = source(temporary.root, "continuous", frames) {
+            (clean[it] + random.nextInt(-1250, 1251)).toShort()
+        }
+        val book = ProjectSnapshot("book", "Continuous narration", listOf(take), TimelineState(
+            spans = listOf(TimelineSpan(take.id, 0, take.frameCount)), cleanup = CleanupSettings(automatic = true),
+        ))
+        val renderer = AudioRenderer(temporary.root)
+        val raw = rendered(renderer, book, cleaned = false)
+        val processed = rendered(renderer, book)
+        fun error(signal: ShortArray) = signal.indices.sumOf {
+            val difference = signal[it].toDouble() - clean[it]
+            difference * difference
+        }
+        val residual = error(processed) / error(raw)
+        assertTrue("Residual hiss power fraction was $residual", residual < 0.35)
+        for ((hz, amplitude) in listOf(179 to 4300, 537 to 1500, 2685 to 420)) {
+            fun component(signal: ShortArray) = signal.indices.sumOf { signal[it].toDouble() * tone(it, hz, amplitude) }
+            val retained = component(processed) / component(clean)
+            assertTrue("Voice component at ${hz}Hz retained $retained", retained in 0.93..1.04)
+        }
+        val mutedRoom = source(temporary.root, "muted", SAMPLE_RATE, TakeKind.ROOM_TONE) { 0 }
+        val mutedCalibration = book.copy(takes = listOf(mutedRoom, take.copy(roomToneTakeId = mutedRoom.id)))
+        assertArrayEquals(processed, rendered(renderer, mutedCalibration))
+    }
+
+    @Test
+    fun gatedPausesDoNotHideHissInAudibleMicrophoneWindows() {
+        val measurement = NoiseProfileMeasurement()
+        val random = Random(111)
+        val silence = FloatArray(NOISE_PROFILE_GROUP)
+        repeat(12) { window ->
+            measurement.add(silence, silence.size)
+            val voice = FloatArray(NOISE_PROFILE_GROUP) {
+                normalized(tone(it, 140 + window * 5, 2600)) + random.nextFloat() * 0.06f - 0.03f
+            }
+            measurement.add(voice, voice.size)
+        }
+        val inferred = requireNotNull(measurement.profile(inferred = true))
+        // Uniform noise in [-0.03, 0.03] contributes 0.0003 mean square.
+        assertTrue(inferred.power.sum() in 0.00018f..0.0004f)
+        assertTrue(inferred.power.take(16).sum() < 0.00001f)
+    }
+
+    @Test
+    fun intermittentBroadbandConsonantsDoNotRaiseTheInferredHissFloor() {
+        val measurement = NoiseProfileMeasurement()
+        val random = Random(515)
+        for (window in 0 until 12) {
+            val samples = FloatArray(NOISE_PROFILE_GROUP) {
+                val voicing = normalized(tone(it, 150 + 7 * window, 2800))
+                voicing + if (window % 3 == 0) random.nextFloat() * 0.08f - 0.04f else 0f
+            }
+            measurement.add(samples, samples.size)
+        }
+        val inferred = requireNotNull(measurement.profile(inferred = true))
+        assertTrue(inferred.power.sum() <= 0.0000251f)
     }
 
     @Test

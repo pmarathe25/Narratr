@@ -4,6 +4,21 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CapturePeaksTest {
+    @Test fun earlierWaveformsKeepTheirTailAfterThePageIndexGrows() {
+        val peaks = CapturePeaks()
+        val page = ShortArray(256 * PEAK_FRAMES) { 8192 }
+        peaks.append(page, page.size)
+        peaks.append(shortArrayOf(16384), 1)
+        val previous = peaks.snapshot()
+        page.fill(Short.MIN_VALUE)
+        repeat(20) { peaks.append(page, page.size) }
+        assertEquals(257, previous.size)
+        assertEquals(.5f, previous.peakIn(0, previous.size), 0f)
+        val current = peaks.snapshot()
+        assertEquals(21 * 256 + 1, current.size)
+        assertEquals(1f, current.peakIn(256, current.size), 0f)
+    }
+
     @Test fun partialReadsAndPageRolloverPreserveOldSnapshots() {
         val peaks = CapturePeaks()
         peaks.append(shortArrayOf(-8192, Short.MIN_VALUE), 1)

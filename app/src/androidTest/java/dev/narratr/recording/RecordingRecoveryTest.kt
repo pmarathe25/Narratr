@@ -15,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -45,6 +46,36 @@ class RecordingRecoveryTest {
         }
         assertEquals(4L, repository.getProject(project.id)!!.durationFrames)
         repository.deleteProject(project.id)
+    }
+
+    @Test
+    fun unreadableChunkListingPreservesTheTakeForRetry() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = ProjectRepository.open(context)
+        val project = repository.createProject("Retry recording recovery")
+        val take = UUID.randomUUID().toString()
+        val journal = CaptureJournal.create(context.filesDir, CaptureState(project.id, take, CaptureMode.Append), 2)
+        try {
+            repository.beginTake(project.id, take, TakeKind.RECORDING)
+            journal.write(shortArrayOf(712, -1400), 2, ByteArray(4))
+            journal.finish(message = null, cancel = false)
+            // A regular file at the directory path makes listFiles fail, even on a rooted emulator.
+            val saved = File(journal.directory.parentFile, "$take.saved")
+            check(journal.directory.renameTo(saved))
+            try {
+                check(journal.directory.createNewFile())
+                val failure = runCatching { journal.publish(repository) }.exceptionOrNull()
+                assertTrue("Expected a retryable storage failure, got $failure", failure is IOException)
+                assertFalse(requireNotNull(repository.getProject(project.id)).takes.single().finished)
+            } finally {
+                journal.directory.delete()
+                check(saved.renameTo(journal.directory))
+            }
+            journal.publish(repository)
+            assertEquals(2L, requireNotNull(repository.getProject(project.id)).durationFrames)
+        } finally {
+            repository.deleteProject(project.id)
+        }
     }
 
     @Test

@@ -31,9 +31,9 @@ import kotlin.math.log10
 import kotlin.math.pow
 
 // Noise changes invalidate cleaned PCM and all downstream products that contain it.
-private const val NOISE_CACHE_VERSION = "noise6"
+private const val NOISE_CACHE_VERSION = "noise7"
 // The stored mic measurements are still valid when only the suppression mask or PCM repair changes.
-private const val NOISE_PROFILE_VERSION = "profile5"
+private const val NOISE_PROFILE_VERSION = "profile6"
 private fun CleanupSettings?.reducesNoise() = this != null && (automatic || speechIsolation || noiseReduction > 0.0)
 
 /** The frame-coordinate renderer used by playback, previews, waveform reads and exports. */
@@ -662,7 +662,7 @@ private class RenderSession(
                     measurement.gatedProfile(reference?.referenceLevel)?.let { return it }
                 }
             }
-            if (fallback != null) return fallback
+            if (fallback != null && fallback.referenceLevel >= 1e-10f) return fallback
         }
         return inferNoiseProfile(take, rumbleHz)
     }

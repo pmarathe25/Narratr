@@ -226,33 +226,38 @@ internal class NoiseProfileMeasurement(private val retainSteadyAudio: Boolean = 
 
     /** Recover a broadband floor even when every probe contains speech. */
     private fun addPersistentHiss(power: FloatArray) {
-        if (groups.size < 6) return
-        val measurements = FloatArray(groups.size)
         val floor = FloatArray(BINS)
-        for (bin in floor.indices) {
-            for (i in groups.indices) measurements[i] = groups[i][bin]
-            measurements.sort()
-            val quiet = measurements[measurements.lastIndex / 5]
-            // Reject energy that only appears during particular syllables.
-            if (measurements[measurements.lastIndex * 4 / 5] <= 3f * quiet) floor[bin] = quiet
-        }
-
-        // Within each 375 Hz band, use the valleys between harmonics. Several bands must
-        // independently show diffuse, persistent energy before lifting the fallback cap.
-        val values = FloatArray(16)
+        // A microphone noise gate can output digital zero between phrases while
+        // still recording hiss under speech. Muted windows carry no floor evidence.
+        val audible = groups.filter { group -> group.any { it > 0f } }
+        if (audible.size < 6) return
+        // 16 bins cover 375 Hz. Leave the lowest band, containing voice fundamentals
+        // and mains hum, to the conservative estimator and the separate tone detector.
+        val band = FloatArray(16)
+        val levels = FloatArray(audible.size)
         var supported = 0
-        for (start in floor.indices step values.size) {
-            val count = minOf(values.size, floor.size - start)
-            floor.copyInto(values, 0, start, start + count)
-            values.sort(0, count)
-            val lower = values[count / 4]
-            val diffuse = count == values.size && lower > 1e-9f && values[count * 3 / 4] <= 4f * lower
-            if (diffuse) supported++
-            for (bin in start until start + count) floor[bin] = if (diffuse) minOf(floor[bin], lower) else 0f
+        for (first in band.size until BINS - 1 step band.size) {
+            for ((index, group) in audible.withIndex()) {
+                group.copyInto(band, 0, first, first + band.size)
+                band.sort()
+                // A strong harmonic or a steep formant can raise a band's mean.
+                // Only use bands with comparable energy across their interior bins.
+                levels[index] = if (band[12] <= 2.5f * band[4]) band[8] else 0f
+            }
+            levels.sort()
+            val low = levels[levels.lastIndex / 4]
+            if (low > 1e-9f && levels[levels.lastIndex * 3 / 4] <= 2f * low) {
+                supported++
+                for (bin in first until first + band.size) {
+                    // Respect notches and the band edge of a bandwidth-limited mic.
+                    for (index in audible.indices) levels[index] = audible[index][bin]
+                    levels.sort()
+                    floor[bin] = minOf(low, levels[levels.lastIndex / 4])
+                }
+            }
         }
         if (supported >= 4) {
-            // Leave headroom for unvoiced speech in an estimate made without any verified pauses.
-            for (bin in power.indices) power[bin] = maxOf(power[bin], 0.65f * floor[bin])
+            for (bin in power.indices) power[bin] = maxOf(power[bin], floor[bin])
         }
     }
 
